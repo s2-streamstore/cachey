@@ -1108,4 +1108,83 @@ mod tests {
         server_handle.shutdown();
         s3_handle.abort();
     }
+
+    async fn oneshot<S>(
+        mut router: S,
+        request: http::Request<axum::body::Body>,
+    ) -> axum::response::Response
+    where
+        S: axum::ServiceExt<
+                http::Request<axum::body::Body>,
+                Response = axum::response::Response,
+                Error = std::convert::Infallible,
+            >,
+    {
+        std::future::poll_fn(|cx| router.poll_ready(cx))
+            .await
+            .unwrap();
+        router.call(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_single_chunk_egress_counts_only_polled_bodies() {
+        use http_body_util::BodyExt as _;
+
+        let kind = ObjectKind::new("egress-accounting").unwrap();
+        let bucket = BucketName::new("bucket").unwrap();
+        let object = ObjectKey::new("small").unwrap();
+        let data = Bytes::from(vec![0xab; 4096]);
+        let (endpoint, _, s3) =
+            spawn_mock_s3_server(&bucket, &object, data.clone(), Duration::ZERO).await;
+        let svc = service(&endpoint, ByteSize::mib(16)).await;
+        let router = svc.clone().into_router();
+
+        let send = |method: http::Method, range: &str| {
+            let req = http::Request::builder()
+                .method(method)
+                .uri(format!("/fetch/{kind}/{object}"))
+                .header(http::header::RANGE, range)
+                .header("c0-bucket", &*bucket)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let resp = oneshot(router, req).await;
+                assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+                resp
+            }
+        };
+
+        let ranges = [
+            "bytes=0-4095".to_owned(),
+            format!("bytes=0-{}", PAGE_SIZE * 2 - 1),
+        ];
+
+        // Warm the cache before pausing Tokio time so real loopback I/O cannot trigger simulated
+        // timeouts.
+        drop(send(http::Method::HEAD, &ranges[0]).await);
+        tokio::time::pause();
+
+        for range in &ranges {
+            drop(send(http::Method::HEAD, range).await);
+            drop(send(http::Method::GET, range).await);
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let bps = svc.egress_throughput_bps(Duration::from_secs(10));
+        assert!(bps.abs() < f64::EPSILON, "expected 0 bps, got {bps}");
+
+        for range in &ranges {
+            let resp = send(http::Method::GET, range).await;
+            assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), data);
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let bps = svc.egress_throughput_bps(Duration::from_secs(10));
+        let expected_bps = (ranges.len() * data.len()) as f64 / 10.0;
+        assert!(
+            (bps - expected_bps).abs() < 1e-6,
+            "expected {expected_bps} bps, got {bps}"
+        );
+
+        s3.abort();
+    }
 }
