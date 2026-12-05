@@ -692,14 +692,8 @@ mod tests {
         scripted_downloader(responses).0
     }
 
-    fn scripted_downloader(
-        responses: impl IntoIterator<Item = ResponseStep>,
-    ) -> (Downloader, Arc<ScriptState>) {
-        let state = Arc::new(ScriptState::default());
-        let connector = SharedHttpConnector::new(ScriptedConnector {
-            responses: Mutex::new(responses.into_iter().collect()),
-            state: state.clone(),
-        });
+    fn downloader_with_connector(connector: impl HttpConnector + 'static) -> Downloader {
+        let connector = SharedHttpConnector::new(connector);
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
             .credentials_provider(Credentials::new("test", "test", None, None, "test"))
@@ -710,18 +704,34 @@ mod tests {
             .retry_partition(crate::object_store::isolated_retry_partition())
             .http_client(http_client_fn(move |_, _| connector.clone()))
             .build();
-        let downloader = Downloader::new(
+        Downloader::new(
             aws_sdk_s3::Client::from_conf(config),
             DownloadLimits::default(),
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn scripted_downloader(
+        responses: impl IntoIterator<Item = ResponseStep>,
+    ) -> (Downloader, Arc<ScriptState>) {
+        let state = Arc::new(ScriptState::default());
+        let downloader = downloader_with_connector(ScriptedConnector {
+            responses: Mutex::new(responses.into_iter().collect()),
+            state: state.clone(),
+        });
         (downloader, state)
     }
 
     /// Exhaust the retry budget to test errors without a body retry.
     fn spend_retry_budget(downloader: &Downloader) {
-        while downloader.attempt_budget.try_retry() {}
+        while let Some(permit) = downloader.attempt_budget.try_retry() {
+            permit.start();
+        }
+    }
+
+    fn spend_hedge_credit(downloader: &Downloader, bucket: &BucketName) {
+        drop(downloader.attempt_budget.try_hedge(bucket).unwrap().start());
     }
 
     async fn fetch(downloader: &Downloader, buckets: &[&str]) -> DownloadOutput {
@@ -1249,7 +1259,7 @@ mod tests {
         );
         assert_eq!(start.elapsed(), Duration::from_millis(10));
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
-        assert!(downloader.attempt_budget.try_retry());
+        assert!(downloader.attempt_budget.try_retry().is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1488,7 +1498,7 @@ mod tests {
         );
         assert_eq!(start.elapsed(), Duration::from_millis(102));
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
-        assert!(downloader.attempt_budget.try_retry());
+        assert!(downloader.attempt_budget.try_retry().is_some());
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
 
@@ -1520,7 +1530,7 @@ mod tests {
             assert_eq!(script.requests.load(Ordering::SeqCst), requests);
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
             assert_eq!(
-                downloader.attempt_budget.try_retry(),
+                downloader.attempt_budget.try_retry().is_some(),
                 requests == 2,
                 "{bucket_timeout_ms}ms"
             );
@@ -1969,12 +1979,7 @@ mod tests {
             ("fallback", 10, 10, false),
         ]);
         fetch(&downloader, &["primary"]).await;
-        drop(
-            downloader
-                .attempt_budget
-                .try_hedge(&BucketName::new("primary").unwrap())
-                .unwrap(),
-        );
+        spend_hedge_credit(&downloader, &BucketName::new("primary").unwrap());
         let output = fetch(&downloader, &["primary", "fallback"]).await;
         assert!(!output.hedged);
         assert_eq!(output.used_bucket_idx, 1);
@@ -2511,7 +2516,7 @@ mod tests {
         for bucket in ["local", "peer"] {
             record_outcome(&downloader, bucket, Outcome::Overload);
         }
-        assert!(downloader.attempt_budget.try_retry());
+        downloader.attempt_budget.try_retry().unwrap().start();
         let result =
             fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
         assert!(
@@ -2543,7 +2548,7 @@ mod tests {
         for bucket in ["local", "peer"] {
             record_outcome(&downloader, bucket, Outcome::Overload);
         }
-        assert!(downloader.attempt_budget.try_retry());
+        downloader.attempt_budget.try_retry().unwrap().start();
         let start = tokio::time::Instant::now();
         let result =
             fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
@@ -2747,7 +2752,7 @@ mod tests {
         for _ in 0..50 {
             seed(&downloader, "bucket", Sample::from_millis(10, 4, 90));
         }
-        drop(downloader.attempt_budget.try_hedge(&bucket).unwrap());
+        spend_hedge_credit(&downloader, &bucket);
         let first = fetch(&downloader, &["bucket"]).await;
         assert!(!first.hedged);
         advance(Duration::from_secs(1)).await;
@@ -3051,7 +3056,7 @@ mod tests {
             }
             assert_eq!(script.requests.load(Ordering::SeqCst), 1);
             assert!(
-                downloader.attempt_budget.try_retry(),
+                downloader.attempt_budget.try_retry().is_some(),
                 "missing: {missing}: retry credit must not be burned without admission"
             );
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -3083,7 +3088,7 @@ mod tests {
         );
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
         assert!(
-            downloader.attempt_budget.try_retry(),
+            downloader.attempt_budget.try_retry().is_some(),
             "retry credit must not be burned by a rescue without admission"
         );
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -3115,5 +3120,171 @@ mod tests {
         assert_eq!(output.used_bucket_idx, 1);
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Debug)]
+    struct CompleteAfterTimer {
+        requests: Arc<AtomicUsize>,
+        primary_missing: bool,
+        budget: Arc<std::sync::OnceLock<crate::object_store::budget::AttemptBudget>>,
+        hedge_bucket: Option<BucketName>,
+        saw_credit_spent: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl HttpConnector for CompleteAfterTimer {
+        fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+            let request_idx = self.requests.fetch_add(1, Ordering::SeqCst);
+            let primary_missing = self.primary_missing;
+            let budget = self.budget.clone();
+            let hedge_bucket = self.hedge_bucket.clone();
+            let saw_credit_spent = self.saw_credit_spent.clone();
+            let start = tokio::time::Instant::now();
+            HttpConnectorFuture::new(async move {
+                if request_idx == 0 {
+                    // Return Pending on the first poll after the timer fires so the follow-up is
+                    // pushed unpolled, then finish on the next poll before it can start.
+                    let mut armed = false;
+                    std::future::poll_fn(|_| {
+                        if tokio::time::Instant::now() > start {
+                            if armed {
+                                return std::task::Poll::Ready(());
+                            }
+                            armed = true;
+                        }
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                    let budget = budget.get().expect("budget initialized");
+                    let spent = match &hedge_bucket {
+                        Some(bucket) => budget.try_hedge(bucket).is_none(),
+                        None => budget.try_retry().is_none(),
+                    };
+                    saw_credit_spent.store(spent, Ordering::SeqCst);
+                    if primary_missing {
+                        return Ok(HttpResponse::new(
+                            404.try_into().unwrap(),
+                            SdkBody::from("<Error><Code>NoSuchKey</Code></Error>"),
+                        ));
+                    }
+                }
+                let mut response =
+                    HttpResponse::new(206.try_into().unwrap(), SdkBody::from("data"));
+                response
+                    .headers_mut()
+                    .insert("content-range", "bytes 0-3/4");
+                response.headers_mut().insert("content-length", "4");
+                Ok(response)
+            })
+        }
+    }
+
+    fn complete_after_timer_downloader(
+        primary_missing: bool,
+        limits: DownloadLimits,
+        hedge_bucket: Option<&str>,
+    ) -> (
+        Downloader,
+        Arc<AtomicUsize>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let budget = Arc::new(std::sync::OnceLock::new());
+        let saw_credit_spent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let downloader = downloader_with_connector(CompleteAfterTimer {
+            requests: requests.clone(),
+            primary_missing,
+            budget: budget.clone(),
+            hedge_bucket: hedge_bucket.map(|name| BucketName::new(name).unwrap()),
+            saw_credit_spent: saw_credit_spent.clone(),
+        })
+        .with_test_limits(limits)
+        .unwrap();
+        budget.set(downloader.attempt_budget.clone()).unwrap();
+        (downloader, requests, saw_credit_spent)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpolled_hedge_refunds_credit_and_omits_outcome() {
+        struct Case {
+            primary_missing: bool,
+            overload_peer: bool,
+            expected_used: usize,
+            expected_requests: usize,
+            hedge_target: &'static str,
+        }
+
+        for case in [
+            Case {
+                primary_missing: false,
+                overload_peer: false,
+                expected_used: 0,
+                expected_requests: 1,
+                hedge_target: "peer",
+            },
+            Case {
+                primary_missing: true,
+                overload_peer: true,
+                expected_used: 1,
+                expected_requests: 2,
+                hedge_target: "local",
+            },
+        ] {
+            let (downloader, requests, saw_credit_spent) = complete_after_timer_downloader(
+                case.primary_missing,
+                DownloadLimits::default(),
+                Some(case.hedge_target),
+            );
+            for bucket in ["local", "peer"] {
+                seed_latency(&downloader, bucket, 10);
+            }
+            if case.overload_peer {
+                record_outcome(&downloader, "peer", Outcome::Overload);
+            }
+            let output = fetch(&downloader, &["local", "peer"]).await;
+            assert!(
+                saw_credit_spent.load(Ordering::SeqCst),
+                "primary_missing: {}: follow-up hedge must have spent credit before primary finished",
+                case.primary_missing
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), case.expected_requests);
+            assert_eq!(output.used_bucket_idx, case.expected_used);
+            assert!(!output.hedged);
+            assert_eq!(output.hedge, None);
+            assert!(
+                downloader
+                    .attempt_budget
+                    .try_hedge(&BucketName::new(case.hedge_target).unwrap())
+                    .is_some(),
+                "primary_missing: {}: unpolled hedge must refund its credit",
+                case.primary_missing
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpolled_overload_rescue_refunds_retry_credit() {
+        let (downloader, requests, saw_credit_spent) = complete_after_timer_downloader(
+            false,
+            DownloadLimits {
+                download_timeout: Duration::from_millis(100),
+                bucket_timeout: Duration::from_millis(100),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            None,
+        );
+        for bucket in ["local", "peer"] {
+            seed_latency(&downloader, bucket, 10);
+            record_outcome(&downloader, bucket, Outcome::Overload);
+        }
+        let output = fetch(&downloader, &["local", "peer"]).await;
+        assert!(
+            saw_credit_spent.load(Ordering::SeqCst),
+            "overload rescue must have spent retry credit before primary finished"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(output.used_bucket_idx, 0);
+        assert!(!output.hedged);
+        assert!(downloader.attempt_budget.try_retry().is_some());
     }
 }

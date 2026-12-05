@@ -114,7 +114,7 @@ Each active copy reserves its expected bytes—16 MiB for a page read, or an exa
 
 ### Queueing policy
 
-- **Non-queueing copies:** early hedges, body retries, and copies launched during widespread overload (when all buckets are overloaded) never queue for admission—they require an immediate permit (or a recovery probe's reserved backup permit) so they cannot spend a budget credit and time out before starting.
+- **Non-queueing copies:** early hedges, body retries, and copies launched during widespread overload (when all buckets are overloaded) never queue for admission—they require an immediate permit (or a recovery probe's reserved backup permit) so they cannot spend a budget credit and time out before starting, and they refund their budget credit if dropped before starting.
 - **Queueing copies:** all other copies wait while they can still start by `download_deadline - timeout_allowance`.
   - A queue younger than **100 ms** is treated as absorbing a burst and waits up to that deadline.
   - Once a queue has stood for **100 ms** or longer, waiting only adds latency without improving throughput, so newly arriving copies wait at most `max(timeout_allowance, 100 ms)`.
@@ -139,7 +139,7 @@ Each active copy reserves its expected bytes—16 MiB for a page read, or an exa
 | `cachey_bucket_error_ratio` / `cachey_bucket_consecutive_failures` | Backend health outcomes |
 | `cachey_bucket_deprioritized` | Whether the bucket is currently deprioritized |
 | `cachey_bucket_hedge_delay_seconds` | Early hedge delay by `phase` (`first_byte` or `body`) and `bytes` |
-| `cachey_hedges_total` | Early hedges of successful downloads by primary `bucket`, `phase`, `target` (`primary` or `peer`), and `outcome` (`won` or `lost`) |
+| `cachey_hedges_total` | Started early hedges of successful downloads by primary `bucket`, `phase`, `target` (`primary` or `peer`), and `outcome` (`won` or `lost`) |
 | `cachey_download_latency_seconds` | Successful download latency, including admission, retries, and fallback |
 | `cachey_first_chunk_latency_seconds` | Handler time to first chunk, including cache lookup and coalescing |
 
