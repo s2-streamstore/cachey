@@ -60,22 +60,37 @@ impl AttemptBudget {
         Some(HedgePermit {
             state: self.state.clone(),
             bucket: bucket.clone(),
+            started: false,
         })
     }
 
-    pub fn try_retry(&self) -> bool {
+    pub fn try_retry(&self) -> Option<RetryPermit> {
         let mut state = self.state.lock();
         if state.retry_credits < ATTEMPT_COST {
-            return false;
+            return None;
         }
         state.retry_credits -= ATTEMPT_COST;
-        true
+        Some(RetryPermit {
+            state: self.state.clone(),
+            started: false,
+        })
     }
 }
 
+/// Refunds the hedge credit if dropped before [`Self::start`]; keeps the active hedge slot until
+/// dropped.
+#[must_use]
 pub(super) struct HedgePermit {
     state: Arc<Mutex<BudgetState>>,
     bucket: BucketName,
+    started: bool,
+}
+
+impl HedgePermit {
+    pub fn start(mut self) -> Self {
+        self.started = true;
+        self
+    }
 }
 
 impl Drop for HedgePermit {
@@ -87,6 +102,31 @@ impl Drop for HedgePermit {
             if *budget == 0 {
                 state.active_by_bucket.remove(&self.bucket);
             }
+        }
+        if !self.started {
+            state.hedge_credits = (state.hedge_credits + ATTEMPT_COST).min(MAX_CREDITS);
+        }
+    }
+}
+
+/// Refunds the retry credit if dropped before [`Self::start`].
+#[must_use]
+pub(super) struct RetryPermit {
+    state: Arc<Mutex<BudgetState>>,
+    started: bool,
+}
+
+impl RetryPermit {
+    pub fn start(mut self) {
+        self.started = true;
+    }
+}
+
+impl Drop for RetryPermit {
+    fn drop(&mut self) {
+        if !self.started {
+            let mut state = self.state.lock();
+            state.retry_credits = (state.retry_credits + ATTEMPT_COST).min(MAX_CREDITS);
         }
     }
 }
@@ -111,7 +151,7 @@ mod tests {
             let mut permits = Vec::new();
             for bucket in initial {
                 budget.observe_success();
-                permits.push(budget.try_hedge(bucket).unwrap());
+                permits.push(budget.try_hedge(bucket).unwrap().start());
             }
             budget.observe_success();
             assert!(budget.try_hedge(next).is_none());
@@ -124,14 +164,14 @@ mod tests {
     fn disabling_hedges_preserves_overload_retries() {
         let bucket = BucketName::new("bucket").unwrap();
         let budget = AttemptBudget::new(0);
-        assert!(budget.try_retry());
-        assert!(!budget.try_retry());
+        budget.try_retry().unwrap().start();
+        assert!(budget.try_retry().is_none());
         for _ in 0..10 {
             budget.observe_success();
         }
         assert!(budget.try_hedge(&bucket).is_none());
-        assert!(budget.try_retry());
-        assert!(!budget.try_retry());
+        budget.try_retry().unwrap().start();
+        assert!(budget.try_retry().is_none());
     }
 
     #[test]
@@ -139,24 +179,47 @@ mod tests {
         let budget = AttemptBudget::new(5);
         let first = BucketName::new("first").unwrap();
         let second = BucketName::new("second").unwrap();
-        drop(budget.try_hedge(&first).unwrap());
+        drop(budget.try_hedge(&first).unwrap().start());
         assert!(budget.clone().try_hedge(&second).is_none());
-        assert!(budget.clone().try_retry());
-        assert!(!budget.try_retry());
+        budget.clone().try_retry().unwrap().start();
+        assert!(budget.try_retry().is_none());
         for _ in 0..10 {
             budget.observe_success();
         }
         assert!(budget.try_hedge(&first).is_none());
-        assert!(budget.try_retry());
-        assert!(!budget.try_retry());
+        budget.try_retry().unwrap().start();
+        assert!(budget.try_retry().is_none());
         for _ in 0..9 {
             budget.observe_success();
         }
         assert!(budget.try_hedge(&first).is_none());
         budget.observe_success();
-        drop(budget.clone().try_hedge(&second).unwrap());
-        assert!(budget.try_retry());
+        drop(budget.clone().try_hedge(&second).unwrap().start());
+        budget.try_retry().unwrap().start();
         assert!(budget.try_hedge(&first).is_none());
-        assert!(!budget.try_retry());
+        assert!(budget.try_retry().is_none());
+    }
+
+    #[test]
+    fn unstarted_permits_refund_credits_up_to_cap() {
+        let bucket = BucketName::new("bucket").unwrap();
+        let budget = AttemptBudget::new(10);
+        for _ in 0..160 {
+            budget.observe_success();
+        }
+        let hedge = budget.try_hedge(&bucket).unwrap();
+        let retry = budget.try_retry().unwrap();
+        // Nine successes bring each budget from 1500 to 1590, so dropping the unstarted permits
+        // fails if either the refund (1590) or the MAX_CREDITS cap (1690) is missing.
+        for _ in 0..9 {
+            budget.observe_success();
+        }
+        drop(hedge);
+        drop(retry);
+        let state = budget.state.lock();
+        assert_eq!(state.hedge_credits, super::MAX_CREDITS);
+        assert_eq!(state.retry_credits, super::MAX_CREDITS);
+        assert_eq!(state.active_hedges, 0);
+        assert!(state.active_by_bucket.is_empty());
     }
 }

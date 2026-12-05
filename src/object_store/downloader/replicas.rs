@@ -23,7 +23,7 @@ use super::{
 use crate::{
     object_store::{
         admission::DownloadPermit,
-        budget::HedgePermit,
+        budget::{HedgePermit, RetryPermit},
         stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
     },
     types::{BucketNameSet, ObjectKey},
@@ -141,9 +141,14 @@ impl ReplicaStates {
     }
 }
 
+enum AttemptCredit {
+    Hedge(HedgePhase, HedgePermit),
+    Retry(RetryPermit),
+}
+
 struct AttemptPermits {
     admission: DownloadPermit,
-    hedge: Option<HedgePermit>,
+    credit: Option<AttemptCredit>,
 }
 
 struct InFlightCopy<'a>(&'a AtomicUsize);
@@ -170,13 +175,14 @@ struct ReplicaRequest<'a> {
     copies_in_flight: AtomicUsize,
     /// Whether a copy started while another was in flight.
     hedged: AtomicBool,
+    /// The early hedge that started, if any.
+    started_hedge: OnceLock<(HedgePhase, usize)>,
 }
 
 struct CopyAttempt {
     index: usize,
     model: LatencyModel,
     is_primary: bool,
-    is_hedge: bool,
     probe: Option<ProbePermit>,
     permits: Option<AttemptPermits>,
 }
@@ -220,7 +226,6 @@ impl ReplicaRequest<'_> {
             index,
             model,
             is_primary,
-            is_hedge,
             probe,
             permits,
         } = copy;
@@ -230,12 +235,12 @@ impl ReplicaRequest<'_> {
         } else {
             &own_timeline
         };
-        let (hedge, admission) = match permits {
-            Some(permits) => (permits.hedge, Some(permits.admission)),
+        let (admission, credit) = match permits {
+            Some(permits) => (Some(permits.admission), permits.credit),
             None => (None, None),
         };
-        let hedge_config = hedge.as_ref().map(|_| self.config.single_attempt());
-        let _hedge = hedge;
+        let is_hedge = matches!(credit, Some(AttemptCredit::Hedge(..)));
+        let hedge_config = is_hedge.then(|| self.config.single_attempt());
         let request = PieceRequest {
             bucket: &self.buckets[index],
             object: self.object,
@@ -252,7 +257,18 @@ impl ReplicaRequest<'_> {
             unmeasured: self.unmeasured(),
             probe,
         }
-        .execute(admission, async || {
+        .execute(admission, async move || {
+            let _hedge = match credit {
+                Some(AttemptCredit::Hedge(phase, permit)) => {
+                    let _ = self.started_hedge.set((phase, index));
+                    Some(permit.start())
+                }
+                Some(AttemptCredit::Retry(permit)) => {
+                    permit.start();
+                    None
+                }
+                None => None,
+            };
             if self.copies_in_flight.fetch_add(1, Ordering::Relaxed) > 0 {
                 self.hedged.store(true, Ordering::Relaxed);
             }
@@ -329,6 +345,50 @@ impl Followups<'_> {
             })
     }
 
+    fn select_bucket(
+        &self,
+        routing: &RoutingSnapshot,
+        trigger: Trigger,
+        idle: bool,
+        now: Instant,
+        remaining: Duration,
+    ) -> Option<usize> {
+        let untried = |index: usize| !self.states.buckets[index].tried;
+        match trigger {
+            Trigger::Rescue(rescue) => routing
+                .feasible(rescue.index, rescue.budget)
+                .then_some(rescue.index),
+            Trigger::Hedge(_) => routing
+                .best(
+                    |index| {
+                        untried(index)
+                            && !routing.overloaded(index)
+                            && routing.feasible(index, remaining)
+                    },
+                    remaining,
+                )
+                .or_else(|| {
+                    let primary = self.request.primary;
+                    (!routing.overloaded(primary) && self.has_time(routing, primary, now))
+                        .then_some(primary)
+                }),
+            Trigger::Fallback => routing.best(untried, remaining).or_else(|| {
+                if self.retried || !idle {
+                    return None;
+                }
+                routing.best(
+                    |index| {
+                        let bucket = &self.states.buckets[index];
+                        bucket.body_failed
+                            && !bucket.settled()
+                            && self.has_time(routing, index, now)
+                    },
+                    remaining,
+                )
+            }),
+        }
+    }
+
     /// Prefer untried buckets. Retry a failed body only after other copies finish,
     /// at most once per download and within the retry budget.
     fn next(&mut self, trigger: Trigger, idle: bool) -> Option<CopyAttempt> {
@@ -352,40 +412,7 @@ impl Followups<'_> {
             self.request.bytes,
             downloader.limits,
         );
-        let untried = |index: usize| !self.states.buckets[index].tried;
-        let index = match trigger {
-            Trigger::Rescue(rescue) => routing
-                .feasible(rescue.index, rescue.budget)
-                .then_some(rescue.index)?,
-            Trigger::Hedge(_) => routing
-                .best(
-                    |index| {
-                        untried(index)
-                            && !routing.overloaded(index)
-                            && routing.feasible(index, remaining)
-                    },
-                    remaining,
-                )
-                .or_else(|| {
-                    let primary = self.request.primary;
-                    (!routing.overloaded(primary) && self.has_time(&routing, primary, now))
-                        .then_some(primary)
-                })?,
-            Trigger::Fallback => routing.best(untried, remaining).or_else(|| {
-                if self.retried || !idle {
-                    return None;
-                }
-                routing.best(
-                    |index| {
-                        let bucket = &self.states.buckets[index];
-                        bucket.body_failed
-                            && !bucket.settled()
-                            && self.has_time(&routing, index, now)
-                    },
-                    remaining,
-                )
-            })?,
-        };
+        let index = self.select_bucket(&routing, trigger, idle, now, remaining)?;
         let overloaded = routing.all_overloaded();
         let retrying = !early && self.states.buckets[index].tried;
         // Hedges, retries, and overload copies never queue for admission, so a copy
@@ -401,29 +428,31 @@ impl Followups<'_> {
         } else {
             None
         };
-        if (overloaded || retrying) && !downloader.attempt_budget.try_retry() {
-            self.retry_budget_exhausted |= overloaded;
-            return None;
-        }
-        self.retried |= retrying;
-        let hedge = if early {
-            Some(
+        let credit = if let Trigger::Hedge(phase) = trigger {
+            Some(AttemptCredit::Hedge(
+                phase,
                 downloader
                     .attempt_budget
                     .try_hedge(&self.request.buckets[index])?,
-            )
+            ))
+        } else if overloaded || retrying {
+            let Some(permit) = downloader.attempt_budget.try_retry() else {
+                self.retry_budget_exhausted |= overloaded;
+                return None;
+            };
+            Some(AttemptCredit::Retry(permit))
         } else {
             None
         };
+        self.retried |= retrying;
         let permits = admission
             .or_else(|| self.backup_admission.take())
-            .map(|admission| AttemptPermits { admission, hedge });
+            .map(|admission| AttemptPermits { admission, credit });
         self.started(index);
         Some(CopyAttempt {
             index,
             model: routing.model(index).clone(),
             is_primary: false,
-            is_hedge: early,
             probe: None,
             permits,
         })
@@ -472,6 +501,7 @@ impl Downloader {
             finished_body_bytes: OnceLock::new(),
             copies_in_flight: AtomicUsize::new(0),
             hedged: AtomicBool::new(false),
+            started_hedge: OnceLock::new(),
         };
         let mut rescues = routing.rescue_schedule(primary, probing);
         let mut followups = Followups {
@@ -490,14 +520,13 @@ impl Downloader {
         );
         let mut active = Vec::with_capacity(MAX_CONCURRENT_COPIES);
         active.push((primary, Box::pin(request.attempt(primary_copy))));
-        let mut launched_hedge = None;
         while !active.is_empty() {
             let trigger = select! {
                 biased;
                 Completion { index, is_primary, is_hedge, result } = next_completion(&mut active) => {
                     let error = match result {
                         Ok(piece) => {
-                            let hedge = launched_hedge.map(|(phase, bucket)| Hedge {
+                            let hedge = request.started_hedge.get().map(|&(phase, bucket)| Hedge {
                                 phase,
                                 same_bucket: bucket == primary,
                                 won: is_hedge,
@@ -528,9 +557,8 @@ impl Downloader {
             if active.len() < MAX_CONCURRENT_COPIES
                 && let Some(copy) = followups.next(trigger, active.is_empty())
             {
-                if let Trigger::Hedge(phase) = trigger {
+                if matches!(trigger, Trigger::Hedge(_)) {
                     hedge.disarm();
-                    launched_hedge = Some((phase, copy.index));
                 }
                 active.push((copy.index, Box::pin(request.attempt(copy))));
             }
@@ -561,11 +589,10 @@ impl Downloader {
             index,
             model: routing.model(index).clone(),
             is_primary: true,
-            is_hedge: false,
             probe,
             permits: admission.map(|admission| AttemptPermits {
                 admission,
-                hedge: None,
+                credit: None,
             }),
         };
         (copy, backup_admission)
