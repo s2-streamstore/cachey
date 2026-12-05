@@ -4,9 +4,13 @@
 )]
 
 use std::{
+    convert::Infallible,
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
+    pin::Pin,
     str::FromStr,
+    sync::Arc,
+    task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 
@@ -16,10 +20,11 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use http_body::Frame;
+use http_body::{Frame, SizeHint};
 use http_body_util::StreamBody;
+use parking_lot::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, instrument, warn};
 
@@ -27,7 +32,7 @@ use crate::{
     object_store::{DownloadError, RequestConfig},
     service::{
         CacheyService, Chunk, FetchPlan, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError,
-        metrics,
+        SlidingThroughput, metrics,
     },
     types::{BucketName, BucketNameSet, ObjectKey, ObjectKind},
 };
@@ -37,6 +42,45 @@ static C0_BUCKET_HEADER: HeaderName = HeaderName::from_static("c0-bucket");
 static C0_CONFIG_HEADER: HeaderName = HeaderName::from_static("c0-config");
 static C0_OBJECT_SIZE_HEADER: HeaderName = HeaderName::from_static("c0-object-size");
 static C0_EXACT_HEADER: HeaderName = HeaderName::from_static("c0-exact");
+
+/// Records egress when Hyper polls the chunk rather than when the response is built.
+struct SingleChunkBody {
+    data: Option<Bytes>,
+    egress_throughput: Arc<Mutex<SlidingThroughput>>,
+}
+
+impl SingleChunkBody {
+    fn new(data: Bytes, egress_throughput: Arc<Mutex<SlidingThroughput>>) -> Self {
+        Self {
+            data: (!data.is_empty()).then_some(data),
+            egress_throughput,
+        }
+    }
+}
+
+impl http_body::Body for SingleChunkBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let Some(data) = self.data.take() else {
+            return Poll::Ready(None);
+        };
+        self.egress_throughput.lock().record(data.len());
+        Poll::Ready(Some(Ok(Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.data.as_ref().map_or(0, Bytes::len) as u64)
+    }
+}
 
 fn on_chunk_error(
     kind: &ObjectKind,
@@ -332,13 +376,12 @@ pub async fn fetch(
             if method == axum::http::Method::HEAD {
                 return (StatusCode::PARTIAL_CONTENT, headers).into_response();
             }
-            egress_throughput.lock().record(chunk.data.len());
             // A single-chunk body lets hyper set END_STREAM on the final DATA frame instead of
             // sending a trailing empty HEADERS frame over HTTP/2.
             return (
                 StatusCode::PARTIAL_CONTENT,
                 headers,
-                axum::body::Body::from(chunk.data),
+                axum::body::Body::new(SingleChunkBody::new(chunk.data, egress_throughput)),
             )
                 .into_response();
         }
@@ -378,11 +421,10 @@ pub async fn fetch(
         // Stop waiting for pages beyond EOF; shared cache fills can continue.
         drop(chunks);
         metrics::fetch_request_count(&kind, &method, "success");
-        egress_throughput.lock().record(first_chunk.data.len());
         return (
             StatusCode::PARTIAL_CONTENT,
             headers,
-            axum::body::Body::from(first_chunk.data),
+            axum::body::Body::new(SingleChunkBody::new(first_chunk.data, egress_throughput)),
         )
             .into_response();
     }
