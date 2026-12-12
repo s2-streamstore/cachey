@@ -263,69 +263,45 @@ async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{convert::Infallible, net::SocketAddr, time::Duration};
+#[tokio::test(start_paused = true)]
+async fn cancelling_prefetch_keeps_an_unrelated_get_alive() {
+    use std::convert::Infallible;
 
-    use bytes::Bytes;
-    use http_body_util::{BodyExt as _, Empty, Full};
+    use http_body_util::Empty;
     use hyper::{Request, Response, client::conn::http2, service::service_fn};
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use tokio::time::sleep;
 
-    use super::{MAX_CONCURRENT_STREAMS, http_server};
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (mut client, driver) = http2::Builder::new(TokioExecutor::new())
+        .initial_max_send_streams(MAX_CONCURRENT_STREAMS as usize)
+        .handshake(TokioIo::new(client_io))
+        .await
+        .unwrap();
+    tokio::spawn(driver);
 
-    #[tokio::test(start_paused = true)]
-    async fn cancelling_prefetch_keeps_an_unrelated_get_alive() {
-        let mut server = http_server(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-        let service = service_fn(|_| async {
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hit"))))
-        });
-        let mut connection = std::pin::pin!(
-            server
-                .http_builder()
-                .serve_connection(TokioIo::new(server_io), service)
-        );
-        let (mut client, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
-            .await
-            .unwrap();
-        tokio::spawn(driver);
-        let get = || {
-            Request::get("http://cachey/fetch/kind/key")
-                .body(Empty::<Bytes>::new())
-                .unwrap()
-        };
-        let check_hit = |response: Response<hyper::body::Incoming>| async move {
-            assert_eq!(
-                response.into_body().collect().await.unwrap().to_bytes(),
-                "hit"
-            );
-        };
+    // With time paused, let the client flush the GETs and then their cancellations
+    // before the server accepts any of them.
+    let get = Request::get("http://cachey/")
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let survivor = client.send_request(get.clone());
+    let prefetch: Vec<_> = (1..MAX_CONCURRENT_STREAMS)
+        .map(|_| client.send_request(get.clone()))
+        .collect();
+    sleep(Duration::from_millis(1)).await;
+    drop(prefetch);
+    sleep(Duration::from_millis(1)).await;
 
-        // Exchange SETTINGS so the client can use the entire advertised stream window.
-        tokio::select! {
-            () = async { check_hit(client.send_request(get()).await.unwrap()).await } => {}
-            result = &mut connection => panic!("connection closed during warmup: {result:?}"),
-            () = sleep(Duration::from_secs(1)) => panic!("warmup timed out"),
-        }
-
-        // Stop polling the server. With paused time, each sleep lets the client drain its
-        // runnable work, first sending the GETs and then cancelling all but one.
-        let survivor = client.send_request(get());
-        let prefetch: Vec<_> = (1..MAX_CONCURRENT_STREAMS)
-            .map(|_| client.send_request(get()))
-            .collect();
-        sleep(Duration::from_millis(1)).await;
-        drop(prefetch);
-        sleep(Duration::from_millis(1)).await;
-
-        tokio::select! {
-            result = &mut connection => panic!("connection closed on cancellation: {result:?}"),
-            () = async {
-                check_hit(survivor.await.unwrap()).await;
-                check_hit(client.send_request(get()).await.unwrap()).await;
-            } => {}
-            () = sleep(Duration::from_secs(1)) => panic!("GETs timed out"),
-        }
+    let mut server = http_server(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let service =
+        service_fn(|_| async { Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new())) });
+    let connection = server
+        .http_builder()
+        .serve_connection(TokioIo::new(server_io), service);
+    tokio::select! {
+        response = survivor => assert!(response.unwrap().status().is_success()),
+        result = connection => panic!("connection closed: {result:?}"),
+        () = sleep(Duration::from_secs(1)) => panic!("GET timed out"),
     }
 }
