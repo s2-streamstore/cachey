@@ -21,6 +21,8 @@ use cachey::{
 use clap::{ArgAction, Args as ArgGroup, Parser};
 use tracing::{debug, info, warn};
 
+const MAX_CONCURRENT_STREAMS: u32 = 1024;
+
 #[derive(ArgGroup, Debug)]
 struct DiskCacheGroup {
     /// Path to disk cache storage, which may be a directory or block device
@@ -178,12 +180,7 @@ async fn main() -> eyre::Result<()> {
         .await?
         .into_router();
 
-    let mut server = axum_server::bind(addr)
-        .handle(server_handle)
-        .accept_error_handler(on_accept_error);
-    // Clients share one HTTP/2 connection per pod, so allow multiplexing beyond hyper's default
-    // of 200 concurrent streams.
-    server.http_builder().http2().max_concurrent_streams(1024);
+    let server = http_server(addr).handle(server_handle);
     let tcp_acceptor = TcpConfigAcceptor::new(tcp_socket_config());
     let make_service = app.into_make_service();
     if let Some(rustls_config) = rustls_config {
@@ -198,6 +195,19 @@ async fn main() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+fn http_server(addr: SocketAddr) -> axum_server::Server<SocketAddr> {
+    let mut server = axum_server::bind(addr).accept_error_handler(on_accept_error);
+    // Clients share a connection per pod. Cancelled prefetches still in the accept queue
+    // count separately from active streams. Allow one full batch so cancelling a read
+    // doesn't close the connection for unrelated requests.
+    server
+        .http_builder()
+        .http2()
+        .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+        .max_pending_accept_reset_streams(MAX_CONCURRENT_STREAMS as usize);
+    server
 }
 
 fn on_accept_error(remote_addr: Option<&SocketAddr>, error: &std::io::Error) {
@@ -250,4 +260,48 @@ async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
     }
 
     handle.graceful_shutdown(Some(Duration::from_secs(30)));
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn cancelling_prefetch_keeps_an_unrelated_get_alive() {
+    use std::convert::Infallible;
+
+    use http_body_util::Empty;
+    use hyper::{Request, Response, client::conn::http2, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::time::sleep;
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (mut client, driver) = http2::Builder::new(TokioExecutor::new())
+        .initial_max_send_streams(MAX_CONCURRENT_STREAMS as usize)
+        .handshake(TokioIo::new(client_io))
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+
+    // With time paused, let the client flush the GETs and then their cancellations
+    // before the server accepts any of them.
+    let get = Request::get("http://cachey/")
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let survivor = client.send_request(get.clone());
+    let prefetch: Vec<_> = (1..MAX_CONCURRENT_STREAMS)
+        .map(|_| client.send_request(get.clone()))
+        .collect();
+    sleep(Duration::from_millis(1)).await;
+    drop(prefetch);
+    sleep(Duration::from_millis(1)).await;
+
+    let mut server = http_server(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let service =
+        service_fn(|_| async { Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new())) });
+    let connection = server
+        .http_builder()
+        .serve_connection(TokioIo::new(server_io), service);
+    tokio::select! {
+        response = survivor => assert!(response.unwrap().status().is_success()),
+        result = connection => panic!("connection closed: {result:?}"),
+        () = sleep(Duration::from_secs(1)) => panic!("GET timed out"),
+    }
 }
