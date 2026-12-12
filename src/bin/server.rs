@@ -21,6 +21,8 @@ use cachey::{
 use clap::{ArgAction, Args as ArgGroup, Parser};
 use tracing::{debug, info, warn};
 
+const MAX_CONCURRENT_STREAMS: u32 = 1024;
+
 #[derive(ArgGroup, Debug)]
 struct DiskCacheGroup {
     /// Path to disk cache storage, which may be a directory or block device
@@ -178,12 +180,7 @@ async fn main() -> eyre::Result<()> {
         .await?
         .into_router();
 
-    let mut server = axum_server::bind(addr)
-        .handle(server_handle)
-        .accept_error_handler(on_accept_error);
-    // Clients share one HTTP/2 connection per pod, so allow multiplexing beyond hyper's default
-    // of 200 concurrent streams.
-    server.http_builder().http2().max_concurrent_streams(1024);
+    let server = http_server(addr).handle(server_handle);
     let tcp_acceptor = TcpConfigAcceptor::new(tcp_socket_config());
     let make_service = app.into_make_service();
     if let Some(rustls_config) = rustls_config {
@@ -198,6 +195,19 @@ async fn main() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+fn http_server(addr: SocketAddr) -> axum_server::Server<SocketAddr> {
+    let mut server = axum_server::bind(addr).accept_error_handler(on_accept_error);
+    // Clients share a connection per pod. Cancelled prefetches still in the accept queue
+    // count separately from active streams. Allow one full batch so cancelling a read
+    // doesn't close the connection for unrelated requests.
+    server
+        .http_builder()
+        .http2()
+        .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+        .max_pending_accept_reset_streams(MAX_CONCURRENT_STREAMS as usize);
+    server
 }
 
 fn on_accept_error(remote_addr: Option<&SocketAddr>, error: &std::io::Error) {
@@ -250,4 +260,72 @@ async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
     }
 
     handle.graceful_shutdown(Some(Duration::from_secs(30)));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, net::SocketAddr, time::Duration};
+
+    use bytes::Bytes;
+    use http_body_util::{BodyExt as _, Empty, Full};
+    use hyper::{Request, Response, client::conn::http2, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::time::sleep;
+
+    use super::{MAX_CONCURRENT_STREAMS, http_server};
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_prefetch_keeps_an_unrelated_get_alive() {
+        let mut server = http_server(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let service = service_fn(|_| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hit"))))
+        });
+        let mut connection = std::pin::pin!(
+            server
+                .http_builder()
+                .serve_connection(TokioIo::new(server_io), service)
+        );
+        let (mut client, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+            .await
+            .unwrap();
+        tokio::spawn(driver);
+        let get = || {
+            Request::get("http://cachey/fetch/kind/key")
+                .body(Empty::<Bytes>::new())
+                .unwrap()
+        };
+        let check_hit = |response: Response<hyper::body::Incoming>| async move {
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "hit"
+            );
+        };
+
+        // Exchange SETTINGS so the client can use the entire advertised stream window.
+        tokio::select! {
+            () = async { check_hit(client.send_request(get()).await.unwrap()).await } => {}
+            result = &mut connection => panic!("connection closed during warmup: {result:?}"),
+            () = sleep(Duration::from_secs(1)) => panic!("warmup timed out"),
+        }
+
+        // Stop polling the server. With paused time, each sleep lets the client drain its
+        // runnable work, first sending the GETs and then cancelling all but one.
+        let survivor = client.send_request(get());
+        let prefetch: Vec<_> = (1..MAX_CONCURRENT_STREAMS)
+            .map(|_| client.send_request(get()))
+            .collect();
+        sleep(Duration::from_millis(1)).await;
+        drop(prefetch);
+        sleep(Duration::from_millis(1)).await;
+
+        tokio::select! {
+            result = &mut connection => panic!("connection closed on cancellation: {result:?}"),
+            () = async {
+                check_hit(survivor.await.unwrap()).await;
+                check_hit(client.send_request(get()).await.unwrap()).await;
+            } => {}
+            () = sleep(Duration::from_secs(1)) => panic!("GETs timed out"),
+        }
+    }
 }
