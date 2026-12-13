@@ -29,15 +29,17 @@ use tokio::time::Instant;
 use tracing::{debug, instrument, warn};
 
 use crate::{
-    object_store::{DownloadError, RequestConfig},
+    object_store::DownloadError,
     service::{
         CacheyService, Chunk, FetchPlan, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError,
         SlidingThroughput, metrics,
     },
-    types::{BucketName, BucketNameSet, ObjectKey, ObjectKind},
+    types::{ObjectKey, ObjectKind, ReplicaList, ReplicaName},
 };
 
 const CONTENT_TYPE: &str = "application/octet-stream";
+static C0_BACKEND_HEADER: HeaderName = HeaderName::from_static("c0-backend");
+static C0_REPLICA_HEADER: HeaderName = HeaderName::from_static("c0-replica");
 static C0_BUCKET_HEADER: HeaderName = HeaderName::from_static("c0-bucket");
 static C0_CONFIG_HEADER: HeaderName = HeaderName::from_static("c0-config");
 static C0_OBJECT_SIZE_HEADER: HeaderName = HeaderName::from_static("c0-object-size");
@@ -90,6 +92,11 @@ fn on_chunk_error(
 ) -> (StatusCode, HeaderMap) {
     let mut headers = HeaderMap::new();
     let (status_code, metric_code) = match error {
+        ServiceError::InvalidConfig(_) => (StatusCode::BAD_REQUEST, "invalid_config"),
+        ServiceError::UnknownBackend => (StatusCode::BAD_REQUEST, "unknown_backend"),
+        ServiceError::Download(DownloadError::UnknownReplica) => {
+            (StatusCode::BAD_REQUEST, "unknown_replica")
+        }
         ServiceError::Download(DownloadError::NoSuchKey) => (StatusCode::NOT_FOUND, "not_found"),
         ServiceError::Download(DownloadError::RangeNotSatisfied { object_size, .. }) => {
             if let Some(object_size) = object_size {
@@ -112,6 +119,7 @@ fn on_chunk_error(
             | DownloadError::AdmissionExhausted { .. }
             | DownloadError::Overloaded(_),
         ) => (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
+        ServiceError::Download(DownloadError::Conflict) => (StatusCode::CONFLICT, "conflict"),
         ServiceError::ObjectSizeInconsistency { .. } => {
             (StatusCode::CONFLICT, "object_size_inconsistency")
         }
@@ -210,97 +218,52 @@ where
     }
 }
 
-impl<S> FromRequestParts<S> for RequestConfig
-where
-    S: Send + Sync,
-{
-    type Rejection = (StatusCode, &'static str);
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let Some(header_value) = parts.headers.get(&C0_CONFIG_HEADER) else {
-            return Ok(RequestConfig::default());
-        };
-
-        let header_str = header_value
-            .to_str()
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid C0-Config header encoding"))?;
-
-        let mut config = RequestConfig::default();
-
-        let parse_duration = |v: &str| -> Result<Duration, (StatusCode, &'static str)> {
-            v.parse::<u64>().map(Duration::from_millis).map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Invalid duration value in C0-Config header",
-                )
-            })
-        };
-
-        for pair in header_str.split_whitespace() {
-            let Some((key, value)) = pair.split_once('=') else {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "Malformed C0-Config header: missing '=' in key-value pair",
-                ));
-            };
-
-            match key {
-                "ct" => config.connect_timeout = Some(parse_duration(value)?),
-                "rt" => config.read_timeout = Some(parse_duration(value)?),
-                "ot" => config.operation_timeout = Some(parse_duration(value)?),
-                "oat" => config.operation_attempt_timeout = Some(parse_duration(value)?),
-                "ma" => {
-                    let max_attempts: u32 = value.parse().map_err(|_| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            "Invalid value for ma in C0-Config header",
-                        )
-                    })?;
-                    if !(1..=RequestConfig::MAX_ATTEMPTS).contains(&max_attempts) {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            "ma in C0-Config header must be between 1 and 16",
-                        ));
-                    }
-                    config.max_attempts = Some(max_attempts);
-                }
-                "ib" => config.initial_backoff = Some(parse_duration(value)?),
-                "mb" => config.max_backoff = Some(parse_duration(value)?),
-                "fps" => {
-                    config.force_path_style = Some(value.parse().map_err(|_| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            "Invalid value for fps in C0-Config header",
-                        )
-                    })?);
-                }
-                _ => {}
-            }
-        }
-
-        Ok(config)
-    }
+#[derive(Debug)]
+pub struct BackendHeaders {
+    backend: Option<HeaderValue>,
+    replicas: Vec<ReplicaName>,
+    config: Option<HeaderValue>,
 }
 
-#[derive(Debug)]
-pub struct BucketHeaders(pub Vec<BucketName>);
-
-impl<S> FromRequestParts<S> for BucketHeaders
+impl<S> FromRequestParts<S> for BackendHeaders
 where
     S: Send + Sync,
 {
     type Rejection = (StatusCode, &'static str);
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let mut names = Vec::with_capacity(3);
-        for value in parts.headers.get_all(&C0_BUCKET_HEADER) {
-            let s = value
-                .to_str()
-                .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid bucket header encoding"))?;
-            let bucket = BucketName::new(s).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-            names.push(bucket);
+        let mut backends = parts.headers.get_all(&C0_BACKEND_HEADER).iter();
+        let backend = backends.next().cloned();
+        if backends.next().is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "C0-Backend must appear at most once",
+            ));
         }
-        Ok(Self(names))
+        let replica_header = if parts.headers.contains_key(&C0_REPLICA_HEADER) {
+            if parts.headers.contains_key(&C0_BUCKET_HEADER) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Use either C0-Replica or C0-Bucket",
+                ));
+            }
+            &C0_REPLICA_HEADER
+        } else {
+            &C0_BUCKET_HEADER
+        };
+        let mut replicas = Vec::new();
+        for value in parts.headers.get_all(replica_header) {
+            let name = value
+                .to_str()
+                .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid replica header encoding"))?;
+            let replica = ReplicaName::new(name).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+            replicas.push(replica);
+        }
+        Ok(Self {
+            backend,
+            replicas,
+            config: parts.headers.remove(&C0_CONFIG_HEADER),
+        })
     }
 }
 
@@ -329,7 +292,7 @@ where
     }
 }
 
-#[instrument(skip(service))]
+#[instrument(skip(service, config))]
 #[allow(clippy::too_many_lines)]
 pub async fn fetch(
     State(service): State<CacheyService>,
@@ -337,35 +300,43 @@ pub async fn fetch(
     method: axum::http::Method,
     ReadRange { byterange, exact }: ReadRange,
     ObjectSizeHeader(object_size): ObjectSizeHeader,
-    BucketHeaders(buckets): BucketHeaders,
-    req_config: RequestConfig,
+    BackendHeaders {
+        backend,
+        replicas,
+        config,
+    }: BackendHeaders,
 ) -> Response {
     let start = Instant::now();
 
-    let buckets = if buckets.is_empty() {
-        BucketName::from(kind.clone()).into()
+    let replicas = if replicas.is_empty() {
+        ReplicaName::try_from(kind.clone()).map(ReplicaList::from)
     } else {
-        BucketNameSet::new(buckets.into_iter()).expect("non-empty set")
+        ReplicaList::new(replicas)
+    };
+    let replicas = match replicas {
+        Ok(replicas) => replicas,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
     };
 
-    debug!(%kind, ?object, ?buckets, ?byterange, "processing");
+    debug!(%kind, ?object, ?replicas, ?byterange, "processing");
 
     metrics::fetch_request_count(&kind, &method, "start");
 
     let egress_throughput = service.egress_throughput.clone();
     let request = FetchRequest {
         kind: kind.clone(),
+        backend,
         object,
-        buckets,
+        replicas,
         byterange: byterange.clone(),
         object_size,
         exact,
-        config: req_config,
+        config,
     };
 
-    let multi = match FetchPlan::new(request) {
-        FetchPlan::Error(err) => return error_response(&kind, &method, 0, &err),
-        FetchPlan::Single(single) => {
+    let multi = match FetchPlan::new(&service, request) {
+        Err(err) => return error_response(&kind, &method, 0, &err),
+        Ok(FetchPlan::Single(single)) => {
             let chunk = match single.execute(service).await {
                 Ok(chunk) => chunk,
                 Err(err) => return error_response(&kind, &method, 0, &err),
@@ -385,7 +356,7 @@ pub async fn fetch(
             )
                 .into_response();
         }
-        FetchPlan::Multi(multi) => multi,
+        Ok(FetchPlan::Multi(multi)) => multi,
     };
 
     let concurrency = if method == axum::http::Method::HEAD {
@@ -513,7 +484,7 @@ fn c0_status(chunk: &Chunk) -> HeaderValue {
         "{}-{}; {}; {}",
         chunk.range.start,
         chunk.range.end - 1,
-        chunk.bucket,
+        chunk.replica,
         chunk.cached_at.map_or(0, NonZeroU32::get)
     )
     .unwrap();
@@ -521,13 +492,14 @@ fn c0_status(chunk: &Chunk) -> HeaderValue {
     HeaderValue::from_maybe_shared(buf.freeze()).expect("valid header value")
 }
 
-pub async fn metrics(State(service): State<CacheyService>) -> impl IntoResponse {
-    service.observe_metrics();
-    let metrics = metrics::gather();
-    (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        metrics,
-    )
+pub async fn metrics(
+    State(service): State<CacheyService>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let body = service.metrics_text().map_err(|error| {
+        warn!(%error, "Failed to encode Prometheus metrics");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body))
 }
 
 #[derive(serde::Serialize)]
@@ -614,24 +586,47 @@ mod tests {
     };
 
     use super::{
-        C0_CONFIG_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ObjectSizeHeader, ReadRange,
-        on_chunk_error,
+        C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ObjectSizeHeader, ReadRange, on_chunk_error,
     };
     use crate::{
-        object_store::{DownloadError, RequestConfig},
+        object_store::DownloadError,
         service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, metrics},
-        types::{BucketName, ObjectKind},
+        types::{ObjectKind, ReplicaList, ReplicaName},
     };
 
-    async fn parse_c0_config(
-        header_value: Option<HeaderValue>,
-    ) -> Result<RequestConfig, (StatusCode, &'static str)> {
-        let mut request = Request::new(());
-        if let Some(value) = header_value {
-            request.headers_mut().insert(&C0_CONFIG_HEADER, value);
+    #[tokio::test]
+    async fn replica_headers_preserve_preference_and_reject_mixed_names() {
+        for header in ["c0-replica", "c0-bucket"] {
+            let request = Request::builder()
+                .header(header, "b")
+                .header(header, "a")
+                .header(header, "b")
+                .body(())
+                .unwrap();
+            let (mut parts, ()) = request.into_parts();
+            let names = super::BackendHeaders::from_request_parts(&mut parts, &())
+                .await
+                .unwrap()
+                .replicas;
+            assert_eq!(
+                ReplicaList::new(names)
+                    .unwrap()
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .collect::<Vec<&str>>(),
+                ["b", "a"]
+            );
         }
+        let request = Request::builder()
+            .header("c0-replica", "a")
+            .header("c0-bucket", "b")
+            .body(())
+            .unwrap();
         let (mut parts, ()) = request.into_parts();
-        RequestConfig::from_request_parts(&mut parts, &()).await
+        let error = super::BackendHeaders::from_request_parts(&mut parts, &())
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
     }
 
     async fn parse_read_range(
@@ -718,34 +713,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn c0_config_preserves_unspecified_settings() {
-        assert_eq!(
-            parse_c0_config(None).await.unwrap(),
-            RequestConfig::default()
-        );
-        assert_eq!(
-            parse_c0_config(Some(HeaderValue::from_static("ct=1000")))
-                .await
-                .unwrap(),
-            RequestConfig {
-                connect_timeout: Some(Duration::from_secs(1)),
-                ..RequestConfig::default()
-            }
-        );
-    }
-
     #[test]
     fn download_timeout_returns_gateway_timeout() {
         let error = ServiceError::Download(DownloadError::Timeout {
-            bucket: BucketName::new("bucket").unwrap(),
+            replica: ReplicaName::new("bucket").unwrap(),
             timeout: Duration::from_secs(5),
         });
         let kind = ObjectKind::new("timeout-error").unwrap();
         for (chunk_idx, phase) in [(0, "init"), (1, "later")] {
             let (status, _) = on_chunk_error(&kind, &Method::GET, chunk_idx, &error);
             assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-            let snapshot = metrics::gather();
+            let snapshot = metrics::gather(&[]).unwrap();
             assert!(std::str::from_utf8(&snapshot).unwrap().contains(&format!(
                 "cachey_fetch_requests_total{{kind=\"timeout-error\",method=\"GET\",status=\"failed:{phase}:timeout\"}} 1\n"
             )));
@@ -771,84 +749,10 @@ mod tests {
             );
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         }
-        let snapshot = metrics::gather();
+        let snapshot = metrics::gather(&[]).unwrap();
         assert!(std::str::from_utf8(&snapshot).unwrap().contains(
             "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:overloaded\"} 3\n"
         ));
-    }
-
-    #[tokio::test]
-    async fn c0_config_parses_settings_and_ignores_unknown_keys() {
-        let config = parse_c0_config(Some(HeaderValue::from_static(
-            "ct=1000 rt=2000 ot=3000 oat=1500 unknown=123 ib=100 mb=5000 ma=3 fps=true",
-        )))
-        .await
-        .unwrap();
-        assert_eq!(
-            config,
-            RequestConfig {
-                connect_timeout: Some(Duration::from_secs(1)),
-                read_timeout: Some(Duration::from_secs(2)),
-                operation_timeout: Some(Duration::from_secs(3)),
-                operation_attempt_timeout: Some(Duration::from_millis(1500)),
-                initial_backoff: Some(Duration::from_millis(100)),
-                max_backoff: Some(Duration::from_secs(5)),
-                max_attempts: Some(3),
-                force_path_style: Some(true),
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn c0_config_rejects_invalid_headers() {
-        for (value, message) in [
-            (
-                HeaderValue::from_static("ct1000"),
-                "Malformed C0-Config header: missing '=' in key-value pair",
-            ),
-            (
-                HeaderValue::from_static("ct=invalid"),
-                "Invalid duration value in C0-Config header",
-            ),
-            (
-                HeaderValue::from_static("ma=invalid"),
-                "Invalid value for ma in C0-Config header",
-            ),
-            (
-                HeaderValue::from_static("ma=0"),
-                "ma in C0-Config header must be between 1 and 16",
-            ),
-            (
-                HeaderValue::from_static("ma=17"),
-                "ma in C0-Config header must be between 1 and 16",
-            ),
-            (
-                HeaderValue::from_static("ma=4294967295"),
-                "ma in C0-Config header must be between 1 and 16",
-            ),
-            (
-                HeaderValue::from_static("fps=1"),
-                "Invalid value for fps in C0-Config header",
-            ),
-            (
-                HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
-                "Invalid C0-Config header encoding",
-            ),
-        ] {
-            assert_eq!(
-                parse_c0_config(Some(value)).await.unwrap_err(),
-                (StatusCode::BAD_REQUEST, message)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn c0_config_accepts_max_attempts_bounds() {
-        for max_attempts in [1, RequestConfig::MAX_ATTEMPTS] {
-            let header = HeaderValue::from_str(&format!("ma={max_attempts}")).unwrap();
-            let config = parse_c0_config(Some(header)).await.unwrap();
-            assert_eq!(config.max_attempts, Some(max_attempts));
-        }
     }
 
     #[tokio::test]

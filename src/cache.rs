@@ -16,7 +16,7 @@ use mixtrics::registry::prometheus_0_14::PrometheusMetricsRegistry;
 
 use crate::{
     service::{MAX_OBJECT_SIZE, PAGE_SIZE},
-    types::{BucketName, ObjectKey, ObjectKind},
+    types::{ObjectKey, ObjectKind, ReplicaName},
 };
 
 /// A full page in foyer's write buffer and disk blocks: the page plus key, value header and
@@ -282,7 +282,7 @@ impl foyer::Code for CacheKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheValue {
-    pub bucket: BucketName,
+    pub replica: ReplicaName,
     pub mtime: u32,
     pub data: Bytes,
     pub object_size: u64,
@@ -291,7 +291,7 @@ pub struct CacheValue {
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct CacheValueHeader(
-    // 1B: 1b reserved | 1b empty flag | 6b for bucket name length
+    // 1B: 1b reserved | 1b empty flag | 6b for replica name length
     // 5B: object size
     // 3B: data_len_minus_one (ignored if empty flag set)
     // 4B: mtime
@@ -301,17 +301,17 @@ struct CacheValueHeader(
 
 impl CacheValueHeader {
     fn new(
-        bucket_name_len: usize,
+        replica_name_len: usize,
         object_size: u64,
         mtime: u32,
         data_len: usize,
         cached_at: u32,
     ) -> Result<Self, &'static str> {
-        if bucket_name_len == 0 {
-            return Err("Bucket name length cannot be zero");
+        if replica_name_len == 0 {
+            return Err("Replica name length cannot be zero");
         }
-        if bucket_name_len > (1 << 6) {
-            return Err("Bucket name length exceeds limit");
+        if replica_name_len > (1 << 6) {
+            return Err("Replica name length exceeds limit");
         }
         const {
             assert!(MAX_OBJECT_SIZE < (1 << 40));
@@ -324,7 +324,7 @@ impl CacheValueHeader {
         }
         let data_len_minus_one = (data_len as u32).saturating_sub(1);
         let mut bytes = [0; 17];
-        bytes[0] = u8::from(data_len == 0) << 6 | ((bucket_name_len - 1) as u8 & 0b0011_1111);
+        bytes[0] = u8::from(data_len == 0) << 6 | ((replica_name_len - 1) as u8 & 0b0011_1111);
         bytes[1..6].copy_from_slice(&object_size.to_be_bytes()[3..]);
         bytes[6..9].copy_from_slice(&data_len_minus_one.to_be_bytes()[1..]);
         bytes[9..13].copy_from_slice(&mtime.to_be_bytes());
@@ -332,7 +332,7 @@ impl CacheValueHeader {
         Ok(Self(bytes))
     }
 
-    fn bucket_name_len(self) -> usize {
+    fn replica_name_len(self) -> usize {
         ((self.0[0] & 0b0011_1111) as usize) + 1
     }
 
@@ -376,12 +376,12 @@ impl CacheValueHeader {
 
 /// Format:
 /// - header
-/// - bucket
+/// - replica
 /// - data
 impl foyer::Code for CacheValue {
     fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
         let flag = CacheValueHeader::new(
-            self.bucket.len(),
+            self.replica.len(),
             self.object_size,
             self.mtime,
             self.data.len(),
@@ -389,7 +389,7 @@ impl foyer::Code for CacheValue {
         )
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?;
         writer.write_all(&flag.to_bytes())?;
-        writer.write_all(self.bucket.as_bytes())?;
+        writer.write_all(self.replica.as_bytes())?;
         writer.write_all(&self.data)?;
         Ok(())
     }
@@ -405,16 +405,16 @@ impl foyer::Code for CacheValue {
                 .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?
         };
 
-        let bucket = {
-            let mut buf = BytesMut::zeroed(header.bucket_name_len());
+        let replica = {
+            let mut buf = BytesMut::zeroed(header.replica_name_len());
             reader.read_exact(&mut buf)?;
             let str = CompactString::from_utf8(buf).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "Invalid UTF-8 in bucket name",
+                    "Invalid UTF-8 in replica name",
                 )
             })?;
-            BucketName::new(str)
+            ReplicaName::new(str)
                 .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?
         };
 
@@ -435,7 +435,7 @@ impl foyer::Code for CacheValue {
         };
 
         Ok(Self {
-            bucket,
+            replica,
             object_size: header.object_size(),
             mtime: header.mtime(),
             data,
@@ -444,7 +444,7 @@ impl foyer::Code for CacheValue {
     }
 
     fn estimated_size(&self) -> usize {
-        size_of::<CacheValueHeader>() + self.bucket.len() + self.data.len()
+        size_of::<CacheValueHeader>() + self.replica.len() + self.data.len()
     }
 }
 
@@ -462,7 +462,7 @@ mod tests {
     };
     use crate::{
         service::PAGE_SIZE,
-        types::{BucketName, ObjectKey, ObjectKind},
+        types::{ObjectKey, ObjectKind, ReplicaName},
     };
 
     async fn disk_backed_cache(
@@ -495,7 +495,7 @@ mod tests {
                     range: page_id * PAGE_SIZE..(page_id + 1) * PAGE_SIZE,
                 };
                 let value = CacheValue {
-                    bucket: BucketName::new("b".repeat(64)).unwrap(),
+                    replica: ReplicaName::new("b".repeat(64)).unwrap(),
                     mtime: 1_700_000_000,
                     data: Bytes::from(vec![page_id as u8; PAGE_SIZE as usize]),
                     object_size: count * PAGE_SIZE,
@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn test_max_length_bucket_and_kind() {
+    fn test_max_length_replica_and_kind() {
         let cache_key = CacheKey {
             kind: ObjectKind::new("b".repeat(64)).unwrap(),
             object: ObjectKey::new("c".repeat(1024)).unwrap(),
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(cache_key, decoded_key);
 
         let cache_value = CacheValue {
-            bucket: BucketName::new("a".repeat(64)).unwrap(),
+            replica: ReplicaName::new("a".repeat(64)).unwrap(),
             mtime: 1_234_567_890,
             object_size: 9_876_543_210,
             data: bytes::Bytes::from(vec![1, 2, 3, 4, 5]),
@@ -646,17 +646,17 @@ mod tests {
 
         #[test]
         fn prop_cache_value_header_roundtrip(
-            bucket_name_len in 1usize..=64,
+            replica_name_len in 1usize..=64,
             object_size in 0u64..(1u64 << 40),
             mtime in 0u32..=u32::MAX,
             data_len in 0usize..=(1 << 24),
             cached_at in 0u32..=u32::MAX
         ) {
-            let header = CacheValueHeader::new(bucket_name_len, object_size, mtime, data_len, cached_at).unwrap();
+            let header = CacheValueHeader::new(replica_name_len, object_size, mtime, data_len, cached_at).unwrap();
             let bytes = header.to_bytes();
             let decoded = CacheValueHeader::from_bytes(bytes).unwrap();
 
-            prop_assert_eq!(decoded.bucket_name_len(), bucket_name_len);
+            prop_assert_eq!(decoded.replica_name_len(), replica_name_len);
             prop_assert_eq!(decoded.object_size(), object_size);
             prop_assert_eq!(decoded.mtime(), mtime);
             prop_assert_eq!(decoded.data_len(), data_len);
@@ -688,14 +688,14 @@ mod tests {
 
         #[test]
         fn prop_cache_value_roundtrip(
-            bucket_name in "[a-z0-9.-]{1,64}",
+            replica_name in "[a-z0-9.-]{1,64}",
             mtime in 0u32..=u32::MAX,
             object_size in 0u64..(1u64 << 40),
             data in collection::vec(0u8..=255, 0..1000),
             cached_at in 0u32..=u32::MAX
         ) {
             let value = CacheValue {
-                bucket: BucketName::new(bucket_name).unwrap(),
+                replica: ReplicaName::new(replica_name).unwrap(),
                 mtime,
                 object_size,
                 data: bytes::Bytes::from(data),

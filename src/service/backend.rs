@@ -1,0 +1,118 @@
+use std::sync::{Arc, OnceLock};
+
+use futures::future::BoxFuture;
+
+use super::ServiceError;
+use crate::{
+    object_store::{
+        Backend, DownloadError, ObjectPiece, PreparedRead, ReadAttempt, resolve_replicas,
+    },
+    types::ReplicaList,
+};
+
+/// A configured storage client selected by `C0-Backend`. Names must match
+/// `[a-z][a-z0-9_]{0,63}`. Requests without a selector use the client named `s3`.
+/// Clients of the same type can use different endpoints or credentials.
+#[derive(Debug)]
+pub struct RegisteredBackend {
+    pub(crate) name: String,
+    pub(super) backend: Arc<dyn ErasedBackend>,
+    pub(super) metrics: OnceLock<prometheus::Registry>,
+}
+
+impl RegisteredBackend {
+    pub fn new(name: impl Into<String>, backend: impl Backend) -> Self {
+        Self {
+            name: name.into(),
+            backend: Arc::new(Adapter {
+                backend,
+                default: Default::default(),
+            }),
+            metrics: OnceLock::new(),
+        }
+    }
+
+    /// Register metrics under `cachey_backend_<name>_`. Each scrape gathers this registry
+    /// once. Clone the handle to register collectors after starting the service.
+    pub fn metrics_registry(&self) -> eyre::Result<&prometheus::Registry> {
+        if let Some(registry) = self.metrics.get() {
+            return Ok(registry);
+        }
+        self.validate_name()?;
+        let registry =
+            prometheus::Registry::new_custom(Some(format!("cachey_backend_{}", self.name)), None)?;
+        Ok(self.metrics.get_or_init(|| registry))
+    }
+
+    pub(super) fn validate_name(&self) -> eyre::Result<()> {
+        let name = &self.name;
+        let mut bytes = name.bytes();
+        eyre::ensure!(
+            name.len() <= 64
+                && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+                && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')),
+            "Invalid backend name {name:?}, expected [a-z][a-z0-9_]{{0,63}}"
+        );
+        Ok(())
+    }
+}
+
+pub(super) trait ErasedBackend: std::fmt::Debug + Send + Sync {
+    fn prepare(
+        self: Arc<Self>,
+        names: &ReplicaList,
+        config: Option<http::HeaderValue>,
+    ) -> Result<Box<dyn PreparedRead>, ServiceError>;
+}
+
+struct Adapter<B: Backend> {
+    backend: B,
+    default: B::Config,
+}
+
+impl<B: Backend> std::fmt::Debug for Adapter<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.backend.fmt(f)
+    }
+}
+
+impl<B: Backend> ErasedBackend for Adapter<B> {
+    fn prepare(
+        self: Arc<Self>,
+        names: &ReplicaList,
+        config: Option<http::HeaderValue>,
+    ) -> Result<Box<dyn PreparedRead>, ServiceError> {
+        let replicas = resolve_replicas(&self.backend, names)?;
+        let config = config
+            .map(|header| {
+                let value = header.to_str().map_err(|_| {
+                    ServiceError::InvalidConfig("Invalid C0-Config header encoding")
+                })?;
+                self.backend
+                    .parse_config(value)
+                    .map_err(ServiceError::InvalidConfig)
+            })
+            .transpose()?;
+        Ok(Box::new(ResolvedRead {
+            client: self,
+            replicas,
+            config,
+        }))
+    }
+}
+
+struct ResolvedRead<B: Backend> {
+    client: Arc<Adapter<B>>,
+    replicas: Vec<B::Replica>,
+    config: Option<B::Config>,
+}
+
+impl<B: Backend> PreparedRead for ResolvedRead<B> {
+    fn read<'a>(
+        &'a self,
+        attempt: ReadAttempt<'a>,
+    ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
+        let config = self.config.as_ref().unwrap_or(&self.client.default);
+        attempt.execute(&self.client.backend, config, &self.replicas)
+    }
+}

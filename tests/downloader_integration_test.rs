@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cachey::{
-    object_store::{DownloadError, DownloadLimits, Downloader, RequestConfig},
+    object_store::{DownloadError, DownloadLimits, Downloader, S3RequestConfig},
     service::{PAGE_SIZE, SlidingThroughput},
-    types::{BucketName, BucketNameSet, ObjectKey},
+    types::{ObjectKey, ReplicaList, ReplicaName},
 };
 use common::{setup_rustfs, upload_test_object};
 use parking_lot::Mutex;
 
-fn make_downloader(client: aws_sdk_s3::Client) -> Downloader {
+fn make_downloader(client: aws_sdk_s3::Client) -> Downloader<aws_sdk_s3::Client> {
     let throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
     Downloader::new(client, DownloadLimits::default(), throughput).unwrap()
 }
@@ -20,7 +20,7 @@ fn make_downloader(client: aws_sdk_s3::Client) -> Downloader {
 async fn downloads_ranges_and_reports_object_boundaries() {
     let ctx = setup_rustfs().await;
     let downloader = make_downloader(ctx.client.clone());
-    let buckets = BucketNameSet::from(BucketName::new(&ctx.bucket_name).unwrap());
+    let replicas = ReplicaList::from(ReplicaName::new(&ctx.bucket_name).unwrap());
     for size in [1024, PAGE_SIZE + 100] {
         let data = Bytes::from(
             (0..size)
@@ -32,11 +32,11 @@ async fn downloads_ranges_and_reports_object_boundaries() {
         for range in [0..size, 10..20, size - 1..size, 0..PAGE_SIZE] {
             let output = downloader
                 .download(
-                    &buckets,
+                    &replicas,
                     key.clone(),
                     &range,
                     None,
-                    &RequestConfig::default(),
+                    &S3RequestConfig::default(),
                 )
                 .await
                 .unwrap();
@@ -50,7 +50,7 @@ async fn downloads_ranges_and_reports_object_boundaries() {
         }
         let range = size..size + 1;
         let error = downloader
-            .download(&buckets, key, &range, None, &RequestConfig::default())
+            .download(&replicas, key, &range, None, &S3RequestConfig::default())
             .await
             .unwrap_err();
         assert!(
@@ -73,8 +73,8 @@ async fn missing_primary_falls_back_without_poisoning_health() {
     let data = Bytes::from_static(b"replicated object");
     let key = ObjectKey::new("object").unwrap();
     upload_test_object(&ctx.client, peer, &key, data.clone()).await;
-    let primary = BucketName::new(&ctx.bucket_name).unwrap();
-    let primary_only = BucketNameSet::from(primary.clone());
+    let primary = ReplicaName::new(&ctx.bucket_name).unwrap();
+    let primary_only = ReplicaList::from(primary.clone());
     let range = 0..PAGE_SIZE;
     for _ in 0..10 {
         let result = downloader
@@ -83,14 +83,14 @@ async fn missing_primary_falls_back_without_poisoning_health() {
                 key.clone(),
                 &range,
                 None,
-                &RequestConfig::default(),
+                &S3RequestConfig::default(),
             )
             .await;
         assert!(matches!(result, Err(DownloadError::NoSuchKey)));
     }
     let mut primary_metrics = None;
-    downloader.observe_bucket_metrics(|bucket, metrics| {
-        if *bucket == primary {
+    downloader.observe_replica_metrics(|replica, metrics| {
+        if *replica == primary {
             primary_metrics = Some(metrics.clone());
         }
     });
@@ -99,14 +99,13 @@ async fn missing_primary_falls_back_without_poisoning_health() {
     assert_eq!(metrics.consecutive_failures, 0);
     assert!(metrics.error_rate.abs() < f64::EPSILON);
 
-    let buckets =
-        BucketNameSet::new([primary, BucketName::new(peer).unwrap()].into_iter()).unwrap();
+    let replicas = ReplicaList::new([primary, ReplicaName::new(peer).unwrap()]).unwrap();
     let output = downloader
-        .download(&buckets, key, &range, None, &RequestConfig::default())
+        .download(&replicas, key, &range, None, &S3RequestConfig::default())
         .await
         .unwrap();
-    assert_eq!(output.primary_bucket_idx, 0);
-    assert_eq!(output.used_bucket_idx, 1);
+    assert_eq!(output.primary_replica_idx, 0);
+    assert_eq!(output.used_replica_idx, 1);
     assert_eq!(output.piece.data, data);
 }
 
@@ -122,10 +121,10 @@ async fn unsatisfied_ranges_fall_back_to_other_replicas() {
             .await
             .unwrap();
     }
-    let buckets = BucketNameSet::new(
+    let replicas = ReplicaList::new(
         std::iter::once(ctx.bucket_name.as_str())
             .chain(peers)
-            .map(|name| BucketName::new(name).unwrap()),
+            .map(|name| ReplicaName::new(name).unwrap()),
     )
     .unwrap();
     let data = Bytes::from_static(b"replicated object");
@@ -143,22 +142,22 @@ async fn unsatisfied_ranges_fall_back_to_other_replicas() {
 
         let output = downloader
             .download(
-                &buckets,
+                &replicas,
                 key.clone(),
                 &(primary_size as u64..PAGE_SIZE),
                 None,
-                &RequestConfig::default(),
+                &S3RequestConfig::default(),
             )
             .await
             .unwrap();
-        assert_eq!(output.primary_bucket_idx, 0);
-        assert_eq!(output.used_bucket_idx, 2);
+        assert_eq!(output.primary_replica_idx, 0);
+        assert_eq!(output.used_replica_idx, 2);
         assert_eq!(output.piece.data, data.slice(primary_size..));
         assert_eq!(output.piece.object_size, data.len() as u64);
 
         let range = data.len() as u64..PAGE_SIZE;
         let error = downloader
-            .download(&buckets, key, &range, None, &RequestConfig::default())
+            .download(&replicas, key, &range, None, &S3RequestConfig::default())
             .await
             .unwrap_err();
         assert!(

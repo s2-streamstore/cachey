@@ -1,0 +1,323 @@
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
+
+use axum_server::{
+    accept::{TcpConfigAcceptor, TcpKeepaliveConfig, TcpSocketConfig},
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
+};
+use bytesize::ByteSize;
+use clap::{ArgAction, Args as ArgGroup, Parser};
+use tracing::{debug, info, warn};
+
+use crate::{
+    cache::{CacheConfig, DiskCacheConfig, DiskCacheKind},
+    object_store::DownloadLimits,
+    service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ServiceConfig},
+};
+
+const MAX_CONCURRENT_STREAMS: u32 = 1024;
+
+#[derive(ArgGroup, Debug)]
+struct DiskCacheGroup {
+    /// Path to disk cache storage, which may be a directory or block device
+    #[arg(long)]
+    disk_path: Option<PathBuf>,
+
+    /// Kind of disk cache, which may be a file system or block device
+    #[arg(long, default_value = "fs", requires = "disk_path")]
+    disk_kind: DiskCacheKind,
+
+    /// Maximum disk cache capacity (e.g., "100GiB")
+    /// If not specified, up to 80% of the available space will be used
+    #[arg(long, value_parser = parse_bytes, requires = "disk_path")]
+    disk_capacity: Option<ByteSize>,
+
+    /// Use `io_uring` (if available) for disk IO.
+    #[arg(long, action = ArgAction::SetTrue)]
+    iouring: bool,
+}
+
+#[derive(ArgGroup, Debug, Clone)]
+#[allow(clippy::struct_field_names)]
+struct TlsConfig {
+    /// Use a self-signed certificate for TLS
+    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key"])]
+    tls_self: bool,
+
+    /// Path to the TLS certificate file (e.g., cert.pem)
+    /// Must be used together with --tls-key
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to the private key file (e.g., key.pem)
+    /// Must be used together with --tls-cert
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+}
+
+#[derive(Parser, Debug)]
+#[command(author, version, about, long_about = None)]
+struct Args {
+    /// Maximum memory to use for cache (e.g., "512MiB", "2GB", "1.5GiB")
+    #[arg(long, value_parser = parse_bytes, default_value = "4GiB")]
+    memory: ByteSize,
+
+    /// Disk cache configuration
+    #[command(flatten)]
+    disk_cache: DiskCacheGroup,
+
+    /// Maximum time for a download's copies to one replica, from first admission through body
+    /// validation, in milliseconds.
+    #[arg(long, default_value = "5000", value_parser = clap::value_parser!(u64).range(1..))]
+    replica_timeout_ms: u64,
+
+    /// Maximum download time including fallback, in milliseconds.
+    #[arg(long, default_value = "10000", value_parser = clap::value_parser!(u64).range(1..))]
+    download_timeout_ms: u64,
+
+    /// Hedge allowance per successful download, as a percentage (0 disables early hedging).
+    #[arg(long, default_value = "5", value_parser = clap::value_parser!(u8).range(0..=100))]
+    hedge_budget_percent: u8,
+
+    /// Body memory reserved by active downloads, separate from the cache.
+    #[arg(long, value_parser = parse_bytes, default_value = "1GiB")]
+    max_download_memory: ByteSize,
+
+    /// TLS configuration (defaults to plain HTTP if not specified).
+    #[command(flatten)]
+    tls: TlsConfig,
+
+    /// Port to listen on [default: 443 if HTTPS configured, otherwise 80 for HTTP]
+    #[arg(long)]
+    port: Option<u16>,
+}
+
+fn parse_bytes(s: &str) -> Result<ByteSize, String> {
+    s.parse::<ByteSize>().map_err(|e| {
+        format!("Invalid memory size: {e}. Use formats like '512MiB', '2GB', '1.5GiB'")
+    })
+}
+
+/// Register the AWS SDK client as `s3` and serve it alongside any additional storage clients.
+/// `C0-Backend` selects the client used for a cache fill. Use
+/// [`RegisteredBackend::metrics_registry`] to expose client metrics.
+///
+/// ```no_run
+/// use cachey::{server, service::RegisteredBackend};
+///
+/// async fn serve(r2: aws_sdk_s3::Client, retries: prometheus::IntCounter) -> eyre::Result<()> {
+///     let backend = RegisteredBackend::new("r2", r2);
+///     backend.metrics_registry()?.register(Box::new(retries))?;
+///     server::run([backend]).await
+/// }
+/// ```
+pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre::Result<()> {
+    let args = Args::parse();
+
+    let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let s3 = RegisteredBackend::new(DEFAULT_BACKEND, aws_sdk_s3::Client::new(&aws_config));
+    let service_config = ServiceConfig {
+        backends: std::iter::once(s3).chain(backends).collect(),
+        cache: CacheConfig {
+            memory_size: args.memory,
+            disk_cache: if let Some(path) = args.disk_cache.disk_path {
+                Some(DiskCacheConfig {
+                    path,
+                    kind: args.disk_cache.disk_kind,
+                    capacity: args.disk_cache.disk_capacity,
+                    iouring: args.disk_cache.iouring,
+                })
+            } else {
+                info!("disk cache disabled");
+                None
+            },
+            metrics_registry: Some(prometheus::default_registry().clone()),
+        },
+        download_limits: DownloadLimits {
+            replica_timeout: Duration::from_millis(args.replica_timeout_ms),
+            download_timeout: Duration::from_millis(args.download_timeout_ms),
+            hedge_budget_percent: args.hedge_budget_percent,
+            max_inflight_bytes: args.max_download_memory.as_u64(),
+            ..DownloadLimits::default()
+        },
+    };
+
+    info!(
+        cache = ?service_config.cache,
+        limits = ?service_config.download_limits,
+        backends = ?service_config.backends.iter().map(|backend| &backend.name).collect::<Vec<_>>(),
+        "server configuration"
+    );
+
+    let rustls_config = match (args.tls.tls_self, args.tls.tls_cert, args.tls.tls_key) {
+        (false, Some(cert_path), Some(key_path)) => {
+            info!(?cert_path, "using provided TLS certificate");
+            Some(RustlsConfig::from_pem_file(cert_path, key_path).await?)
+        }
+        (true, None, None) => {
+            info!("using self-signed TLS certificate, clients will need to use --insecure");
+            let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed([
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ])?;
+            Some(
+                RustlsConfig::from_pem(
+                    cert.pem().into_bytes(),
+                    signing_key.serialize_pem().into_bytes(),
+                )
+                .await?,
+            )
+        }
+        (false, None, None) => None,
+        _ => {
+            // This shouldn't happen due to clap validation...
+            return Err(eyre::eyre!("Invalid TLS configuration"));
+        }
+    };
+
+    let port = args
+        .port
+        .unwrap_or(if rustls_config.is_some() { 443 } else { 80 });
+    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+
+    let server_handle = axum_server::Handle::new();
+    let service = CacheyService::new(service_config, server_handle.clone()).await?;
+    let app = service.into_router();
+
+    tokio::spawn(shutdown_signal(server_handle.clone()));
+    let server = http_server(addr).handle(server_handle);
+    let tcp_acceptor = TcpConfigAcceptor::new(tcp_socket_config());
+    let make_service = app.into_make_service();
+    if let Some(rustls_config) = rustls_config {
+        info!(%addr, "starting https server");
+        server
+            .acceptor(RustlsAcceptor::new(rustls_config).acceptor(tcp_acceptor))
+            .serve(make_service)
+            .await?;
+    } else {
+        info!(%addr, "starting plain http server");
+        server.acceptor(tcp_acceptor).serve(make_service).await?;
+    }
+
+    Ok(())
+}
+
+fn http_server(addr: SocketAddr) -> axum_server::Server<SocketAddr> {
+    let mut server = axum_server::bind(addr).accept_error_handler(on_accept_error);
+    // Clients share a connection per pod. Cancelled prefetches still in the accept queue
+    // count separately from active streams. Allow one full batch so cancelling a read
+    // doesn't close the connection for unrelated requests.
+    server
+        .http_builder()
+        .http2()
+        .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+        .max_pending_accept_reset_streams(MAX_CONCURRENT_STREAMS as usize);
+    server
+}
+
+fn on_accept_error(remote_addr: Option<&SocketAddr>, error: &std::io::Error) {
+    if let Some(remote_addr) = remote_addr {
+        // Health checks and scanners make failed TLS handshakes routine.
+        debug!(%remote_addr, %error, "connection setup failed");
+    } else {
+        warn!(%error, "failed to accept connection");
+    }
+}
+
+fn tcp_socket_config() -> TcpSocketConfig {
+    TcpSocketConfig::new()
+        // Nagle can hold the small frame that ends an HTTP/2 response until the client's delayed
+        // ACK, which adds 40ms or more to the request.
+        .nodelay(true)
+        // Nothing else closes an idle connection whose client vanished without closing it, such as
+        // when its host dies or a NAT drops the flow, so it would hold a task and file descriptor.
+        .keepalive(
+            TcpKeepaliveConfig::new()
+                .time(Duration::from_secs(60))
+                .interval(Duration::from_secs(10))
+                .retries(3),
+        )
+}
+
+async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.expect("ctrl-c");
+    };
+
+    #[cfg(unix)]
+    let term = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {
+            info!("received Ctrl+C, starting graceful shutdown");
+        },
+        () = term => {
+            info!("received SIGTERM, starting graceful shutdown");
+        },
+    }
+
+    handle.graceful_shutdown(Some(Duration::from_secs(30)));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, time::Duration};
+
+    use super::{MAX_CONCURRENT_STREAMS, http_server};
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_prefetch_keeps_an_unrelated_get_alive() {
+        use std::convert::Infallible;
+
+        use http_body_util::Empty;
+        use hyper::{Request, Response, client::conn::http2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio::time::sleep;
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (mut client, driver) = http2::Builder::new(TokioExecutor::new())
+            .initial_max_send_streams(MAX_CONCURRENT_STREAMS as usize)
+            .handshake(TokioIo::new(client_io))
+            .await
+            .unwrap();
+        tokio::spawn(driver);
+
+        // With time paused, let the client flush the GETs and then their cancellations
+        // before the server accepts any of them.
+        let get = Request::get("http://cachey/")
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let survivor = client.send_request(get.clone());
+        let prefetch: Vec<_> = (1..MAX_CONCURRENT_STREAMS)
+            .map(|_| client.send_request(get.clone()))
+            .collect();
+        sleep(Duration::from_millis(1)).await;
+        drop(prefetch);
+        sleep(Duration::from_millis(1)).await;
+
+        let mut server = http_server(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let service = service_fn(|_| async {
+            Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
+        });
+        let connection = server
+            .http_builder()
+            .serve_connection(TokioIo::new(server_io), service);
+        tokio::select! {
+            response = survivor => assert!(response.unwrap().status().is_success()),
+            result = connection => panic!("connection closed: {result:?}"),
+            () = sleep(Duration::from_secs(1)) => panic!("GET timed out"),
+        }
+    }
+}

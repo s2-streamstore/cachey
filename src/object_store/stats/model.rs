@@ -113,7 +113,7 @@ pub(in crate::object_store) enum Median {
     Observed(Duration),
     /// Outside it: beyond the last band where latency grows measurably, or else the
     /// median at the largest retained size, a lower bound since latency grows with size.
-    /// Either way an estimate that can be far off, so it is not evidence about the bucket.
+    /// Either way an estimate that can be far off, so it is not evidence about the replica.
     Unobserved(Duration),
 }
 
@@ -798,10 +798,9 @@ mod tests {
         );
     }
 
-    /// Capacitor reads a range before sending headers, so its time to first byte grows with
-    /// size. A band spans sizes four times apart, and where latency is set by size alone,
-    /// its tail follows its median rather than its largest sizes, and a lone band's growth
-    /// carries beyond the largest size read.
+    /// When a backend buffers the range, time to first byte can grow with size.
+    /// A band spans sizes four times apart. With latency determined by size alone,
+    /// the tail should track the median and a single band should predict larger reads.
     #[tokio::test(start_paused = true)]
     async fn latency_set_by_size_alone_has_no_tail() {
         let samples: Vec<_> = (4..=64)

@@ -14,10 +14,10 @@ use self::{
     model::{Scenario, mix},
     report::{Copy, Health, Observations, Read, Report},
 };
-use super::{Downloader, RequestConfig};
+use super::{Downloader, S3RequestConfig};
 use crate::{
     service::SlidingThroughput,
-    types::{BucketName, BucketNameSet, ObjectKey},
+    types::{ObjectKey, ReplicaList, ReplicaName},
 };
 
 struct Controls {
@@ -72,11 +72,7 @@ impl Drop for CopyGuard {
     }
 }
 
-pub(super) fn record_copy(
-    object: &ObjectKey,
-    bucket: &BucketName,
-    bytes: u64,
-) -> Option<CopyGuard> {
+pub(super) fn record_copy(object: &ObjectKey, name: &ReplicaName, bytes: u64) -> Option<CopyGuard> {
     CONTROLS
         .try_with(|controls| {
             let read = object
@@ -84,9 +80,9 @@ pub(super) fn record_copy(
                 .expect("simulation object")
                 .parse()
                 .unwrap();
-            let replica = bucket
+            let replica = name
                 .strip_prefix("replica-")
-                .expect("simulation bucket")
+                .expect("simulation replica")
                 .parse()
                 .unwrap();
             let mut state = controls.state.lock();
@@ -161,22 +157,22 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
                 Arc::new(Mutex::new(SlidingThroughput::default())),
             )
             .unwrap();
-            let buckets = BucketNameSet::new(
+            let replicas = ReplicaList::new(
                 (0..scenario.replicas.len())
-                    .map(|index| BucketName::new(format!("replica-{index}")).unwrap()),
+                    .map(|index| ReplicaName::new(format!("replica-{index}")).unwrap()),
             )
             .unwrap();
-            for (replica, bucket) in buckets.iter().enumerate() {
-                let singleton = BucketNameSet::from(bucket.clone());
+            for (index, replica) in replicas.iter().enumerate() {
+                let singleton = ReplicaList::from(replica.clone());
                 for warm in 0..scenario.warmup_per_replica {
-                    let id = WARM_READ + replica as u64 * 1_000_000 + u64::from(warm);
+                    let id = WARM_READ + index as u64 * 1_000_000 + u64::from(warm);
                     let range = 0..scenario.read_request_bytes(seed, id);
                     // Calibrate even replicas too slow for the campaign deadline.
                     let calibration = downloader
                         .clone()
                         .with_test_limits(super::DownloadLimits {
                             download_timeout: Duration::from_secs(60),
-                            bucket_timeout: Duration::from_secs(60),
+                            replica_timeout: Duration::from_secs(60),
                             hedge_budget_percent: 0,
                             ..scenario.limits()
                         })
@@ -187,7 +183,7 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
                             ObjectKey::new(format!("read-{id}")).unwrap(),
                             &range,
                             None,
-                            &RequestConfig::default(),
+                            &S3RequestConfig::default(),
                         )
                         .await
                         .expect("healthy calibration read");
@@ -205,16 +201,16 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
             }
             let reads = futures::future::join_all((0..scenario.reads()).map(|id| {
                 let downloader = &downloader;
-                let buckets = &buckets;
+                let replicas = &replicas;
                 let scenario = &scenario;
                 async move {
                     let at_ms = scenario.arrival_ms(id as u64);
                     sleep_until(epoch + Duration::from_millis(at_ms)).await;
                     let object = ObjectKey::new(format!("read-{id}")).unwrap();
-                    let config = RequestConfig::default();
+                    let config = S3RequestConfig::default();
                     let body_bytes = scenario.read_body_bytes(seed, id as u64);
                     let range = 0..scenario.read_request_bytes(seed, id as u64);
-                    let operation = downloader.download(buckets, object, &range, None, &config);
+                    let operation = downloader.download(replicas, object, &range, None, &config);
                     tokio::pin!(operation);
                     let result = if let Some(cancel_ms) = scenario.cancel_read_after_ms {
                         tokio::select! {
@@ -237,8 +233,8 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
                             assert_eq!(output.piece.data.len(), body_bytes);
                             (
                                 None,
-                                Some(output.primary_bucket_idx),
-                                Some(output.used_bucket_idx),
+                                Some(output.primary_replica_idx),
+                                Some(output.used_replica_idx),
                                 output.hedged,
                                 output.hedge.map(|hedge| hedge.labels().join("/")),
                             )
@@ -253,9 +249,9 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
                         None => (Some("caller_cancelled".to_owned()), None, None, false, None),
                     };
                     let mut health = vec![];
-                    downloader.observe_bucket_metrics(|bucket, metrics| {
+                    downloader.observe_replica_metrics(|replica, metrics| {
                         health.push(Health {
-                            replica: bucket.strip_prefix("replica-").unwrap().parse().unwrap(),
+                            replica: replica.strip_prefix("replica-").unwrap().parse().unwrap(),
                             deprioritized: metrics.deprioritized,
                             recovery_successes: metrics.recovery_successes,
                         });
@@ -451,8 +447,8 @@ async fn simulation_s3_shaped_stalls_are_hedged_at_size_aware_tails() {
 /// Buffering before headers requires a full-chunk latency bound even for small reads.
 /// Startup uncertainty must not cause lasting preference for another zone.
 #[tokio::test(start_paused = true)]
-async fn simulation_capacitor_shaped_stalls_are_hedged_to_another_zone() {
-    let mut scenario = scenario_named("capacitor_stalls");
+async fn simulation_stalled_buffered_reads_are_hedged_to_another_zone() {
+    let mut scenario = scenario_named("buffered_stalls");
     let bound_ms = |scenario: &Scenario, _| scenario.replicas[0].read_ms(scenario.body_bytes) * 3;
     assert_stalls_are_rescued(scenario.clone(), 5, bound_ms).await;
     scenario.duration_ms = 120_000;
@@ -482,7 +478,7 @@ async fn simulation_capacitor_shaped_stalls_are_hedged_to_another_zone() {
 /// without spending the hedge budget on healthy large reads.
 #[tokio::test(start_paused = true)]
 async fn simulation_exact_ranges_hedge_stalls_but_not_healthy_reads() {
-    for profile in ["s3_standard", "s3_express", "capacitor"] {
+    for profile in ["s3_standard", "s3_express", "buffered"] {
         assert_rarely_hedged(&format!("{profile}_exact_ranges_healthy")).await;
         assert_stalls_are_rescued(
             scenario_named(&format!("{profile}_exact_ranges_stalls")),
@@ -555,7 +551,7 @@ async fn simulation_repeatability_and_cancellation() {
 #[tokio::test(start_paused = true)]
 async fn simulation_rescue_preserves_availability_and_work_under_overload() {
     for (name, completed, attempts) in [
-        ("capacitor_overload", 1807, 3100),
+        ("buffered_overload", 1807, 3100),
         ("s3_express_overload_sdk_retries", 1808, 3620),
     ] {
         let scenario = scenario_named(name);

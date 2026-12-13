@@ -15,7 +15,7 @@ pub use self::model::{LatencyEstimate, Predictions, QUANTILES, REPORTED_SIZES, S
 use self::model::{Median, SizeHistogram, SizeModel, TIMER_RESOLUTION};
 use crate::{
     object_store::DownloadLimits,
-    types::{BucketName, BucketNameSet},
+    types::{ReplicaList, ReplicaName},
 };
 
 const ERROR_ALPHA: f64 = 0.015;
@@ -33,9 +33,9 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const RECOVERY_SUCCESSES: u32 = 20;
 const OVERLOAD_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Bucket health and latency. Estimates are `None` until measured.
+/// Replica health and latency. Estimates are `None` until measured.
 #[derive(Debug, Clone)]
-pub struct BucketMetrics {
+pub struct ReplicaMetrics {
     pub error_rate: f64,
     pub deprioritized: bool,
     pub consecutive_failures: u32,
@@ -153,7 +153,7 @@ impl Sample {
     }
 }
 
-/// Per-bucket latency by size. Time to first byte and complete requests are modeled by
+/// Per-replica latency by size. Time to first byte and complete requests are modeled by
 /// requested bytes, bodies by the length announced in headers.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LatencyModel {
@@ -251,7 +251,7 @@ struct RecentRead {
 }
 
 #[derive(Debug)]
-struct BucketStats {
+struct ReplicaHistory {
     last_outcome: Instant,
     error_rate: f64,
     deprioritized: bool,
@@ -274,7 +274,7 @@ struct BucketStats {
     summarized_at: Instant,
 }
 
-impl Default for BucketStats {
+impl Default for ReplicaHistory {
     fn default() -> Self {
         let now = Instant::now();
         Self {
@@ -299,7 +299,7 @@ impl Default for BucketStats {
     }
 }
 
-impl BucketStats {
+impl ReplicaHistory {
     fn error_rate(&self, now: Instant) -> f64 {
         self.error_rate
             * decay(
@@ -332,9 +332,9 @@ impl BucketStats {
     /// which tracks a shift in latency faster than the model; taken against the current
     /// median, it never counts a shift the model has absorbed. Only sizes the model has
     /// observed count, since an extrapolated median can be far off. A recovery probe lowers
-    /// the average at once, restoring the bucket's preference, but raises it only as any
+    /// the average at once, restoring the replica's preference, but raises it only as any
     /// read does: one sample at a poorly fit size would otherwise make every size look slow,
-    /// and a bucket that looks slow gets no reads to correct it.
+    /// and a replica that looks slow gets no reads to correct it.
     fn routing_factor(&self) -> f64 {
         let model = self.estimates.request.model();
         self.recent.iter().fold(1.0, |factor, read| {
@@ -392,7 +392,7 @@ impl BucketStats {
 
     /// An unfinished copy raises routing latency toward its elapsed time, and never lowers
     /// it. Relative to the scaled median, the rise carries over to other sizes. A measured
-    /// bucket's copy of a size its model has not observed is not judged.
+    /// replica's copy of a size its model has not observed is not judged.
     fn raise_routing_latency(&mut self, now: Instant, elapsed: Duration, requested_bytes: u64) {
         match self.estimates.request.model().median(requested_bytes) {
             Some(Median::Observed(median)) => {
@@ -410,7 +410,7 @@ impl BucketStats {
         }
     }
 
-    /// The excess decays even while the bucket is idle.
+    /// The excess decays even while the replica is idle.
     fn routing_excess(&self, now: Instant) -> f64 {
         self.routing_excess
             * decay(
@@ -454,7 +454,7 @@ impl BucketStats {
 
 /// Refits once per interval if `interval` allows, or sooner while observation counts
 /// double.
-fn refit(stats: &mut BucketStats, now: Instant, interval: bool) {
+fn refit(stats: &mut ReplicaHistory, now: Instant, interval: bool) {
     let due = interval && now.duration_since(stats.summarized_at) >= LATENCY_SNAPSHOT_INTERVAL;
     if due {
         stats.summarized_at = now;
@@ -474,7 +474,7 @@ pub(super) enum Outcome {
 }
 
 pub(super) struct ProbePermit {
-    stats: Arc<Mutex<BucketStats>>,
+    stats: Arc<Mutex<ReplicaHistory>>,
 }
 
 impl Drop for ProbePermit {
@@ -484,8 +484,8 @@ impl Drop for ProbePermit {
 }
 
 /// Records a copy's outcome when dropped; a copy dropped without one was canceled.
-pub(super) struct BucketObservation<'a> {
-    stats: Arc<Mutex<BucketStats>>,
+pub(super) struct ReplicaObservation<'a> {
+    stats: Arc<Mutex<ReplicaHistory>>,
     started: Instant,
     timed: Option<TimedCopy>,
     timeline: &'a RequestTimeline,
@@ -495,7 +495,7 @@ pub(super) struct BucketObservation<'a> {
     outcome: Option<Outcome>,
 }
 
-impl BucketObservation<'_> {
+impl ReplicaObservation<'_> {
     /// Moves the copy's stall threshold to four times a new expectation.
     pub fn expect(&mut self, expected: Duration) {
         let mut stats = self.stats.lock();
@@ -515,7 +515,7 @@ fn timed(started: Instant, expected: Duration) -> Option<TimedCopy> {
     Some((started.checked_add(overdue)?, started))
 }
 
-impl Drop for BucketObservation<'_> {
+impl Drop for ReplicaObservation<'_> {
     fn drop(&mut self) {
         let mut stats = self.stats.lock();
         let now = Instant::now();
@@ -566,12 +566,12 @@ fn recovery_delay() -> Duration {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct BucketedStats {
-    by_bucket: Arc<DashMap<BucketName, Arc<Mutex<BucketStats>>>>,
+pub struct ReplicaStats {
+    by_replica: Arc<DashMap<ReplicaName, Arc<Mutex<ReplicaHistory>>>>,
 }
 
-struct BucketSnapshot {
-    stats: Arc<Mutex<BucketStats>>,
+struct ReplicaSnapshot {
+    stats: Arc<Mutex<ReplicaHistory>>,
     model: LatencyModel,
     /// Median latency of a request for the routed size, or a lower bound beyond the
     /// model's reach.
@@ -593,16 +593,16 @@ pub(super) struct ScheduledRescue {
     pub budget: Duration,
 }
 
-/// Bucket state for routing one request size.
+/// Replica state for routing one request size.
 pub(super) struct RoutingSnapshot {
-    buckets: Vec<BucketSnapshot>,
+    replicas: Vec<ReplicaSnapshot>,
     limits: DownloadLimits,
 }
 
 impl RoutingSnapshot {
     fn compare(&self, left: usize, right: usize, remaining: Duration) -> std::cmp::Ordering {
-        let left_stats = &self.buckets[left];
-        let right_stats = &self.buckets[right];
+        let left_stats = &self.replicas[left];
+        let right_stats = &self.replicas[right];
         (!self.feasible(left, remaining), left_stats.deprioritized)
             .cmp(&(!self.feasible(right, remaining), right_stats.deprioritized))
             .then_with(|| {
@@ -615,15 +615,14 @@ impl RoutingSnapshot {
             .then_with(|| (left_stats.latency, left).cmp(&(right_stats.latency, right)))
     }
 
-    /// Whether a new copy is expected to finish in the time remaining, within the bucket
-    /// timeout; unmeasured buckets may.
+    /// A replica is feasible if its predicted tail fits both deadlines or it has no estimate.
     pub fn feasible(&self, index: usize, remaining: Duration) -> bool {
         self.tail(index)
-            .is_none_or(|tail| tail < remaining.min(self.limits.bucket_timeout))
+            .is_none_or(|tail| tail < remaining.min(self.limits.replica_timeout))
     }
 
     pub fn best(&self, eligible: impl Fn(usize) -> bool, remaining: Duration) -> Option<usize> {
-        (0..self.buckets.len())
+        (0..self.replicas.len())
             .filter(|index| eligible(*index))
             .min_by(|left, right| self.compare(*left, *right, remaining))
     }
@@ -631,10 +630,10 @@ impl RoutingSnapshot {
     pub fn rescue_schedule(&self, primary: usize, probing: bool) -> VecDeque<ScheduledRescue> {
         let limits = self.limits;
         let download_budget = limits.download_timeout;
-        let unknown_latency = limits.bucket_share(self.buckets.len());
+        let unknown_latency = limits.replica_share(self.replicas.len());
         let reserve_budget = download_budget / 3 * 2;
-        let mut planned_reserves = Vec::with_capacity(self.buckets.len());
-        planned_reserves.extend((0..self.buckets.len()).filter_map(|index| {
+        let mut planned_reserves = Vec::with_capacity(self.replicas.len());
+        planned_reserves.extend((0..self.replicas.len()).filter_map(|index| {
             if index == primary || !self.feasible(index, download_budget) {
                 return None;
             }
@@ -646,7 +645,7 @@ impl RoutingSnapshot {
                         .max(tail.saturating_add(Duration::from_millis(1)))
                 })
                 .max(Duration::from_millis(20))
-                .min(limits.bucket_timeout)
+                .min(limits.replica_timeout)
                 .min(download_budget);
             Some((reserve, index))
         }));
@@ -685,7 +684,7 @@ impl RoutingSnapshot {
         let primary_tail = self
             .tail(primary)
             .unwrap_or_default()
-            .min(limits.bucket_timeout)
+            .min(limits.replica_timeout)
             .min(download_budget);
         let mut remaining = total.mul_f64(scale);
         let mut schedule = Vec::with_capacity(planned_reserves.len() + usize::from(probing));
@@ -717,18 +716,21 @@ impl RoutingSnapshot {
     }
 
     pub fn primary(&self, remaining: Duration) -> (usize, Option<ProbePermit>) {
-        let winner = self.best(|_| true, remaining).expect("nonempty bucket set");
-        let best = &self.buckets[winner];
+        let winner = self
+            .best(|_| true, remaining)
+            .expect("nonempty replica list");
+        let best = &self.replicas[winner];
         if best.deprioritized || !self.feasible(winner, remaining) {
             return (winner, None);
         }
         let now = Instant::now();
-        for (index, snapshot) in self.buckets.iter().enumerate() {
+        for (index, snapshot) in self.replicas.iter().enumerate() {
             if index == winner {
                 continue;
             }
             let mut stats = snapshot.stats.lock();
-            // The first bucket is always worth rechecking; others only if they may win.
+            // Probe peers only when they could beat the primary. Always reconsider the first
+            // replica.
             let stale = (index == 0 || snapshot.median.is_some())
                 && now.duration_since(stats.last_outcome) >= RECOVERY_INTERVAL;
             if (stats.deprioritized || stale)
@@ -751,39 +753,39 @@ impl RoutingSnapshot {
     }
 
     fn tail(&self, index: usize) -> Option<Duration> {
-        self.buckets[index].tail
+        self.replicas[index].tail
     }
 
     pub fn model(&self, index: usize) -> &LatencyModel {
-        &self.buckets[index].model
+        &self.replicas[index].model
     }
 
     pub fn overloaded(&self, index: usize) -> bool {
-        self.buckets[index].overloaded
+        self.replicas[index].overloaded
     }
 
     pub fn all_overloaded(&self) -> bool {
-        self.buckets.iter().all(|bucket| bucket.overloaded)
+        self.replicas.iter().all(|replica| replica.overloaded)
     }
 }
 
-impl BucketedStats {
-    fn entry(&self, bucket: &BucketName) -> Arc<Mutex<BucketStats>> {
-        if let Some(stats) = self.by_bucket.get(bucket) {
+impl ReplicaStats {
+    fn entry(&self, replica: &ReplicaName) -> Arc<Mutex<ReplicaHistory>> {
+        if let Some(stats) = self.by_replica.get(replica) {
             return stats.clone();
         }
-        self.by_bucket.entry(bucket.clone()).or_default().clone()
+        self.by_replica.entry(replica.clone()).or_default().clone()
     }
 
     pub(super) fn begin<'a>(
         &self,
-        bucket: &BucketName,
+        replica: &ReplicaName,
         probe: Option<ProbePermit>,
         timeline: &'a RequestTimeline,
         requested_bytes: u64,
         expected: Duration,
-    ) -> BucketObservation<'a> {
-        let stats = self.entry(bucket);
+    ) -> ReplicaObservation<'a> {
+        let stats = self.entry(replica);
         let started = Instant::now();
         let timed = timed(started, expected);
         let generation = {
@@ -795,7 +797,7 @@ impl BucketedStats {
             stats.track(timed);
             stats.generation
         };
-        BucketObservation {
+        ReplicaObservation {
             stats,
             started,
             timed,
@@ -809,14 +811,14 @@ impl BucketedStats {
 
     pub(super) fn snapshot(
         &self,
-        buckets: &BucketNameSet,
+        replicas: &ReplicaList,
         requested_bytes: u64,
         limits: DownloadLimits,
     ) -> RoutingSnapshot {
         let now = Instant::now();
-        let states: Vec<_> = buckets.iter().map(|bucket| self.entry(bucket)).collect();
-        // Only the bucket longest without one may refit on the interval, so a snapshot pays
-        // for at most one such fit and every bucket gets its turn.
+        let states: Vec<_> = replicas.iter().map(|replica| self.entry(replica)).collect();
+        // Only the replica longest without one may refit on the interval, so a snapshot pays
+        // for at most one such fit and every replica gets its turn.
         let oldest = states
             .iter()
             .enumerate()
@@ -824,7 +826,7 @@ impl BucketedStats {
             .map(|(index, _)| index);
         let mut preferred_latency = Duration::ZERO;
         RoutingSnapshot {
-            buckets: states
+            replicas: states
                 .into_iter()
                 .enumerate()
                 .map(|(index, state)| {
@@ -841,7 +843,7 @@ impl BucketedStats {
                     if index > 0 && !matches!(median, Some(Median::Observed(_))) {
                         latency = latency.max(preferred_latency);
                     }
-                    BucketSnapshot {
+                    ReplicaSnapshot {
                         stats: state.clone(),
                         model,
                         median: median.map(Median::value),
@@ -858,8 +860,8 @@ impl BucketedStats {
     }
 
     #[cfg(test)]
-    pub(super) fn seed(&self, bucket: &BucketName, sample: Sample) {
-        let stats = self.entry(bucket);
+    pub(super) fn seed(&self, replica: &ReplicaName, sample: Sample) {
+        let stats = self.entry(replica);
         let mut stats = stats.lock();
         let now = Instant::now();
         let generation = stats.generation;
@@ -869,13 +871,13 @@ impl BucketedStats {
 
     /// Seeds a request for the 4-byte objects tests read, whose latency is all time to first byte.
     #[cfg(test)]
-    pub(super) fn seed_latency(&self, bucket: &BucketName, millis: u64) {
-        self.seed(bucket, Sample::from_millis(millis, 4, 0));
+    pub(super) fn seed_latency(&self, replica: &ReplicaName, millis: u64) {
+        self.seed(replica, Sample::from_millis(millis, 4, 0));
     }
 
     #[cfg(test)]
-    pub(super) fn model(&self, bucket: &BucketName) -> LatencyModel {
-        let stats = self.entry(bucket);
+    pub(super) fn model(&self, replica: &ReplicaName) -> LatencyModel {
+        let stats = self.entry(replica);
         let mut stats = stats.lock();
         refit(&mut stats, Instant::now(), true);
         stats.estimates.model()
@@ -883,7 +885,7 @@ impl BucketedStats {
 
     #[cfg(test)]
     pub(super) fn simulation_histograms(&self) -> Vec<(u64, usize)> {
-        self.by_bucket
+        self.by_replica
             .iter()
             .flat_map(|entry| {
                 entry
@@ -896,14 +898,14 @@ impl BucketedStats {
             .collect()
     }
 
-    pub fn export_bucket_metrics(&self, mut f: impl FnMut(&BucketName, &BucketMetrics)) {
+    pub fn export_replica_metrics(&self, mut f: impl FnMut(&ReplicaName, &ReplicaMetrics)) {
         let now = Instant::now();
         let metrics: Vec<_> = self
-            .by_bucket
+            .by_replica
             .iter()
             .map(|entry| {
                 let stats = entry.value().lock();
-                let metrics = BucketMetrics {
+                let metrics = ReplicaMetrics {
                     error_rate: stats.error_rate(now),
                     deprioritized: stats.deprioritized,
                     consecutive_failures: stats.consecutive_failures,
@@ -919,8 +921,8 @@ impl BucketedStats {
                 (entry.key().clone(), metrics)
             })
             .collect();
-        for (bucket, metrics) in metrics {
-            f(&bucket, &metrics);
+        for (replica, metrics) in metrics {
+            f(&replica, &metrics);
         }
     }
 }
@@ -947,58 +949,54 @@ mod tests {
     use tokio::time::{Instant, advance};
 
     use super::{
-        BucketObservation, BucketStats, BucketedStats, LATENCY_SNAPSHOT_INTERVAL, Median,
-        OBSERVATION_SPACING, Outcome, ProbePermit, RECOVERY_INTERVAL, RECOVERY_SUCCESSES,
+        LATENCY_SNAPSHOT_INTERVAL, Median, OBSERVATION_SPACING, Outcome, ProbePermit,
+        RECOVERY_INTERVAL, RECOVERY_SUCCESSES, ReplicaHistory, ReplicaObservation, ReplicaStats,
         RequestTimeline, RoutingSnapshot, Sample,
     };
     use crate::{
         object_store::DownloadLimits,
-        types::{BucketName, BucketNameSet},
+        types::{ReplicaList, ReplicaName},
     };
 
-    fn buckets() -> BucketNameSet {
-        BucketNameSet::new(
-            ["local", "peer", "third"]
-                .into_iter()
-                .map(|name| BucketName::new(name).unwrap()),
-        )
-        .unwrap()
+    fn replicas() -> ReplicaList {
+        ReplicaList::new(["local", "peer", "third"].map(|name| ReplicaName::new(name).unwrap()))
+            .unwrap()
     }
 
     /// A copy of the 4-byte objects most tests read.
     fn begin<'a>(
-        stats: &BucketedStats,
-        bucket: &BucketName,
+        stats: &ReplicaStats,
+        replica: &ReplicaName,
         probe: Option<ProbePermit>,
         timeline: &'a RequestTimeline,
-    ) -> BucketObservation<'a> {
-        begin_sized(stats, bucket, probe, timeline, 4)
+    ) -> ReplicaObservation<'a> {
+        begin_sized(stats, replica, probe, timeline, 4)
     }
 
     fn begin_sized<'a>(
-        stats: &BucketedStats,
-        bucket: &BucketName,
+        stats: &ReplicaStats,
+        replica: &ReplicaName,
         probe: Option<ProbePermit>,
         timeline: &'a RequestTimeline,
         bytes: u64,
-    ) -> BucketObservation<'a> {
+    ) -> ReplicaObservation<'a> {
         let expected = stats
-            .model(bucket)
+            .model(replica)
             .timeout_allowance(bytes, None, Duration::from_secs(1));
-        stats.begin(bucket, probe, timeline, bytes, expected)
+        stats.begin(replica, probe, timeline, bytes, expected)
     }
 
-    fn snapshot(stats: &BucketedStats, buckets: &BucketNameSet) -> RoutingSnapshot {
-        stats.snapshot(buckets, 4, DownloadLimits::default())
+    fn snapshot(stats: &ReplicaStats, replicas: &ReplicaList) -> RoutingSnapshot {
+        stats.snapshot(replicas, 4, DownloadLimits::default())
     }
 
-    fn best(stats: &BucketedStats, buckets: &BucketNameSet, remaining: Duration) -> Option<usize> {
-        snapshot(stats, buckets).best(|_| true, remaining)
+    fn best(stats: &ReplicaStats, replicas: &ReplicaList, remaining: Duration) -> Option<usize> {
+        snapshot(stats, replicas).best(|_| true, remaining)
     }
 
-    fn best_at(stats: &BucketedStats, buckets: &BucketNameSet, bytes: u64) -> Option<usize> {
+    fn best_at(stats: &ReplicaStats, replicas: &ReplicaList, bytes: u64) -> Option<usize> {
         stats
-            .snapshot(buckets, bytes, DownloadLimits::default())
+            .snapshot(replicas, bytes, DownloadLimits::default())
             .best(|_| true, Duration::from_secs(10))
     }
 
@@ -1010,13 +1008,13 @@ mod tests {
             ([20, 10, 4], 2),
             ([3, 2, 6], 0),
         ] {
-            let stats = BucketedStats::default();
-            let buckets = buckets();
-            for (bucket, millis) in buckets.iter().zip(latencies) {
-                stats.seed_latency(bucket, millis);
+            let stats = ReplicaStats::default();
+            let replicas = replicas();
+            for (replica, millis) in replicas.iter().zip(latencies) {
+                stats.seed_latency(replica, millis);
             }
             assert_eq!(
-                best(&stats, &buckets, Duration::from_secs(1)),
+                best(&stats, &replicas, Duration::from_secs(1)),
                 Some(expected)
             );
         }
@@ -1024,27 +1022,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_occasional_large_body_does_not_displace_the_preferred_copy() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..10 {
-            stats.seed(&buckets[0], Sample::from_millis(5, 4096, 2));
-            stats.seed(&buckets[1], Sample::from_millis(20, 4096, 2));
+            stats.seed(&replicas[0], Sample::from_millis(5, 4096, 2));
+            stats.seed(&replicas[1], Sample::from_millis(20, 4096, 2));
         }
-        stats.seed(&buckets[0], Sample::from_millis(5, 2 * MIB, 100));
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(10)), Some(0));
+        stats.seed(&replicas[0], Sample::from_millis(5, 2 * MIB, 100));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(10)), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn request_tails_and_feasibility_follow_the_routed_size() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..4 {
-            stats.seed(&buckets[0], Sample::from_millis(20, 4096, 1));
-            stats.seed(&buckets[0], Sample::from_millis(20, 16 * MIB, 180));
+            stats.seed(&replicas[0], Sample::from_millis(20, 4096, 1));
+            stats.seed(&replicas[0], Sample::from_millis(20, 16 * MIB, 180));
         }
         let remaining = Duration::from_millis(150);
         for (bytes, tail, feasible) in [(4096, 21, true), (16 * MIB, 200, false)] {
-            let routing = stats.snapshot(&buckets, bytes, DownloadLimits::default());
+            let routing = stats.snapshot(&replicas, bytes, DownloadLimits::default());
             let predicted = routing.tail(0).unwrap();
             assert!(
                 predicted.abs_diff(Duration::from_millis(tail)) < Duration::from_millis(1),
@@ -1054,27 +1052,27 @@ mod tests {
         }
     }
 
-    /// With one snapshot per interval, each bucket's turn to refit still comes.
+    /// With one snapshot per interval, each replica's turn to refit still comes.
     #[tokio::test(start_paused = true)]
-    async fn sparse_snapshots_refit_every_bucket_in_turn() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for bucket in buckets.iter() {
+    async fn sparse_snapshots_refit_every_replica_in_turn() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for replica in replicas.iter() {
             for _ in 0..8 {
-                stats.seed_latency(bucket, 10);
+                stats.seed_latency(replica, 10);
             }
         }
-        snapshot(&stats, &buckets);
+        snapshot(&stats, &replicas);
         let mut routing = None;
-        for _ in 0..buckets.len() {
+        for _ in 0..replicas.len() {
             advance(LATENCY_SNAPSHOT_INTERVAL).await;
-            for bucket in buckets.iter() {
-                stats.seed_latency(bucket, 30);
+            for replica in replicas.iter() {
+                stats.seed_latency(replica, 30);
             }
-            routing = Some(snapshot(&stats, &buckets));
+            routing = Some(snapshot(&stats, &replicas));
         }
         let routing = routing.unwrap();
-        for index in 0..buckets.len() {
+        for index in 0..replicas.len() {
             assert_eq!(
                 routing.tail(index),
                 Some(Duration::from_millis(30)),
@@ -1085,114 +1083,116 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn elapsed_time_and_pre_failure_completions_do_not_restore_health() {
-        let stats = BucketedStats::default();
-        let bucket = &buckets()[0];
+        let stats = ReplicaStats::default();
+        let replica = &replicas()[0];
         let timeline = RequestTimeline::default();
         timeline.start();
         timeline.receive_headers(4);
         let old = (0..RECOVERY_SUCCESSES)
-            .map(|_| begin(&stats, bucket, None, &timeline))
+            .map(|_| begin(&stats, replica, None, &timeline))
             .collect::<Vec<_>>();
-        begin(&stats, bucket, None, &timeline).complete(Outcome::Failure);
+        begin(&stats, replica, None, &timeline).complete(Outcome::Failure);
         for observation in old {
             observation.complete(Outcome::Success);
         }
         advance(Duration::from_secs(300)).await;
-        assert!(stats.entry(bucket).lock().deprioritized);
-        assert_eq!(stats.entry(bucket).lock().recovery_successes, 0);
+        assert!(stats.entry(replica).lock().deprioritized);
+        assert_eq!(stats.entry(replica).lock().recovery_successes, 0);
         for _ in 0..RECOVERY_SUCCESSES - 1 {
-            stats.seed_latency(bucket, 3);
+            stats.seed_latency(replica, 3);
         }
-        assert!(stats.entry(bucket).lock().deprioritized);
-        stats.seed_latency(bucket, 3);
-        assert!(!stats.entry(bucket).lock().deprioritized);
+        assert!(stats.entry(replica).lock().deprioritized);
+        stats.seed_latency(replica, 3);
+        assert!(!stats.entry(replica).lock().deprioritized);
     }
 
     #[tokio::test(start_paused = true)]
     async fn probing_is_exclusive_and_a_success_preserves_failure_history() {
         for local_latency in [None, Some(3)] {
-            let stats = BucketedStats::default();
-            let buckets = buckets();
-            for (bucket, millis) in buckets.iter().zip([local_latency, Some(5), Some(6)]) {
+            let stats = ReplicaStats::default();
+            let replicas = replicas();
+            for (replica, millis) in replicas.iter().zip([local_latency, Some(5), Some(6)]) {
                 if let Some(millis) = millis {
-                    stats.seed_latency(bucket, millis);
+                    stats.seed_latency(replica, millis);
                 }
             }
             let timeline = RequestTimeline::default();
-            begin(&stats, &buckets[0], None, &timeline).complete(Outcome::Failure);
+            begin(&stats, &replicas[0], None, &timeline).complete(Outcome::Failure);
             advance(Duration::from_secs(37)).await;
-            let (index, probe) = snapshot(&stats, &buckets).primary(Duration::from_secs(1));
+            let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
             assert_eq!(index, 0);
             assert!(probe.is_some());
             assert_eq!(
-                snapshot(&stats, &buckets).primary(Duration::from_secs(1)).0,
+                snapshot(&stats, &replicas)
+                    .primary(Duration::from_secs(1))
+                    .0,
                 1
             );
             timeline.start();
-            let observation = begin(&stats, &buckets[0], probe, &timeline);
+            let observation = begin(&stats, &replicas[0], probe, &timeline);
             advance(Duration::from_millis(3)).await;
             timeline.receive_headers(4);
             observation.complete(Outcome::Success);
-            assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(1));
-            let (index, probe) = snapshot(&stats, &buckets).primary(Duration::from_secs(1));
+            assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
+            let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
             assert_eq!(index, 0);
             assert!(probe.is_some());
         }
     }
 
-    /// Before a bucket has a median, canceled copies raise its routing latency directly, or
-    /// a bucket that never completes a read would keep looking instant.
+    /// Before a replica has a median, canceled copies raise its routing latency directly, or
+    /// a replica that never completes a read would keep looking instant.
     #[tokio::test(start_paused = true)]
-    async fn canceled_copies_slow_a_bucket_with_no_measurements() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for bucket in buckets.iter().skip(1) {
-            stats.seed_latency(bucket, 100);
+    async fn canceled_copies_slow_a_replica_with_no_measurements() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for replica in replicas.iter().skip(1) {
+            stats.seed_latency(replica, 100);
         }
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(10)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(10)), Some(0));
         let timeline = RequestTimeline::default();
         for _ in 0..10 {
-            let canceled = begin(&stats, &buckets[0], None, &timeline);
+            let canceled = begin(&stats, &replicas[0], None, &timeline);
             advance(Duration::from_millis(500)).await;
             drop(canceled);
         }
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(10)), Some(1));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(10)), Some(1));
     }
 
-    /// A slow recovery probe raises routing latency only as any read does, since a bucket
+    /// A slow recovery probe raises routing latency only as any read does, since a replica
     /// that looks slow gets no reads to correct it.
     #[tokio::test(start_paused = true)]
     async fn a_slow_probe_does_not_send_reads_away_at_once() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([10, 30, 60]) {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([10, 30, 60]) {
             for _ in 0..4 {
-                stats.seed_latency(bucket, millis);
+                stats.seed_latency(replica, millis);
             }
         }
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
-        stats.entry(&buckets[0]).lock().record(
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
+        stats.entry(&replicas[0]).lock().record(
             Instant::now(),
             &Sample::from_millis(100, 4, 0),
             true,
         );
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
     }
 
     /// A recovery probe at a size the model has not observed has no ratio to lower the
     /// routing factor with.
     #[tokio::test(start_paused = true)]
     async fn a_probe_at_an_unobserved_size_leaves_the_routing_factor_alone() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..12 {
-            stats.seed_latency(&buckets[0], 10);
+            stats.seed_latency(&replicas[0], 10);
         }
-        stats.model(&buckets[0]);
+        stats.model(&replicas[0]);
         for _ in 0..20 {
-            stats.seed_latency(&buckets[0], 30);
+            stats.seed_latency(&replicas[0], 30);
         }
-        let entry = stats.entry(&buckets[0]);
+        let entry = stats.entry(&replicas[0]);
         let before = entry.lock().routing_factor();
         assert!(before > 1.5, "{before}");
         entry
@@ -1205,21 +1205,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_successful_probe_replaces_routing_history_but_not_estimates() {
         for probe_succeeds in [false, true] {
-            let stats = BucketedStats::default();
-            let buckets = buckets();
-            for (bucket, millis) in buckets.iter().zip([30, 50, 60]) {
-                stats.seed_latency(bucket, millis);
+            let stats = ReplicaStats::default();
+            let replicas = replicas();
+            for (replica, millis) in replicas.iter().zip([30, 50, 60]) {
+                stats.seed_latency(replica, millis);
             }
             for _ in 0..4 {
-                stats.seed(&buckets[0], Sample::from_millis(9, 4 * MIB, 250));
+                stats.seed(&replicas[0], Sample::from_millis(9, 4 * MIB, 250));
             }
             let timeline = RequestTimeline::default();
-            begin(&stats, &buckets[0], None, &timeline).complete(Outcome::Failure);
+            begin(&stats, &replicas[0], None, &timeline).complete(Outcome::Failure);
             advance(Duration::from_secs(37)).await;
-            let (index, probe) = snapshot(&stats, &buckets).primary(Duration::from_secs(1));
+            let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
             assert_eq!(index, 0);
             timeline.start();
-            let observation = begin(&stats, &buckets[0], probe, &timeline);
+            let observation = begin(&stats, &replicas[0], probe, &timeline);
             advance(Duration::from_millis(3)).await;
             if probe_succeeds {
                 timeline.receive_headers(4);
@@ -1227,14 +1227,14 @@ mod tests {
             } else {
                 observation.complete(Outcome::Failure);
             }
-            let latency = snapshot(&stats, &buckets).buckets[0].latency;
+            let latency = snapshot(&stats, &replicas).replicas[0].latency;
             assert_eq!(
                 latency.abs_diff(Duration::from_millis(3)) < Duration::from_micros(1),
                 probe_succeeds,
                 "{latency:?}"
             );
             assert_eq!(
-                stats.model(&buckets[0]).body.tail(4 * MIB),
+                stats.model(&replicas[0]).body.tail(4 * MIB),
                 Some(Duration::from_millis(250))
             );
         }
@@ -1242,87 +1242,87 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slowdown_moves_routing_before_the_model_refits() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([3, 5, 6]) {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([3, 5, 6]) {
             for _ in 0..16 {
-                stats.seed_latency(bucket, millis);
+                stats.seed_latency(replica, millis);
             }
         }
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
         for _ in 0..5 {
-            stats.seed_latency(&buckets[0], 30);
+            stats.seed_latency(&replicas[0], 30);
         }
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(1));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
     }
 
-    /// A run of large reads on the local bucket does not send its small reads elsewhere.
+    /// A run of large reads on the local replica does not send its small reads elsewhere.
     #[tokio::test(start_paused = true)]
     async fn routing_compares_latency_at_the_read_size() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..4 {
-            stats.seed(&buckets[0], Sample::from_millis(5, 4096, 1));
-            stats.seed(&buckets[0], Sample::from_millis(5, 8 * MIB, 95));
+            stats.seed(&replicas[0], Sample::from_millis(5, 4096, 1));
+            stats.seed(&replicas[0], Sample::from_millis(5, 8 * MIB, 95));
         }
-        for bucket in buckets.iter().skip(1) {
-            stats.seed(bucket, Sample::from_millis(19, 4096, 1));
+        for replica in replicas.iter().skip(1) {
+            stats.seed(replica, Sample::from_millis(19, 4096, 1));
         }
-        assert_eq!(best_at(&stats, &buckets, 4096), Some(0));
+        assert_eq!(best_at(&stats, &replicas, 4096), Some(0));
     }
 
-    /// Copies of a size beyond a bucket's history neither slow its routing at known sizes
+    /// Copies of a size beyond a replica's history neither slow its routing at known sizes
     /// nor make it look fast at the new size.
     #[tokio::test(start_paused = true)]
-    async fn sizes_a_bucket_cannot_predict_do_not_steer_routing() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+    async fn sizes_a_replica_cannot_predict_do_not_steer_routing() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..20 {
-            stats.seed(&buckets[0], Sample::from_millis(5, 4096, 0));
-            stats.seed(&buckets[1], Sample::from_millis(19, 4096, 0));
+            stats.seed(&replicas[0], Sample::from_millis(5, 4096, 0));
+            stats.seed(&replicas[1], Sample::from_millis(19, 4096, 0));
         }
-        assert_eq!(best_at(&stats, &buckets, 4096), Some(0));
+        assert_eq!(best_at(&stats, &replicas, 4096), Some(0));
         let timeline = RequestTimeline::default();
-        let canceled = begin_sized(&stats, &buckets[0], None, &timeline, 8 * MIB);
+        let canceled = begin_sized(&stats, &replicas[0], None, &timeline, 8 * MIB);
         advance(Duration::from_millis(300)).await;
         drop(canceled);
-        assert_eq!(best_at(&stats, &buckets, 4096), Some(0));
+        assert_eq!(best_at(&stats, &replicas, 4096), Some(0));
         for _ in 0..6 {
-            stats.seed(&buckets[0], Sample::from_millis(5, 8 * MIB, 95));
+            stats.seed(&replicas[0], Sample::from_millis(5, 8 * MIB, 95));
         }
-        assert_eq!(best_at(&stats, &buckets, 4096), Some(0));
+        assert_eq!(best_at(&stats, &replicas, 4096), Some(0));
         advance(LATENCY_SNAPSHOT_INTERVAL).await;
-        stats.model(&buckets[0]);
-        assert_eq!(best_at(&stats, &buckets, 8 * MIB), Some(0));
+        stats.model(&replicas[0]);
+        assert_eq!(best_at(&stats, &replicas, 8 * MIB), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn beyond_its_history_a_bucket_is_no_faster_than_at_its_largest_size() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+    async fn beyond_its_history_a_replica_is_no_faster_than_at_its_largest_size() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..4 {
-            stats.seed(&buckets[0], Sample::from_millis(300, 4096, 0));
-            stats.seed(&buckets[1], Sample::from_millis(10, 8 * MIB, 50));
+            stats.seed(&replicas[0], Sample::from_millis(300, 4096, 0));
+            stats.seed(&replicas[1], Sample::from_millis(10, 8 * MIB, 50));
         }
-        assert_eq!(best_at(&stats, &buckets, 8 * MIB), Some(1));
+        assert_eq!(best_at(&stats, &replicas, 8 * MIB), Some(1));
     }
 
     /// Once the median catches up to a shift, the routing factor no longer counts it.
     #[tokio::test(start_paused = true)]
     async fn a_refit_does_not_count_a_shift_twice() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([10, 40, 50]) {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([10, 40, 50]) {
             for _ in 0..16 {
-                stats.seed_latency(bucket, millis);
+                stats.seed_latency(replica, millis);
             }
         }
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
         for _ in 0..40 {
-            stats.seed_latency(&buckets[0], 30);
+            stats.seed_latency(&replicas[0], 30);
         }
-        stats.model(&buckets[0]);
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        stats.model(&replicas[0]);
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
     }
 
     /// A refit that learns how size affects latency explains the factor's deviation rather
@@ -1330,20 +1330,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_refit_learning_size_does_not_inflate_the_factor() {
         for slow_large_reads in [0, 3] {
-            let stats = BucketedStats::default();
-            let buckets = buckets();
-            stats.seed(&buckets[0], Sample::from_millis(200, 16 * MIB, 0));
-            best_at(&stats, &buckets, 4096);
+            let stats = ReplicaStats::default();
+            let replicas = replicas();
+            stats.seed(&replicas[0], Sample::from_millis(200, 16 * MIB, 0));
+            best_at(&stats, &replicas, 4096);
             for _ in 0..slow_large_reads {
-                stats.seed(&buckets[0], Sample::from_millis(400, 16 * MIB, 0));
+                stats.seed(&replicas[0], Sample::from_millis(400, 16 * MIB, 0));
             }
-            stats.seed(&buckets[0], Sample::from_millis(5, 4096, 0));
+            stats.seed(&replicas[0], Sample::from_millis(5, 4096, 0));
             advance(LATENCY_SNAPSHOT_INTERVAL).await;
-            let routing = stats.snapshot(&buckets, 4096, DownloadLimits::default());
+            let routing = stats.snapshot(&replicas, 4096, DownloadLimits::default());
             assert!(
-                routing.buckets[0].latency < Duration::from_millis(20),
+                routing.replicas[0].latency < Duration::from_millis(20),
                 "{slow_large_reads}: {:?}",
-                routing.buckets[0].latency
+                routing.replicas[0].latency
             );
         }
     }
@@ -1352,106 +1352,106 @@ mod tests {
     /// its whole overrun.
     #[tokio::test(start_paused = true)]
     async fn a_canceled_large_copy_does_not_send_small_reads_away() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..4 {
-            stats.seed(&buckets[0], Sample::from_millis(5, 4096, 0));
-            stats.seed(&buckets[0], Sample::from_millis(5, 16 * MIB, 195));
+            stats.seed(&replicas[0], Sample::from_millis(5, 4096, 0));
+            stats.seed(&replicas[0], Sample::from_millis(5, 16 * MIB, 195));
         }
-        for bucket in buckets.iter().skip(1) {
-            stats.seed(bucket, Sample::from_millis(15, 4096, 0));
+        for replica in replicas.iter().skip(1) {
+            stats.seed(replica, Sample::from_millis(15, 4096, 0));
         }
-        assert_eq!(best_at(&stats, &buckets, 4096), Some(0));
+        assert_eq!(best_at(&stats, &replicas, 4096), Some(0));
         let timeline = RequestTimeline::default();
-        let canceled = begin_sized(&stats, &buckets[0], None, &timeline, 16 * MIB);
+        let canceled = begin_sized(&stats, &replicas[0], None, &timeline, 16 * MIB);
         advance(Duration::from_millis(600)).await;
         drop(canceled);
-        assert_eq!(best_at(&stats, &buckets, 4096), Some(0));
+        assert_eq!(best_at(&stats, &replicas, 4096), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_instant_probe_keeps_routing_latency_finite() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        stats.seed(&buckets[0], Sample::from_millis(5, 4096, 0));
-        best_at(&stats, &buckets, 4096);
-        stats.entry(&buckets[0]).lock().record(
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        stats.seed(&replicas[0], Sample::from_millis(5, 4096, 0));
+        best_at(&stats, &replicas, 4096);
+        stats.entry(&replicas[0]).lock().record(
             Instant::now(),
             &Sample::from_millis(0, 4096, 0),
             true,
         );
         let timeline = RequestTimeline::default();
-        let canceled = begin_sized(&stats, &buckets[0], None, &timeline, 4096);
+        let canceled = begin_sized(&stats, &replicas[0], None, &timeline, 4096);
         advance(Duration::from_millis(50)).await;
         drop(canceled);
-        best_at(&stats, &buckets, 4096);
+        best_at(&stats, &replicas, 4096);
     }
 
-    /// A first bucket last measured as slow is still probed once stale, or it could never
+    /// A first replica last measured as slow is still probed once stale, or it could never
     /// win its reads back after recovering.
     #[tokio::test(start_paused = true)]
-    async fn a_stale_first_bucket_is_probed_however_slow_it_was() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([60, 20, 25]) {
-            stats.seed_latency(bucket, millis);
+    async fn a_stale_first_replica_is_probed_however_slow_it_was() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([60, 20, 25]) {
+            stats.seed_latency(replica, millis);
         }
         advance(RECOVERY_INTERVAL).await;
-        let (index, probe) = snapshot(&stats, &buckets).primary(Duration::from_secs(1));
+        let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
         assert_eq!(index, 0);
         assert!(probe.is_some());
     }
 
-    /// Likewise a first bucket that only canceled copies have made look slow, since only a
+    /// Likewise a first replica that only canceled copies have made look slow, since only a
     /// read can clear their routing latency.
     #[tokio::test(start_paused = true)]
-    async fn a_stale_unmeasured_first_bucket_is_probed() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for bucket in buckets.iter().skip(1) {
-            stats.seed_latency(bucket, 100);
+    async fn a_stale_unmeasured_first_replica_is_probed() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for replica in replicas.iter().skip(1) {
+            stats.seed_latency(replica, 100);
         }
         let timeline = RequestTimeline::default();
-        let canceled = begin(&stats, &buckets[0], None, &timeline);
+        let canceled = begin(&stats, &replicas[0], None, &timeline);
         advance(Duration::from_secs(2)).await;
         drop(canceled);
-        let (index, probe) = snapshot(&stats, &buckets).primary(Duration::from_secs(1));
+        let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
         assert_eq!(index, 1);
         assert!(probe.is_none());
         advance(RECOVERY_INTERVAL).await;
-        let (index, probe) = snapshot(&stats, &buckets).primary(Duration::from_secs(1));
+        let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
         assert_eq!(index, 0);
         assert!(probe.is_some());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_copys_stall_threshold_follows_its_announced_length() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([3, 5, 6]) {
-            stats.seed_latency(bucket, millis);
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([3, 5, 6]) {
+            stats.seed_latency(replica, millis);
         }
         let timeline = RequestTimeline::default();
         let mut active = (0..3)
-            .map(|_| begin(&stats, &buckets[0], None, &timeline))
+            .map(|_| begin(&stats, &replicas[0], None, &timeline))
             .collect::<Vec<_>>();
         for observation in &mut active {
             observation.expect(Duration::from_millis(100));
         }
         advance(Duration::from_millis(20)).await;
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn metrics_callbacks_run_without_holding_statistics_locks() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for bucket in buckets.iter() {
-            stats.seed_latency(bucket, 3);
-            stats.model(bucket);
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for replica in replicas.iter() {
+            stats.seed_latency(replica, 3);
+            stats.model(replica);
         }
         let mut exported = 0;
-        stats.export_bucket_metrics(|bucket, metrics| {
+        stats.export_replica_metrics(|replica, metrics| {
             assert_eq!(
                 metrics
                     .request
@@ -1460,24 +1460,24 @@ mod tests {
                 Some(4)
             );
             let entry = stats
-                .by_bucket
-                .try_get_mut(bucket)
+                .by_replica
+                .try_get_mut(replica)
                 .try_unwrap()
                 .expect("metrics callbacks must not hold a map lock");
             assert!(entry.value().try_lock().is_some());
             exported += 1;
         });
-        assert_eq!(exported, buckets.len());
+        assert_eq!(exported, replicas.len());
     }
 
     #[tokio::test(start_paused = true)]
     async fn unmeasured_transfers_receive_the_cold_timeout_allowance() {
-        let stats = BucketedStats::default();
-        let bucket = BucketName::new("local").unwrap();
+        let stats = ReplicaStats::default();
+        let replica = ReplicaName::new("local").unwrap();
         let page = 16 * MIB;
         // A page read of a small object.
         stats.seed(
-            &bucket,
+            &replica,
             Sample {
                 requested_bytes: page,
                 first_byte: Duration::from_millis(20),
@@ -1485,7 +1485,7 @@ mod tests {
                 body: Duration::from_millis(1),
             },
         );
-        let model = stats.model(&bucket);
+        let model = stats.model(&replica);
         let unmeasured = Duration::from_millis(100);
         assert_eq!(model.body.tail(4096), Some(Duration::from_millis(1)));
         assert_eq!(model.body.tail(page), None);
@@ -1496,7 +1496,7 @@ mod tests {
                 "{announced:?}"
             );
         }
-        let cold = BucketedStats::default().model(&bucket);
+        let cold = ReplicaStats::default().model(&replica);
         assert_eq!(cold.timeout_allowance(page, None, unmeasured), unmeasured);
         assert_eq!(
             cold.timeout_allowance(page, Some(4096), unmeasured),
@@ -1505,7 +1505,7 @@ mod tests {
 
         for _ in 0..4 {
             stats.seed(
-                &bucket,
+                &replica,
                 Sample {
                     requested_bytes: page,
                     first_byte: Duration::from_millis(20),
@@ -1515,7 +1515,7 @@ mod tests {
             );
         }
         advance(LATENCY_SNAPSHOT_INTERVAL).await;
-        let model = stats.model(&bucket);
+        let model = stats.model(&replica);
         assert!(
             model
                 .body
@@ -1528,13 +1528,13 @@ mod tests {
 
         // An understated requested size whose announced body is past a flat request
         // model's reach still preserves the requested-size floor.
-        let stats = BucketedStats::default();
+        let stats = ReplicaStats::default();
         for bytes in [4096, 65_536] {
             for _ in 0..4 {
-                stats.seed(&bucket, Sample::from_millis(10, bytes, 200));
+                stats.seed(&replica, Sample::from_millis(10, bytes, 200));
             }
         }
-        let model = stats.model(&bucket);
+        let model = stats.model(&replica);
         assert_eq!(model.request.tail(page), None);
         assert_eq!(model.request.tail(4096), Some(Duration::from_millis(210)));
         assert_eq!(model.body.tail(page), None);
@@ -1546,13 +1546,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timeout_allowance_caps_phase_sum_unless_the_body_tail_exceeds_request_tail() {
-        let stats = BucketedStats::default();
-        let bucket = BucketName::new("local").unwrap();
+        let stats = ReplicaStats::default();
+        let replica = ReplicaName::new("local").unwrap();
         for _ in 0..4 {
-            stats.seed(&bucket, Sample::from_millis(300, 4, 50));
-            stats.seed(&bucket, Sample::from_millis(50, 4, 300));
+            stats.seed(&replica, Sample::from_millis(300, 4, 50));
+            stats.seed(&replica, Sample::from_millis(50, 4, 300));
         }
-        let model = stats.model(&bucket);
+        let model = stats.model(&replica);
         assert_eq!(model.first_byte.tail(4), Some(Duration::from_millis(300)));
         assert_eq!(model.body.tail(4), Some(Duration::from_millis(300)));
         assert_eq!(model.request.tail(4), Some(Duration::from_millis(350)));
@@ -1562,10 +1562,10 @@ mod tests {
         );
 
         let page = 16 * MIB;
-        let stats = BucketedStats::default();
+        let stats = ReplicaStats::default();
         for _ in 0..199 {
             stats.seed(
-                &bucket,
+                &replica,
                 Sample {
                     requested_bytes: page,
                     first_byte: Duration::from_millis(20),
@@ -1574,8 +1574,8 @@ mod tests {
                 },
             );
         }
-        stats.seed(&bucket, Sample::from_millis(20, page, 600));
-        let model = stats.model(&bucket);
+        stats.seed(&replica, Sample::from_millis(20, page, 600));
+        let model = stats.model(&replica);
         assert_eq!(model.request.tail(page), Some(Duration::from_millis(21)));
         assert_eq!(model.body.tail(page), Some(Duration::from_millis(600)));
         assert_eq!(
@@ -1585,16 +1585,16 @@ mod tests {
 
         // Slow unfinished headers can lift first_byte above request; the cap still holds
         // at first_byte rather than adding body on top.
-        let stats = BucketedStats::default();
-        stats.seed(&bucket, Sample::from_millis(10, 4, 10));
+        let stats = ReplicaStats::default();
+        stats.seed(&replica, Sample::from_millis(10, 4, 10));
         let timeline = RequestTimeline::default();
         timeline.start();
-        let unfinished = begin(&stats, &bucket, None, &timeline);
+        let unfinished = begin(&stats, &replica, None, &timeline);
         advance(Duration::from_millis(495)).await;
         timeline.receive_headers(4);
         drop(unfinished);
         advance(LATENCY_SNAPSHOT_INTERVAL).await;
-        let model = stats.model(&bucket);
+        let model = stats.model(&replica);
         assert_eq!(model.first_byte.tail(4), Some(Duration::from_millis(495)));
         assert_eq!(model.body.tail(4), Some(Duration::from_millis(10)));
         assert_eq!(model.request.tail(4), Some(Duration::from_millis(20)));
@@ -1606,15 +1606,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unfinished_copies_measure_only_headers_they_received() {
-        let stats = BucketedStats::default();
-        let bucket = BucketName::new("local").unwrap();
-        stats.seed(&bucket, Sample::from_millis(10, 4, 1));
+        let stats = ReplicaStats::default();
+        let replica = ReplicaName::new("local").unwrap();
+        stats.seed(&replica, Sample::from_millis(10, 4, 1));
         for (received_headers, outcome) in
             [(false, None), (true, None), (true, Some(Outcome::Failure))]
         {
             let timeline = RequestTimeline::default();
             timeline.start();
-            let observation = begin(&stats, &bucket, None, &timeline);
+            let observation = begin(&stats, &replica, None, &timeline);
             if received_headers {
                 advance(Duration::from_millis(30)).await;
                 timeline.receive_headers(4);
@@ -1626,7 +1626,7 @@ mod tests {
             }
         }
         advance(LATENCY_SNAPSHOT_INTERVAL).await;
-        let model = stats.model(&bucket);
+        let model = stats.model(&replica);
         assert_eq!(model.first_byte.tail(4), Some(Duration::from_millis(30)));
         assert_eq!(model.body.tail(4), Some(Duration::from_millis(1)));
         assert_eq!(model.request.tail(4), Some(Duration::from_millis(11)));
@@ -1635,18 +1635,18 @@ mod tests {
     /// One or two slow copies may be unlucky; three overdue copies are a stall.
     #[tokio::test(start_paused = true)]
     async fn a_stall_takes_three_overdue_copies() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([3, 5, 6]) {
-            stats.seed_latency(bucket, millis);
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([3, 5, 6]) {
+            stats.seed_latency(replica, millis);
         }
         let timeline = RequestTimeline::default();
         let mut active = Vec::new();
         for stalled in [false, false, true] {
-            active.push(begin(&stats, &buckets[0], None, &timeline));
+            active.push(begin(&stats, &replicas[0], None, &timeline));
             advance(Duration::from_millis(20)).await;
             assert_eq!(
-                best(&stats, &buckets, Duration::from_secs(1)),
+                best(&stats, &replicas, Duration::from_secs(1)),
                 Some(usize::from(stalled))
             );
         }
@@ -1654,95 +1654,95 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stalled_and_cancelled_reads_affect_routing_without_poisoning_health() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([3, 5, 6]) {
-            stats.seed_latency(bucket, millis);
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([3, 5, 6]) {
+            stats.seed_latency(replica, millis);
         }
         let timeline = RequestTimeline::default();
         let active = (0..3)
-            .map(|_| begin(&stats, &buckets[0], None, &timeline))
+            .map(|_| begin(&stats, &replicas[0], None, &timeline))
             .collect::<Vec<_>>();
         advance(Duration::from_millis(20)).await;
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(1));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
         drop(active);
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(1));
-        stats.seed_latency(&buckets[0], 3);
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
+        stats.seed_latency(&replicas[0], 3);
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_outlier_stops_steering_reads_away_once_its_rise_decays() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for (bucket, millis) in buckets.iter().zip([3, 4, 5]) {
-            stats.seed_latency(bucket, millis);
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, millis) in replicas.iter().zip([3, 4, 5]) {
+            stats.seed_latency(replica, millis);
         }
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
         let timeline = RequestTimeline::default();
-        let stall = begin(&stats, &buckets[0], None, &timeline);
+        let stall = begin(&stats, &replicas[0], None, &timeline);
         advance(Duration::from_millis(100)).await;
         drop(stall);
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(1));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
         advance(Duration::from_secs(10)).await;
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(1)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn reads_within_their_own_request_tail_are_not_stalls() {
         for (requested, stalled) in [(16 * MIB, false), (4096, true)] {
-            let stats = BucketedStats::default();
-            let buckets = buckets();
+            let stats = ReplicaStats::default();
+            let replicas = replicas();
             for _ in 0..4 {
-                stats.seed(&buckets[0], Sample::from_millis(20, 4096, 1));
-                stats.seed(&buckets[0], Sample::from_millis(20, 16 * MIB, 180));
+                stats.seed(&replicas[0], Sample::from_millis(20, 4096, 1));
+                stats.seed(&replicas[0], Sample::from_millis(20, 16 * MIB, 180));
             }
-            for bucket in buckets.iter().skip(1) {
-                stats.seed_latency(bucket, 250);
+            for replica in replicas.iter().skip(1) {
+                stats.seed_latency(replica, 250);
             }
             let timeline = RequestTimeline::default();
             let _active = (0..3)
-                .map(|_| begin_sized(&stats, &buckets[0], None, &timeline, requested))
+                .map(|_| begin_sized(&stats, &replicas[0], None, &timeline, requested))
                 .collect::<Vec<_>>();
             advance(Duration::from_millis(500)).await;
             assert_eq!(
-                best(&stats, &buckets, Duration::from_secs(10)),
+                best(&stats, &replicas, Duration::from_secs(10)),
                 Some(usize::from(stalled)),
                 "{requested}"
             );
             advance(Duration::from_millis(400)).await;
-            assert_eq!(best(&stats, &buckets, Duration::from_secs(10)), Some(1));
+            assert_eq!(best(&stats, &replicas, Duration::from_secs(10)), Some(1));
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn copies_of_unpredicted_sizes_are_not_stalls() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
         for _ in 0..4 {
-            stats.seed(&buckets[0], Sample::from_millis(20, 4096, 1));
+            stats.seed(&replicas[0], Sample::from_millis(20, 4096, 1));
         }
-        for bucket in buckets.iter().skip(1) {
-            stats.seed_latency(bucket, 250);
+        for replica in replicas.iter().skip(1) {
+            stats.seed_latency(replica, 250);
         }
         let timeline = RequestTimeline::default();
         let _active = (0..3)
-            .map(|_| begin_sized(&stats, &buckets[0], None, &timeline, 16 * MIB))
+            .map(|_| begin_sized(&stats, &replicas[0], None, &timeline, 16 * MIB))
             .collect::<Vec<_>>();
         advance(Duration::from_millis(500)).await;
-        assert_eq!(best(&stats, &buckets, Duration::from_secs(10)), Some(0));
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(10)), Some(0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_overloaded_primary_does_not_delay_rescues_past_the_deadline() {
-        let stats = BucketedStats::default();
-        let buckets = buckets();
-        for bucket in buckets.iter() {
-            stats.seed_latency(bucket, 4_000);
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for replica in replicas.iter() {
+            stats.seed_latency(replica, 4_000);
         }
         let timeline = RequestTimeline::default();
-        begin(&stats, &buckets[0], None, &timeline).complete(Outcome::Overload);
-        let routing = snapshot(&stats, &buckets);
+        begin(&stats, &replicas[0], None, &timeline).complete(Outcome::Overload);
+        let routing = snapshot(&stats, &replicas);
         let budget = DownloadLimits::default().download_timeout;
         for rescue in routing.rescue_schedule(0, false) {
             assert!(rescue.after + routing.tail(rescue.index).unwrap() < budget);
@@ -1752,28 +1752,28 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn neutral_outcomes_and_idle_peers_preserve_local_preference() {
         for peer_latencies in [None, Some([60, 150])] {
-            let stats = BucketedStats::default();
-            let buckets = buckets();
-            snapshot(&stats, &buckets);
-            stats.seed_latency(&buckets[0], 10);
+            let stats = ReplicaStats::default();
+            let replicas = replicas();
+            snapshot(&stats, &replicas);
+            stats.seed_latency(&replicas[0], 10);
             if let Some(latencies) = peer_latencies {
-                for (bucket, millis) in buckets.iter().skip(1).zip(latencies) {
-                    stats.seed_latency(bucket, millis);
+                for (replica, millis) in replicas.iter().skip(1).zip(latencies) {
+                    stats.seed_latency(replica, millis);
                 }
             }
             let timeline = RequestTimeline::default();
             let active = (0..3)
-                .map(|_| begin(&stats, &buckets[0], None, &timeline))
+                .map(|_| begin(&stats, &replicas[0], None, &timeline))
                 .collect::<Vec<_>>();
             advance(Duration::from_secs(1)).await;
             for observation in active {
                 observation.complete(Outcome::Neutral);
             }
             advance(Duration::from_secs(60)).await;
-            let (index, probe) = snapshot(&stats, &buckets).primary(Duration::from_secs(1));
+            let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
             assert_eq!(index, 0);
             assert!(probe.is_none());
-            assert!(!stats.entry(&buckets[0]).lock().deprioritized);
+            assert!(!stats.entry(&replicas[0]).lock().deprioritized);
         }
     }
 
@@ -1818,7 +1818,7 @@ mod tests {
         ]
     }
 
-    /// A bucket whose latency is linear in size, scaled by its current speed.
+    /// A replica whose latency is linear in size, scaled by its current speed.
     struct Backend {
         fixed_ms: f64,
         ms_per_mib: f64,
@@ -1833,14 +1833,14 @@ mod tests {
     }
 
     /// Routes a read as a download does, which is when models refit.
-    fn route(stats: &BucketedStats, buckets: &BucketNameSet, size: usize) -> Duration {
+    fn route(stats: &ReplicaStats, replicas: &ReplicaList, size: usize) -> Duration {
         stats
-            .snapshot(buckets, ROUTED_SIZES[size], DownloadLimits::default())
-            .buckets[0]
+            .snapshot(replicas, ROUTED_SIZES[size], DownloadLimits::default())
+            .replicas[0]
             .latency
     }
 
-    fn record_success(stats: &Mutex<BucketStats>, bytes: u64, latency: Duration, probe: bool) {
+    fn record_success(stats: &Mutex<ReplicaHistory>, bytes: u64, latency: Duration, probe: bool) {
         let mut stats = stats.lock();
         let now = Instant::now();
         let generation = stats.generation;
@@ -1858,9 +1858,9 @@ mod tests {
         mut backend: Backend,
         events: Vec<(u64, Event)>,
     ) -> Result<(), TestCaseError> {
-        let stats = BucketedStats::default();
-        let buckets = BucketNameSet::from(BucketName::new("bucket").unwrap());
-        let entry = stats.entry(&buckets[0]);
+        let stats = ReplicaStats::default();
+        let replicas = ReplicaList::from(ReplicaName::new("bucket").unwrap());
+        let entry = stats.entry(&replicas[0]);
         let mut successes = 0;
         // The range of latencies observed at each size, and the first success that observed it.
         let mut observed: [(Duration, Duration, Option<u64>); ROUTED_SIZES.len()] =
@@ -1878,7 +1878,7 @@ mod tests {
                     continue;
                 }
             };
-            let latency = route(&stats, &buckets, size);
+            let latency = route(&stats, &replicas, size);
             {
                 let stats = entry.lock();
                 // The factor averages recent reads against the current model, starting at 1.
@@ -1928,24 +1928,24 @@ mod tests {
                 Finish::Cancel { elapsed_percent } => {
                     let timeline = RequestTimeline::default();
                     let copy =
-                        begin_sized(&stats, &buckets[0], None, &timeline, ROUTED_SIZES[size]);
+                        begin_sized(&stats, &replicas[0], None, &timeline, ROUTED_SIZES[size]);
                     advance(backend.latency(size, elapsed_percent)).await;
                     drop(copy);
                 }
             }
         }
-        // Once the bucket settles, routing latency converges on its latency at each size.
+        // Once the replica settles, routing latency converges on its latency at each size.
         for _ in 0..50 {
             for (size, &bytes) in ROUTED_SIZES.iter().enumerate() {
                 advance(OBSERVATION_SPACING).await;
-                route(&stats, &buckets, size);
+                route(&stats, &replicas, size);
                 let latency = backend.latency(size, 100);
                 record_success(&entry, bytes, latency, false);
             }
         }
         advance(Duration::from_secs(60)).await;
         for size in 0..ROUTED_SIZES.len() {
-            let routed = route(&stats, &buckets, size);
+            let routed = route(&stats, &replicas, size);
             let latency = backend.latency(size, 100);
             prop_assert!(
                 latency.mul_f64(0.8) <= routed && routed <= latency.mul_f64(1.25),
@@ -1960,7 +1960,7 @@ mod tests {
 
         /// The routing factor stays within the ratios of recent reads to the current model,
         /// routing latency stays near what each size has observed, and both settle once the
-        /// bucket does.
+        /// replica does.
         #[test]
         fn routing_latency_follows_observed_latency(
             fixed_ms in 3.0_f64..50.0,

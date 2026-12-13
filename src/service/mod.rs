@@ -15,6 +15,9 @@ use foyer::Source;
 use futures::{Stream, StreamExt, future::Either};
 use parking_lot::Mutex;
 
+mod backend;
+use backend::ErasedBackend;
+pub use backend::RegisteredBackend;
 mod metrics;
 mod throughput;
 pub use metrics::EntryRequestType;
@@ -23,9 +26,13 @@ mod routes;
 
 use crate::{
     cache::{CacheConfig, CacheKey, CacheValue, build_cache},
-    object_store::{DownloadError, DownloadLimits, Downloader, RequestConfig},
-    types::{BucketName, BucketNameSet, ObjectKey, ObjectKind, PageId},
+    object_store::{
+        DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, PreparedRead,
+    },
+    types::{ObjectKey, ObjectKind, PageId, ReplicaList, ReplicaName},
 };
+
+pub(crate) const DEFAULT_BACKEND: &str = "s3";
 
 pub const PAGE_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -72,11 +79,13 @@ fn slice_entry_data(
 pub struct ServiceConfig {
     pub cache: CacheConfig,
     pub download_limits: DownloadLimits,
+    /// All storage clients. Without a client named `s3`, every request must specify `C0-Backend`.
+    pub backends: Vec<RegisteredBackend>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Chunk {
-    pub bucket: BucketName,
+    pub replica: ReplicaName,
     pub mtime: u32,
     pub data: Bytes,
     pub range: Range<u64>,
@@ -86,6 +95,10 @@ pub struct Chunk {
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ServiceError {
+    #[error("Unknown C0-Backend")]
+    UnknownBackend,
+    #[error("{0}")]
+    InvalidConfig(&'static str),
     #[error("Cache error: {0}")]
     Cache(#[from] foyer::Error),
     #[error("Object store: {0}")]
@@ -97,49 +110,76 @@ pub enum ServiceError {
 /// A read of a byte range of one object.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
+    /// A kind identifies an immutable object key space across replicas, backend implementations
+    /// and server restarts. Changing that key space requires a new kind or clearing the cache.
     pub kind: ObjectKind,
+    /// `C0-Backend` names a configured storage client for cache fills. Defaults to `s3`.
+    pub backend: Option<http::HeaderValue>,
     pub object: ObjectKey,
-    pub buckets: BucketNameSet,
+    pub replicas: ReplicaList,
     pub byterange: Range<u64>,
     /// When known, reads are admitted and timed at the bytes the object holds, and every
     /// response must report this size.
     pub object_size: Option<u64>,
     /// Fetch and cache the byte range as one entry instead of as the pages it spans.
     pub exact: bool,
-    pub config: RequestConfig,
+    /// Raw `C0-Config` override for the selected client.
+    pub config: Option<http::HeaderValue>,
+}
+
+impl FetchRequest {
+    fn backend_name(&self) -> Result<&str, ServiceError> {
+        match &self.backend {
+            None => Ok(DEFAULT_BACKEND),
+            Some(name) => name.to_str().map_err(|_| ServiceError::UnknownBackend),
+        }
+    }
+}
+
+struct BackendClient {
+    name: String,
+    backend: Arc<dyn ErasedBackend>,
+    scheduler: DownloadScheduler,
+    metrics: metrics::ReplicaCollectors,
+}
+
+struct Backends {
+    clients: Vec<Arc<BackendClient>>,
+    metrics: Vec<prometheus::Registry>,
+}
+
+impl Backends {
+    fn get(&self, name: &str) -> Option<&Arc<BackendClient>> {
+        self.clients.iter().find(|client| client.name == name)
+    }
 }
 
 #[derive(Clone)]
 pub struct CacheyService {
     cache: foyer::HybridCache<CacheKey, CacheValue>,
-    downloader: Downloader,
+    backends: Arc<Backends>,
     ingress_throughput: Arc<Mutex<SlidingThroughput>>,
     egress_throughput: Arc<Mutex<SlidingThroughput>>,
     server_handle: axum_server::Handle<SocketAddr>,
 }
 
 pub(crate) struct SingleEntryFetch {
-    request: FetchRequest,
+    executor: EntryGetExecutor,
     entry_range: Range<u64>,
 }
 
 impl SingleEntryFetch {
     pub(crate) async fn execute(self, service: CacheyService) -> Result<Chunk, ServiceError> {
         let Self {
-            request,
+            executor,
             entry_range,
         } = self;
-        let cache_key = CacheKey {
-            kind: request.kind.clone(),
-            object: request.object.clone(),
-            range: entry_range.clone(),
-        };
-        let byterange = request.byterange.clone();
-        let mut expected_size = request.object_size;
-        let downloader = service.downloader;
+        let cache_key = executor.cache_key(entry_range.clone());
+        let byterange = executor.request.byterange.clone();
+        let mut expected_size = executor.request.object_size;
         let (entry_start, value) =
             fetch_cached_entry(&service.cache, cache_key, move || async move {
-                download_entry(&downloader, &request, &entry_range).await
+                executor.download_entry(&entry_range).await
             })
             .await?;
         chunk_from_entry(entry_start, &byterange, &mut expected_size, value)
@@ -147,7 +187,7 @@ impl SingleEntryFetch {
 }
 
 pub(crate) struct MultiPageFetch {
-    request: FetchRequest,
+    executor: EntryGetExecutor,
     pages: RangeInclusive<PageId>,
 }
 
@@ -157,13 +197,10 @@ impl MultiPageFetch {
         service: CacheyService,
         concurrency: NonZeroUsize,
     ) -> impl Stream<Item = Result<Chunk, ServiceError>> {
-        let Self { request, pages } = self;
-        let byterange = request.byterange.clone();
-        let mut expected_size = request.object_size;
-        let executor = Arc::new(EntryGetExecutor {
-            downloader: service.downloader,
-            request,
-        });
+        let Self { executor, pages } = self;
+        let byterange = executor.request.byterange.clone();
+        let mut expected_size = executor.request.object_size;
+        let executor = Arc::new(executor);
 
         futures::stream::iter(pages.map(page_byterange))
             .map(move |range| executor.clone().execute(range, service.cache.clone()))
@@ -176,17 +213,25 @@ impl MultiPageFetch {
 }
 
 pub(crate) enum FetchPlan {
-    Error(ServiceError),
     Single(SingleEntryFetch),
     Multi(MultiPageFetch),
 }
 
 impl FetchPlan {
-    pub(crate) fn new(request: FetchRequest) -> Self {
+    fn new(service: &CacheyService, mut request: FetchRequest) -> Result<Self, ServiceError> {
         let byterange = &request.byterange;
         assert!(byterange.start < byterange.end);
         assert!(byterange.end <= MAX_RANGE_END);
         assert!(!request.exact || byterange.end - byterange.start <= PAGE_SIZE);
+
+        let client = service
+            .backends
+            .get(request.backend_name()?)
+            .ok_or(ServiceError::UnknownBackend)?;
+        let read = client
+            .backend
+            .clone()
+            .prepare(&request.replicas, request.config.take())?;
 
         metrics::fetch_request_bytes(&request.kind, byterange.end - byterange.start);
 
@@ -194,7 +239,7 @@ impl FetchPlan {
             && object_size > MAX_OBJECT_SIZE
         {
             metrics::fetch_request_entries(&request.kind, 0);
-            return Self::Error(ServiceError::Download(DownloadError::ObjectTooLarge {
+            return Err(ServiceError::Download(DownloadError::ObjectTooLarge {
                 object_size,
                 max_object_size: MAX_OBJECT_SIZE,
             }));
@@ -203,32 +248,38 @@ impl FetchPlan {
         let end = byterange.end.min(request.object_size.unwrap_or(u64::MAX));
         if byterange.start >= end {
             metrics::fetch_request_entries(&request.kind, 0);
-            return Self::Error(ServiceError::Download(DownloadError::RangeNotSatisfied {
+            return Err(ServiceError::Download(DownloadError::RangeNotSatisfied {
                 requested: byterange.clone(),
                 object_size: request.object_size,
             }));
         }
 
-        if request.exact {
-            metrics::fetch_request_entries(&request.kind, 1);
-            let entry_range = request.byterange.clone();
-            return Self::Single(SingleEntryFetch {
-                request,
+        let start = byterange.start;
+        let executor = EntryGetExecutor {
+            client: client.clone(),
+            read,
+            request,
+        };
+        if executor.request.exact {
+            metrics::fetch_request_entries(&executor.request.kind, 1);
+            let entry_range = executor.request.byterange.clone();
+            return Ok(Self::Single(SingleEntryFetch {
+                executor,
                 entry_range,
-            });
+            }));
         }
 
-        let pages = pagerange(&(byterange.start..end));
+        let pages = pagerange(&(start..end));
         let count = pages.len();
-        metrics::fetch_request_entries(&request.kind, count);
+        metrics::fetch_request_entries(&executor.request.kind, count);
         if count == 1 {
             let entry_range = page_byterange(*pages.start());
-            Self::Single(SingleEntryFetch {
-                request,
+            Ok(Self::Single(SingleEntryFetch {
+                executor,
                 entry_range,
-            })
+            }))
         } else {
-            Self::Multi(MultiPageFetch { request, pages })
+            Ok(Self::Multi(MultiPageFetch { executor, pages }))
         }
     }
 }
@@ -236,29 +287,63 @@ impl FetchPlan {
 impl CacheyService {
     pub async fn new(
         config: ServiceConfig,
-        s3: aws_sdk_s3::Client,
         server_handle: axum_server::Handle<SocketAddr>,
     ) -> Result<Self> {
         eyre::ensure!(
             config.download_limits.max_inflight_bytes >= PAGE_SIZE,
             "download memory must hold at least one cache page ({PAGE_SIZE} bytes)"
         );
+        eyre::ensure!(
+            !config.backends.is_empty(),
+            "At least one backend is required"
+        );
         let ingress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let egress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
-        let downloader = Downloader::new(s3, config.download_limits, ingress_throughput.clone())?;
+        let resources = DownloadResources::new(config.download_limits, ingress_throughput.clone())?;
+        let replica_registry = prometheus::Registry::new();
+        let mut backends = Backends {
+            clients: Vec::with_capacity(config.backends.len()),
+            metrics: vec![replica_registry.clone()],
+        };
+        for registration in config.backends {
+            registration.validate_name()?;
+            let RegisteredBackend {
+                name,
+                backend,
+                metrics,
+            } = registration;
+            eyre::ensure!(
+                backends.get(&name).is_none(),
+                "Duplicate backend name '{name}'"
+            );
+            backends.clients.push(Arc::new(BackendClient {
+                metrics: metrics::ReplicaCollectors::register(&name, &replica_registry)?,
+                name,
+                backend,
+                scheduler: resources.scheduler(),
+            }));
+            if let Some(registry) = metrics.into_inner() {
+                backends.metrics.push(registry);
+            }
+        }
         let cache = build_cache(config.cache).await?;
         Ok(Self {
             cache,
-            downloader,
+            backends: Arc::new(backends),
             ingress_throughput,
             egress_throughput,
             server_handle,
         })
     }
 
-    pub fn observe_metrics(&self) {
-        self.downloader
-            .observe_bucket_metrics(metrics::set_bucket_stats);
+    /// Returns the Prometheus text served at `/metrics`, including the default registry,
+    /// this service's replica metrics and each registered backend's metrics.
+    pub fn metrics_text(&self) -> prometheus::Result<Bytes> {
+        for client in &self.backends.clients {
+            client.scheduler.observe_replica_metrics(|replica, stats| {
+                client.metrics.set_replica_stats(replica, stats);
+            });
+        }
 
         metrics::observe_jemalloc_metrics();
 
@@ -278,6 +363,7 @@ impl CacheyService {
         }
 
         metrics::set_connection_count(self.server_handle.connection_count());
+        metrics::gather(&self.backends.metrics)
     }
 
     #[must_use]
@@ -291,7 +377,8 @@ impl CacheyService {
     }
 
     /// Fetches up to `concurrency` cache entries at a time. A range starting at or past a known
-    /// object size fails without a download.
+    /// object size fails without a download. The caller initiating a shared fill chooses the
+    /// backend, replica order and configuration. All waiters share the result, including failures.
     ///
     /// # Panics
     ///
@@ -302,14 +389,14 @@ impl CacheyService {
         request: FetchRequest,
         concurrency: NonZeroUsize,
     ) -> impl Stream<Item = Result<Chunk, ServiceError>> {
-        match FetchPlan::new(request) {
-            FetchPlan::Error(err) => Either::Left(Either::Left(futures::stream::once(
-                std::future::ready(Err(err)),
-            ))),
-            FetchPlan::Single(single) => {
+        match FetchPlan::new(&self, request) {
+            Err(err) => Either::Left(Either::Left(futures::stream::once(std::future::ready(
+                Err(err),
+            )))),
+            Ok(FetchPlan::Single(single)) => {
                 Either::Left(Either::Right(futures::stream::once(single.execute(self))))
             }
-            FetchPlan::Multi(multi) => Either::Right(multi.stream(self, concurrency)),
+            Ok(FetchPlan::Multi(multi)) => Either::Right(multi.stream(self, concurrency)),
         }
     }
 
@@ -349,7 +436,7 @@ fn chunk_from_entry(
         });
     }
     Ok(Chunk {
-        bucket: value.bucket,
+        replica: value.replica,
         mtime: value.mtime,
         data,
         range,
@@ -358,46 +445,76 @@ fn chunk_from_entry(
     })
 }
 
-async fn download_entry(
-    downloader: &Downloader,
-    request: &FetchRequest,
-    range: &Range<u64>,
-) -> Result<CacheValue, ServiceError> {
-    metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
+struct EntryGetExecutor {
+    read: Box<dyn PreparedRead>,
+    client: Arc<BackendClient>,
+    request: FetchRequest,
+}
 
-    let out = downloader
-        .download(
-            &request.buckets,
-            request.object.clone(),
+impl EntryGetExecutor {
+    async fn download_entry(&self, range: &Range<u64>) -> Result<CacheValue, ServiceError> {
+        let Self {
+            client,
+            request,
+            read,
+        } = self;
+        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
+
+        let out = client
+            .scheduler
+            .download_prepared(
+                &request.replicas,
+                &request.object,
+                range,
+                request.object_size,
+                read.as_ref(),
+            )
+            .await?;
+        metrics::download_latency(&request.kind, out.latency);
+        if out.hedged {
+            metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Hedged);
+        }
+        if let Some(hedge) = out.hedge {
+            client.metrics.hedge_count(
+                &request.kind,
+                &request.replicas[out.primary_replica_idx],
+                hedge,
+            );
+        }
+        if out.primary_replica_idx == 0 {
+            metrics::entry_request_count(&request.kind, metrics::EntryRequestType::ClientPref);
+        }
+        if out.used_replica_idx != out.primary_replica_idx {
+            metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Fallback);
+        }
+        Ok(CacheValue {
+            replica: request.replicas[out.used_replica_idx].clone(),
+            mtime: out.piece.mtime,
+            data: out.piece.data,
+            object_size: out.piece.object_size,
+            cached_at: now(),
+        })
+    }
+
+    fn cache_key(&self, range: Range<u64>) -> CacheKey {
+        CacheKey {
+            kind: self.request.kind.clone(),
+            object: self.request.object.clone(),
             range,
-            request.object_size,
-            &request.config,
-        )
-        .await?;
-    metrics::download_latency(&request.kind, out.latency);
-    if out.hedged {
-        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Hedged);
+        }
     }
-    if let Some(hedge) = out.hedge {
-        metrics::hedge_count(
-            &request.kind,
-            &request.buckets[out.primary_bucket_idx],
-            hedge,
-        );
+
+    async fn execute(
+        self: Arc<Self>,
+        range: Range<u64>,
+        cache: foyer::HybridCache<CacheKey, CacheValue>,
+    ) -> Result<(u64, CacheValue), ServiceError> {
+        let cache_key = self.cache_key(range.clone());
+        fetch_cached_entry(&cache, cache_key, move || async move {
+            self.download_entry(&range).await
+        })
+        .await
     }
-    if out.primary_bucket_idx == 0 {
-        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::ClientPref);
-    }
-    if out.used_bucket_idx != out.primary_bucket_idx {
-        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Fallback);
-    }
-    Ok(CacheValue {
-        bucket: request.buckets[out.used_bucket_idx].clone(),
-        mtime: out.piece.mtime,
-        data: out.piece.data,
-        object_size: out.piece.object_size,
-        cached_at: now(),
-    })
 }
 
 async fn fetch_cached_entry<F, Fut>(
@@ -459,33 +576,10 @@ fn now() -> u32 {
         .as_secs() as u32
 }
 
-#[derive(Debug)]
-struct EntryGetExecutor {
-    downloader: Downloader,
-    request: FetchRequest,
-}
-
-impl EntryGetExecutor {
-    async fn execute(
-        self: Arc<Self>,
-        range: Range<u64>,
-        cache: foyer::HybridCache<CacheKey, CacheValue>,
-    ) -> Result<(u64, CacheValue), ServiceError> {
-        let cache_key = CacheKey {
-            kind: self.request.kind.clone(),
-            object: self.request.object.clone(),
-            range: range.clone(),
-        };
-        fetch_cached_entry(&cache, cache_key, move || async move {
-            download_entry(&self.downloader, &self.request, &range).await
-        })
-        .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
+        future::ready,
         num::NonZeroUsize,
         sync::{
             Arc,
@@ -507,13 +601,15 @@ mod tests {
     use futures::TryStreamExt;
 
     use super::{
-        CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, ServiceConfig, ServiceError,
-        metrics, pagerange,
+        CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, RegisteredBackend, ServiceConfig,
+        ServiceError, metrics, pagerange,
     };
     use crate::{
         cache::{CacheConfig, CacheKey, CacheValue},
-        object_store::{DownloadError, DownloadLimits, RequestConfig},
-        types::{BucketName, BucketNameSet, ObjectKey, ObjectKind},
+        object_store::{
+            Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, ReadRequest,
+        },
+        types::{ObjectKey, ObjectKind, ReplicaList, ReplicaName},
     };
 
     #[derive(Debug, Clone)]
@@ -556,7 +652,7 @@ mod tests {
     }
 
     async fn spawn_mock_s3_server(
-        bucket: &BucketName,
+        bucket: &ReplicaName,
         key: &ObjectKey,
         object: Bytes,
         response_delay: Duration,
@@ -572,6 +668,11 @@ mod tests {
         let app = Router::new()
             .route("/{bucket}/{*key}", get(mock_get_object))
             .with_state(state);
+        let (endpoint, handle) = serve_mock_s3(app).await;
+        (endpoint, request_count, handle)
+    }
+
+    async fn serve_mock_s3(app: Router) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock server");
@@ -579,12 +680,25 @@ mod tests {
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve mock s3");
         });
-        (endpoint, request_count, handle)
+        (endpoint, handle)
     }
 
     async fn service(endpoint: &str, memory_size: ByteSize) -> CacheyService {
+        service_with_backends(
+            memory_size,
+            vec![RegisteredBackend::new("s3", mock_s3_client(endpoint))],
+        )
+        .await
+        .expect("service")
+    }
+
+    async fn service_with_backends(
+        memory_size: ByteSize,
+        backends: Vec<RegisteredBackend>,
+    ) -> eyre::Result<CacheyService> {
         CacheyService::new(
             ServiceConfig {
+                backends,
                 cache: CacheConfig {
                     memory_size,
                     disk_cache: None,
@@ -592,11 +706,9 @@ mod tests {
                 },
                 download_limits: DownloadLimits::default(),
             },
-            mock_s3_client(endpoint),
             axum_server::Handle::new(),
         )
         .await
-        .expect("service")
     }
 
     fn mock_s3_client(endpoint: &str) -> aws_sdk_s3::Client {
@@ -612,10 +724,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_requires_unique_valid_backend_names() {
+        let too_long = "a".repeat(65);
+        for (names, expected) in [
+            (&[][..], "At least one backend"),
+            (&["s3", "s3"], "Duplicate backend name 's3'"),
+            (&["archive", "archive"], "Duplicate backend name 'archive'"),
+            (&[""], "Invalid backend name"),
+            (&["S3"], "Invalid backend name"),
+            (&["1store"], "Invalid backend name"),
+            (&["cold-store"], "Invalid backend name"),
+            (&[&too_long], "Invalid backend name"),
+        ] {
+            let backends = names
+                .iter()
+                .map(|&name| RegisteredBackend::new(name, TestBackend::default()))
+                .collect();
+            let result = service_with_backends(ByteSize::mib(16), backends).await;
+            assert!(
+                result.is_err_and(|error| error.to_string().contains(expected)),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn service_requires_download_memory_for_a_full_page() {
         for max_inflight_bytes in [PAGE_SIZE - 1, PAGE_SIZE] {
             let result = CacheyService::new(
                 ServiceConfig {
+                    backends: vec![RegisteredBackend::new("archive", TestBackend::default())],
                     cache: CacheConfig {
                         memory_size: ByteSize::mib(16),
                         disk_cache: None,
@@ -626,7 +764,6 @@ mod tests {
                         ..DownloadLimits::default()
                     },
                 },
-                mock_s3_client("http://unused.invalid"),
                 axum_server::Handle::new(),
             )
             .await;
@@ -661,17 +798,18 @@ mod tests {
 
         drop(service.get(
             FetchRequest {
+                backend: None,
                 kind: ObjectKind::new("full-address-space").unwrap(),
                 object: ObjectKey::new("object").unwrap(),
-                buckets: BucketName::new("bucket").unwrap().into(),
+                replicas: ReplicaName::new("bucket").unwrap().into(),
                 byterange: 0..1 << 40,
                 object_size: None,
                 exact: false,
-                config: RequestConfig::default(),
+                config: None,
             },
             NonZeroUsize::MIN,
         ));
-        let snapshot = metrics::gather();
+        let snapshot = metrics::gather(&[]).unwrap();
         assert!(
             std::str::from_utf8(&snapshot)
                 .unwrap()
@@ -683,11 +821,11 @@ mod tests {
     async fn pages_must_agree_with_the_first_delivered_object_size() {
         let kind = ObjectKind::new("size-consistency").unwrap();
         let object = ObjectKey::new("object").unwrap();
-        let bucket = BucketName::new("bucket").unwrap();
-        let buckets = BucketNameSet::from(bucket.clone());
+        let replica = ReplicaName::new("bucket").unwrap();
+        let replicas = ReplicaList::from(replica.clone());
         let data = Bytes::from(vec![7; 2 * PAGE_SIZE as usize]);
         let (endpoint, _, server_handle) =
-            spawn_mock_s3_server(&bucket, &object, data.clone(), Duration::ZERO).await;
+            spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
         let service = service(&endpoint, ByteSize::mib(64)).await;
         service.cache.insert(
             CacheKey {
@@ -696,7 +834,7 @@ mod tests {
                 range: PAGE_SIZE..2 * PAGE_SIZE,
             },
             CacheValue {
-                bucket,
+                replica,
                 mtime: 0,
                 data: data.slice(PAGE_SIZE as usize..),
                 object_size: 3 * PAGE_SIZE,
@@ -706,13 +844,14 @@ mod tests {
         let read = |range| {
             service.clone().get(
                 FetchRequest {
+                    backend: None,
                     kind: kind.clone(),
                     object: object.clone(),
-                    buckets: buckets.clone(),
+                    replicas: replicas.clone(),
                     byterange: range,
                     object_size: None,
                     exact: false,
-                    config: RequestConfig::default(),
+                    config: None,
                 },
                 const { NonZeroUsize::new(2).unwrap() },
             )
@@ -742,30 +881,31 @@ mod tests {
         server_handle.abort();
     }
 
-    /// A size its bucket disagrees with fails the read without shortening the cached page.
+    /// A size its replica disagrees with fails the read without shortening the cached page.
     /// A range past a known size fails without a download, and one past the actual end is
     /// unsatisfiable whatever size was passed.
     #[tokio::test]
-    async fn object_size_must_match_the_bucket_but_never_shortens_a_page() {
+    async fn object_size_must_match_the_replica_but_never_shortens_a_page() {
         let kind = ObjectKind::new("object-size").unwrap();
         let object = ObjectKey::new("object").unwrap();
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         let data = Bytes::from(vec![7; 4096]);
         let (endpoint, request_count, server_handle) =
-            spawn_mock_s3_server(&bucket, &object, data.clone(), Duration::ZERO).await;
+            spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
         let service = service(&endpoint, ByteSize::mib(16)).await;
         let read = |range, object_size| {
             service
                 .clone()
                 .get(
                     FetchRequest {
+                        backend: None,
                         kind: kind.clone(),
                         object: object.clone(),
-                        buckets: bucket.clone().into(),
+                        replicas: replica.clone().into(),
                         byterange: range,
                         object_size: Some(object_size),
                         exact: false,
-                        config: RequestConfig::default(),
+                        config: None,
                     },
                     NonZeroUsize::MIN,
                 )
@@ -802,32 +942,33 @@ mod tests {
 
     /// Reads share an entry only for the same range, so an exact read is cached apart from
     /// the page holding it, while an exact read of a whole page shares the page's entry and
-    /// is checked against the size its bucket reported.
+    /// is checked against the size its replica reported.
     #[tokio::test]
     async fn reads_share_an_entry_only_for_the_same_range() {
         let kind = ObjectKind::new("exact-reads").unwrap();
         let object = ObjectKey::new("object").unwrap();
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         let data = Bytes::from(
             (0..4096)
                 .map(|index| (index % 251) as u8)
                 .collect::<Vec<_>>(),
         );
         let (endpoint, request_count, server_handle) =
-            spawn_mock_s3_server(&bucket, &object, data.clone(), Duration::ZERO).await;
+            spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
         let service = service(&endpoint, ByteSize::mib(16)).await;
         let read = |range, object_size, exact| {
             service
                 .clone()
                 .get(
                     FetchRequest {
+                        backend: None,
                         kind: kind.clone(),
                         object: object.clone(),
-                        buckets: bucket.clone().into(),
+                        replicas: replica.clone().into(),
                         byterange: range,
                         object_size,
                         exact,
-                        config: RequestConfig::default(),
+                        config: None,
                     },
                     NonZeroUsize::MIN,
                 )
@@ -875,11 +1016,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_service_reads_share_one_download() {
+    async fn concurrent_reads_with_different_replica_orders_share_one_download() {
         let kind = ObjectKind::new("coalesced-reads").unwrap();
         let object = ObjectKey::new("object").unwrap();
-        let bucket = BucketName::new("bucket").unwrap();
-        let buckets = BucketNameSet::from(bucket.clone());
+        let replica = ReplicaName::new("bucket").unwrap();
+        let peer = ReplicaName::new("peer").unwrap();
         let object_data = Bytes::from(
             (0..4096)
                 .map(|index| (index % 251) as u8)
@@ -887,7 +1028,7 @@ mod tests {
         );
 
         let (endpoint, request_count, server_handle) = spawn_mock_s3_server(
-            &bucket,
+            &replica,
             &object,
             object_data.clone(),
             Duration::from_millis(50),
@@ -895,25 +1036,30 @@ mod tests {
         .await;
         let service = service(&endpoint, ByteSize::mib(16)).await;
 
-        let read = |range| {
+        let read = |range, replicas: [ReplicaName; 2]| {
             service
                 .clone()
                 .get(
                     FetchRequest {
+                        backend: None,
                         kind: kind.clone(),
                         object: object.clone(),
-                        buckets: buckets.clone(),
+                        replicas: ReplicaList::new(replicas).unwrap(),
                         byterange: range,
                         object_size: None,
                         exact: false,
-                        config: RequestConfig::default(),
+                        config: None,
                     },
                     NonZeroUsize::MIN,
                 )
                 .try_collect::<Vec<_>>()
         };
         let ranges = [10..100, 50..200];
-        let (left, right) = tokio::join!(read(ranges[0].clone()), read(ranges[1].clone()));
+        let (left, right) = tokio::join!(
+            biased;
+            read(ranges[0].clone(), [replica.clone(), peer.clone()]),
+            read(ranges[1].clone(), [peer, replica.clone()]),
+        );
 
         assert_eq!(request_count.load(Ordering::Relaxed), 1);
         for (range, chunks) in ranges.into_iter().zip([left, right]) {
@@ -923,10 +1069,11 @@ mod tests {
                 chunks[0].data,
                 object_data.slice(range.start as usize..range.end as usize)
             );
+            assert_eq!(chunks[0].replica, replica);
             assert_eq!(chunks[0].range, range);
             assert_eq!(chunks[0].cached_at, None);
         }
-        let snapshot = super::metrics::gather();
+        let snapshot = super::metrics::gather(&[]).unwrap();
         let text = std::str::from_utf8(&snapshot).unwrap();
         for (typ, expected) in [
             ("access", 2),
@@ -952,13 +1099,14 @@ mod tests {
         let result = service
             .get(
                 FetchRequest {
+                    backend: None,
                     kind: ObjectKind::new("oversized-object").unwrap(),
                     object: ObjectKey::new("object").unwrap(),
-                    buckets: BucketName::new("bucket").unwrap().into(),
+                    replicas: ReplicaName::new("bucket").unwrap().into(),
                     byterange: 0..4,
                     object_size: Some(MAX_OBJECT_SIZE + 1),
                     exact: false,
-                    config: RequestConfig::default(),
+                    config: None,
                 },
                 NonZeroUsize::MIN,
             )
@@ -975,7 +1123,7 @@ mod tests {
     }
 
     async fn spawn_http2_service(
-        bucket: &BucketName,
+        replica: &ReplicaName,
         object: &ObjectKey,
         data: Bytes,
         memory: ByteSize,
@@ -985,7 +1133,7 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let (s3_endpoint, _, s3_handle) =
-            spawn_mock_s3_server(bucket, object, data, Duration::ZERO).await;
+            spawn_mock_s3_server(replica, object, data, Duration::ZERO).await;
         let app = service(&s3_endpoint, memory).await.into_router();
         let server_handle = axum_server::Handle::<std::net::SocketAddr>::new();
         let serve_handle = server_handle.clone();
@@ -1007,14 +1155,14 @@ mod tests {
 
         let kind = ObjectKind::new("h2-framing").unwrap();
         let object = ObjectKey::new("object").unwrap();
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         let data = Bytes::from(
             (0..PAGE_SIZE as usize + 128)
                 .map(|i| (i % 251) as u8)
                 .collect::<Vec<_>>(),
         );
         let (addr, server_handle, s3_handle) =
-            spawn_http2_service(&bucket, &object, data.clone(), ByteSize::mib(64)).await;
+            spawn_http2_service(&replica, &object, data.clone(), ByteSize::mib(64)).await;
 
         let client =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
@@ -1028,12 +1176,12 @@ mod tests {
             .uri(uri.clone())
             .version(http::Version::HTTP_2)
             .header(http::header::RANGE, "bytes=0-1023")
-            .header("c0-bucket", &*bucket)
+            .header("c0-bucket", &*replica)
             .body(http_body_util::Empty::new())
             .unwrap();
         let single_resp = client.request(single_req).await.unwrap();
         assert_eq!(single_resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert!(single_resp.headers().contains_key("c0-status"));
+        assert_eq!(single_resp.headers()["c0-status"], "0-1023; bucket; 0");
         let mut single_body = single_resp.into_body();
         let first_frame = single_body
             .frame()
@@ -1051,7 +1199,7 @@ mod tests {
             .uri(uri)
             .version(http::Version::HTTP_2)
             .header(http::header::RANGE, format!("bytes=0-{}", data.len() - 1))
-            .header("c0-bucket", &*bucket)
+            .header("c0-bucket", &*replica)
             .body(http_body_util::Empty::new())
             .unwrap();
         let multi_resp = client.request(multi_req).await.unwrap();
@@ -1063,6 +1211,10 @@ mod tests {
             .expect("multi-page HTTP/2 response should include trailers");
         assert_eq!(collected.to_bytes(), data);
         assert_eq!(trailers.get_all("c0-status").iter().count(), 1);
+        assert_eq!(
+            trailers["c0-status"],
+            format!("{PAGE_SIZE}-{}; bucket; 0", data.len() - 1)
+        );
 
         server_handle.shutdown();
         s3_handle.abort();
@@ -1075,10 +1227,10 @@ mod tests {
 
         let kind = ObjectKind::new("h2-early-eof").unwrap();
         let object = ObjectKey::new("small-object").unwrap();
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         let data = Bytes::from(vec![0x5a; 1024]);
         let (addr, server_handle, s3_handle) =
-            spawn_http2_service(&bucket, &object, data.clone(), ByteSize::mib(16)).await;
+            spawn_http2_service(&replica, &object, data.clone(), ByteSize::mib(16)).await;
 
         let client =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
@@ -1091,7 +1243,7 @@ mod tests {
                 http::header::RANGE,
                 format!("bytes=0-{}", PAGE_SIZE * 2 - 1),
             )
-            .header("c0-bucket", &*bucket)
+            .header("c0-bucket", &*replica)
             .body(http_body_util::Empty::new())
             .unwrap();
         let resp = client.request(req).await.unwrap();
@@ -1109,21 +1261,451 @@ mod tests {
         s3_handle.abort();
     }
 
-    async fn oneshot<S>(
-        mut router: S,
-        request: http::Request<axum::body::Body>,
-    ) -> axum::response::Response
+    async fn oneshot<S>(router: &S, request: http::request::Builder) -> axum::response::Response
     where
-        S: axum::ServiceExt<
+        S: Clone
+            + axum::ServiceExt<
                 http::Request<axum::body::Body>,
                 Response = axum::response::Response,
                 Error = std::convert::Infallible,
             >,
     {
+        let mut router = router.clone();
         std::future::poll_fn(|cx| router.poll_ready(cx))
             .await
             .unwrap();
-        router.call(request).await.unwrap()
+        router
+            .call(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn s3_applies_retry_overrides_and_validates_headers_on_hits() {
+        use axum::response::IntoResponse as _;
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let attempts = reads.clone();
+        let app = Router::new().route(
+            "/bucket/object",
+            get(move || async move {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "<Error><Code>InternalError</Code></Error>",
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [("content-range", "bytes 0-3/4")],
+                    "data",
+                )
+                    .into_response()
+            }),
+        );
+        let (endpoint, server) = serve_mock_s3(app).await;
+        let router = service(&endpoint, ByteSize::mib(16)).await.into_router();
+        let get =
+            || http::Request::get("/fetch/photos%3Barchive/object").header("range", "bytes=0-3");
+        let with_replica = || get().header("c0-replica", "bucket");
+        let send = |request| oneshot(&router, request);
+
+        let with_retry = || {
+            with_replica()
+                .header("c0-backend", "s3")
+                .header("c0-config", "ma=2 ib=1 mb=1")
+        };
+        let (first, waiter) = tokio::join!(
+            biased;
+            send(with_replica().header("c0-config", "ma=1")),
+            send(with_retry()),
+        );
+        assert_eq!(first.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(waiter.status(), first.status());
+        assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+
+        let response = send(with_retry()).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(response.headers()["c0-status"], "0-3; bucket; 0");
+
+        let hit = send(get().header("c0-replica", "unknown-bucket")).await;
+        assert_eq!(hit.status(), StatusCode::PARTIAL_CONTENT);
+        for invalid in [
+            get(), // The implicit replica would be "photos;archive".
+            get().header("c0-bucket", "a;b"),
+            get().header("c0-replica", "a;b"),
+            with_replica().header("c0-backend", "missing"),
+            with_replica().header("c0-backend", ""),
+            with_replica().header("c0-backend", &[0xff][..]),
+            with_replica()
+                .header("c0-backend", "s3")
+                .header("c0-backend", "s3"),
+            with_replica().header("c0-config", "ma=0"),
+            with_replica().header("c0-config", &[0xff][..]),
+        ] {
+            assert_eq!(send(invalid).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        let snapshot = metrics::gather(&[]).unwrap();
+        let text = std::str::from_utf8(&snapshot).unwrap();
+        assert!(text.contains("cachey_fetch_request_bytes_count{kind=\"photos;archive\"} 4\n"));
+        assert!(text.contains("cachey_fetch_request_entries_count{kind=\"photos;archive\"} 4\n"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn named_s3_clients_use_distinct_endpoints_and_share_cache_fills() {
+        use http_body_util::BodyExt as _;
+
+        let replica = ReplicaName::new("bucket").unwrap();
+        let key = ObjectKey::new("object").unwrap();
+        let data = Bytes::from_static(b"abcdefg");
+        let (s3_endpoint, s3_reads, s3_server) =
+            spawn_mock_s3_server(&replica, &key, data.clone(), Duration::ZERO).await;
+        let (archive_endpoint, archive_reads, archive_server) =
+            spawn_mock_s3_server(&replica, &key, data, Duration::ZERO).await;
+        let archive = RegisteredBackend::new("archive", mock_s3_client(&archive_endpoint));
+        let s3 = RegisteredBackend::new("s3", mock_s3_client(&s3_endpoint));
+        let router = service_with_backends(ByteSize::mib(16), vec![archive, s3])
+            .await
+            .unwrap()
+            .into_router();
+        let get = |range: &str| {
+            http::Request::get("/fetch/archive/object")
+                .header("range", range)
+                .header("c0-exact", "true")
+        };
+        let from_archive = |range: &str| {
+            get(range)
+                .header("c0-replica", "bucket")
+                .header("c0-backend", "archive")
+                .header("c0-config", "ma=1")
+        };
+        let read = async |request| {
+            let response = oneshot(&router, request).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            response.into_body().collect().await.unwrap().to_bytes()
+        };
+
+        // Even a kind named after a registered client defaults to S3.
+        let (first, waiter) = tokio::join!(
+            biased;
+            read(get("bytes=2-4").header("c0-bucket", "bucket")),
+            read(from_archive("bytes=2-4")),
+        );
+        assert_eq!(first, "cde");
+        assert_eq!(waiter, first);
+        assert_eq!(read(from_archive("bytes=2-4")).await, first);
+        assert_eq!(archive_reads.load(Ordering::Relaxed), 0);
+
+        assert_eq!(read(from_archive("bytes=5-6")).await, "fg");
+        assert_eq!(archive_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(s3_reads.load(Ordering::Relaxed), 1);
+
+        let response = oneshot(&router, http::Request::get("/metrics")).await;
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        for backend in ["s3", "archive"] {
+            let series = format!(
+                r#"cachey_replica_consecutive_failures{{backend="{backend}",replica="bucket"}} 0"#
+            );
+            assert!(text.lines().any(|line| line == series), "expected {series}");
+        }
+        s3_server.abort();
+        archive_server.abort();
+    }
+
+    #[tokio::test]
+    async fn backend_metrics_are_namespaced_and_first_registration_wins() -> eyre::Result<()> {
+        use prometheus::register_int_gauge_with_registry;
+
+        let fetch = RegisteredBackend::new("fetch", TestBackend::default());
+        let request = RegisteredBackend::new("fetch_request", TestBackend::default());
+        let first = fetch.metrics_registry()?;
+        let second = request.metrics_registry()?.clone();
+        register_int_gauge_with_registry!("request_bytes", "First", first)?.set(1);
+        register_int_gauge_with_registry!("bytes", "Second", second)?.set(2);
+
+        let service = service_with_backends(ByteSize::mib(16), vec![fetch, request]).await?;
+        register_int_gauge_with_registry!("retries", "Retries", second)?.set(3);
+        metrics::fetch_request_bytes(&ObjectKind::new("test").unwrap(), 42);
+        let snapshot = service.metrics_text()?;
+        let text = std::str::from_utf8(&snapshot)?;
+        assert!(text.contains("# TYPE cachey_fetch_request_bytes histogram"));
+        assert_eq!(
+            text.matches("# TYPE cachey_backend_fetch_request_bytes ")
+                .count(),
+            1
+        );
+        assert!(text.contains("cachey_backend_fetch_request_bytes 1\n"));
+        assert!(text.contains("cachey_backend_fetch_request_retries 3\n"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_backend_exports_its_registry_and_shares_replica_metrics_across_kinds() {
+        use http_body_util::BodyExt as _;
+
+        let backend = RegisteredBackend::new("s3", TestBackend::default());
+        let calls = AtomicUsize::new(0);
+        let gauge = prometheus::PullingGauge::new(
+            "scrapes",
+            "Backend metric collections",
+            Box::new(move || (calls.fetch_add(1, Ordering::Relaxed) + 1) as f64),
+        )
+        .unwrap();
+        backend
+            .metrics_registry()
+            .unwrap()
+            .register(Box::new(gauge))
+            .unwrap();
+        let router = service_with_backends(ByteSize::mib(16), vec![backend])
+            .await
+            .unwrap()
+            .into_router();
+        for (index, kind) in ["one", "two"].into_iter().enumerate() {
+            let request = http::Request::get(format!("/fetch/{kind}/object"))
+                .header("range", "bytes=2-4")
+                .header("c0-exact", "true")
+                .header("c0-replica", "short")
+                .header("c0-config", "42");
+            let response = oneshot(&router, request).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+            let response = oneshot(&router, http::Request::get("/metrics")).await;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&body).unwrap();
+            let count = index + 1;
+            let failures = format!(
+                r#"cachey_replica_consecutive_failures{{backend="s3",replica="short"}} {count}"#
+            );
+            assert!(
+                text.lines().any(|line| line == failures),
+                "expected {failures}"
+            );
+            assert_eq!(
+                text.matches("# TYPE cachey_backend_s3_scrapes gauge")
+                    .count(),
+                1
+            );
+            assert!(text.contains(&format!("cachey_backend_s3_scrapes {count}\n")));
+        }
+    }
+
+    enum TestReplica {
+        Absent,
+        Short,
+        Truncated,
+        Good,
+    }
+
+    #[derive(Debug, Default)]
+    struct TestBackend {
+        calls: Arc<parking_lot::Mutex<Vec<String>>>,
+        parses: Arc<AtomicUsize>,
+    }
+
+    impl Backend for TestBackend {
+        type Config = u32;
+        type Replica = TestReplica;
+
+        fn parse_config(&self, value: &str) -> Result<u32, &'static str> {
+            self.parses.fetch_add(1, Ordering::Relaxed);
+            value.parse().map_err(|_| "Expected a number")
+        }
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+            match name.as_ref() {
+                "absent" => Some(TestReplica::Absent),
+                "short" => Some(TestReplica::Short),
+                "truncated" => Some(TestReplica::Truncated),
+                "good" => Some(TestReplica::Good),
+                _ => None,
+            }
+        }
+
+        fn read(
+            &self,
+            request: ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
+            assert!(request.deadline > tokio::time::Instant::now());
+            assert_eq!(request.range, &(2..5));
+            self.calls.lock().push(request.replica_name.to_string());
+            match &**request.object {
+                "conflict" => return ready(Err(DownloadError::Conflict)),
+                "unknown-replica" => return ready(Err(DownloadError::UnknownReplica)),
+                _ => {}
+            }
+            assert_eq!(*request.config, 42);
+            let (data, object_size) = match request.replica {
+                TestReplica::Absent => return ready(Err(DownloadError::NoSuchKey)),
+                TestReplica::Short => (Bytes::from_static(b"cd"), 7),
+                TestReplica::Truncated => {
+                    request.received_headers(3);
+                    (Bytes::from_static(b"cd"), 4)
+                }
+                TestReplica::Good => (Bytes::from_static(b"cde"), 7),
+            };
+            ready(Ok(ObjectPiece {
+                data,
+                mtime: 0,
+                object_size,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_checks_replicas_before_lookup_and_stops_on_terminal_errors() {
+        use http_body_util::BodyExt as _;
+
+        let reader = TestBackend::default();
+        let calls = reader.calls.clone();
+        let parses = reader.parses.clone();
+        let router = service_with_backends(
+            ByteSize::mib(16),
+            vec![RegisteredBackend::new("archive", reader)],
+        )
+        .await
+        .unwrap()
+        .into_router();
+        let get = |key: &str, header: &'static str, replicas: &[&str], config: Option<&str>| {
+            let mut request = http::Request::get(format!("/fetch/photos/{key}"))
+                .header("c0-backend", "archive")
+                .header("range", "bytes=2-4")
+                .header("c0-exact", "true");
+            for &name in replicas {
+                request = request.header(header, name);
+            }
+            if let Some(value) = config {
+                request = request.header("c0-config", value);
+            }
+            oneshot(&router, request)
+        };
+        let replicas = ["absent", "short", "truncated", "good"];
+        for (key, status) in [
+            ("conflict", StatusCode::CONFLICT),
+            ("unknown-replica", StatusCode::BAD_REQUEST),
+        ] {
+            let response = get(key, "c0-replica", &replicas, None).await;
+            assert_eq!(response.status(), status, "{key}");
+            assert_eq!(&*calls.lock(), &["absent"]);
+            calls.lock().clear();
+        }
+        assert_eq!(parses.load(Ordering::Relaxed), 0);
+
+        for (header, names) in [
+            ("c0-replica", replicas),
+            ("c0-bucket", ["good", "truncated", "short", "absent"]),
+        ] {
+            let response = get("piece", header, &names, Some("42")).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()["content-range"], "bytes 2-4/7");
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "cde"
+            );
+            assert_eq!(&*calls.lock(), &replicas);
+        }
+        let legacy = http::Request::get("/fetch/photos/piece")
+            .header("range", "bytes=2-4")
+            .header("c0-exact", "true")
+            .header("c0-bucket", "good");
+        assert_eq!(
+            oneshot(&router, legacy).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(parses.load(Ordering::Relaxed), 2);
+        for (names, config) in [
+            (&["good", "unknown"][..], None),
+            (&replicas[..], Some("ct=1")),
+        ] {
+            assert_eq!(
+                get("piece", "c0-replica", names, config).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(&*calls.lock(), &replicas);
+    }
+
+    #[tokio::test]
+    async fn direct_download_rejects_an_unknown_fallback_before_reading() {
+        let backend = TestBackend::default();
+        let calls = backend.calls.clone();
+        let downloader =
+            Downloader::new(backend, DownloadLimits::default(), Arc::default()).unwrap();
+        let replicas =
+            ReplicaList::new(["good", "unknown"].map(|name| ReplicaName::new(name).unwrap()))
+                .unwrap();
+        let result = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("piece").unwrap(),
+                &(2..5),
+                None,
+                &42,
+            )
+            .await;
+        assert!(matches!(result, Err(DownloadError::UnknownReplica)));
+        assert!(calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pages_and_body_retry_share_one_resolved_replica() {
+        #[derive(Debug)]
+        struct Paged;
+
+        impl Backend for Paged {
+            type Config = ();
+            type Replica = AtomicUsize;
+
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<Self::Replica> {
+                Some(AtomicUsize::new(0))
+            }
+
+            fn read(
+                &self,
+                request: ReadRequest<'_, Self>,
+            ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
+                let attempt = request.replica.fetch_add(1, Ordering::Relaxed);
+                if attempt == 0 {
+                    return ready(Err(DownloadError::BodyStreaming("interrupted".into())));
+                }
+                let object_size = PAGE_SIZE + 1;
+                let len = request.range.end.min(object_size) - request.range.start;
+                ready(Ok(ObjectPiece {
+                    data: Bytes::from(vec![attempt as u8; len as usize]),
+                    mtime: 0,
+                    object_size,
+                }))
+            }
+        }
+
+        let service = service_with_backends(
+            ByteSize::mib(32),
+            vec![RegisteredBackend::new("paged", Paged)],
+        )
+        .await
+        .unwrap();
+        let request = FetchRequest {
+            backend: Some("paged".parse().unwrap()),
+            kind: ObjectKind::new("pages").unwrap(),
+            object: ObjectKey::new("object").unwrap(),
+            replicas: ReplicaName::new("primary").unwrap().into(),
+            byterange: PAGE_SIZE - 1..PAGE_SIZE + 1,
+            object_size: None,
+            exact: false,
+            config: None,
+        };
+        let chunks = service
+            .get(request, NonZeroUsize::MIN)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].data.as_ref(), &[1]);
+        assert_eq!(chunks[1].data.as_ref(), &[2]);
     }
 
     #[tokio::test]
@@ -1131,11 +1713,11 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let kind = ObjectKind::new("egress-accounting").unwrap();
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         let object = ObjectKey::new("small").unwrap();
         let data = Bytes::from(vec![0xab; 4096]);
         let (endpoint, _, s3) =
-            spawn_mock_s3_server(&bucket, &object, data.clone(), Duration::ZERO).await;
+            spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
         let svc = service(&endpoint, ByteSize::mib(16)).await;
         let router = svc.clone().into_router();
 
@@ -1144,12 +1726,10 @@ mod tests {
                 .method(method)
                 .uri(format!("/fetch/{kind}/{object}"))
                 .header(http::header::RANGE, range)
-                .header("c0-bucket", &*bucket)
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let router = router.clone();
+                .header("c0-bucket", &*replica);
+            let response = oneshot(&router, req);
             async move {
-                let resp = oneshot(router, req).await;
+                let resp = response.await;
                 assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
                 resp
             }
