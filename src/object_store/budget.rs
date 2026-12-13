@@ -2,19 +2,19 @@ use std::{collections::HashMap, sync::Arc};
 
 use parking_lot::Mutex;
 
-use crate::types::BucketName;
+use crate::types::ReplicaName;
 
 const ATTEMPT_COST: u32 = 100;
 const MAX_HEDGES: u16 = 16;
 const MAX_CREDITS: u32 = MAX_HEDGES as u32 * ATTEMPT_COST;
-const MAX_BUCKET_HEDGES: u16 = 2;
+const MAX_REPLICA_HEDGES: u16 = 2;
 
 #[derive(Debug)]
 struct BudgetState {
     hedge_credits: u32,
     retry_credits: u32,
     active_hedges: u16,
-    active_by_bucket: HashMap<BucketName, u16>,
+    active_by_replica: HashMap<ReplicaName, u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -30,7 +30,7 @@ impl AttemptBudget {
                 hedge_credits: ATTEMPT_COST,
                 retry_credits: ATTEMPT_COST,
                 active_hedges: 0,
-                active_by_bucket: HashMap::new(),
+                active_by_replica: HashMap::new(),
             })),
             hedge_credit,
         }
@@ -42,7 +42,7 @@ impl AttemptBudget {
         state.retry_credits = (state.retry_credits + 10).min(MAX_CREDITS);
     }
 
-    pub fn try_hedge(&self, bucket: &BucketName) -> Option<HedgePermit> {
+    pub fn try_hedge(&self, replica: &ReplicaName) -> Option<HedgePermit> {
         if self.hedge_credit == 0 {
             return None;
         }
@@ -50,8 +50,8 @@ impl AttemptBudget {
         if state.active_hedges >= MAX_HEDGES || state.hedge_credits < ATTEMPT_COST {
             return None;
         }
-        let budget = state.active_by_bucket.entry(bucket.clone()).or_default();
-        if *budget >= MAX_BUCKET_HEDGES {
+        let budget = state.active_by_replica.entry(replica.clone()).or_default();
+        if *budget >= MAX_REPLICA_HEDGES {
             return None;
         }
         *budget += 1;
@@ -59,7 +59,7 @@ impl AttemptBudget {
         state.hedge_credits -= ATTEMPT_COST;
         Some(HedgePermit {
             state: self.state.clone(),
-            bucket: bucket.clone(),
+            replica: replica.clone(),
             started: false,
         })
     }
@@ -82,7 +82,7 @@ impl AttemptBudget {
 #[must_use]
 pub(super) struct HedgePermit {
     state: Arc<Mutex<BudgetState>>,
-    bucket: BucketName,
+    replica: ReplicaName,
     started: bool,
 }
 
@@ -97,10 +97,10 @@ impl Drop for HedgePermit {
     fn drop(&mut self) {
         let mut state = self.state.lock();
         state.active_hedges -= 1;
-        if let Some(budget) = state.active_by_bucket.get_mut(&self.bucket) {
+        if let Some(budget) = state.active_by_replica.get_mut(&self.replica) {
             *budget -= 1;
             if *budget == 0 {
-                state.active_by_bucket.remove(&self.bucket);
+                state.active_by_replica.remove(&self.replica);
             }
         }
         if !self.started {
@@ -134,24 +134,24 @@ impl Drop for RetryPermit {
 #[cfg(test)]
 mod tests {
     use super::AttemptBudget;
-    use crate::types::BucketName;
+    use crate::types::ReplicaName;
 
     #[test]
     fn concurrency_caps_apply_even_when_more_successes_replenish_credits() {
         for names in [
-            (0..17).map(|index| format!("bucket-{index}")).collect(),
+            (0..17).map(|index| format!("replica-{index}")).collect(),
             vec!["bucket".to_owned(); 3],
         ] {
             let budget = AttemptBudget::new(100);
-            let buckets: Vec<_> = names
+            let replicas: Vec<_> = names
                 .into_iter()
-                .map(|name| BucketName::new(name).unwrap())
+                .map(|name| ReplicaName::new(name).unwrap())
                 .collect();
-            let (next, initial) = buckets.split_last().unwrap();
+            let (next, initial) = replicas.split_last().unwrap();
             let mut permits = Vec::new();
-            for bucket in initial {
+            for replica in initial {
                 budget.observe_success();
-                permits.push(budget.try_hedge(bucket).unwrap().start());
+                permits.push(budget.try_hedge(replica).unwrap().start());
             }
             budget.observe_success();
             assert!(budget.try_hedge(next).is_none());
@@ -162,14 +162,14 @@ mod tests {
 
     #[test]
     fn disabling_hedges_preserves_overload_retries() {
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         let budget = AttemptBudget::new(0);
         budget.try_retry().unwrap().start();
         assert!(budget.try_retry().is_none());
         for _ in 0..10 {
             budget.observe_success();
         }
-        assert!(budget.try_hedge(&bucket).is_none());
+        assert!(budget.try_hedge(&replica).is_none());
         budget.try_retry().unwrap().start();
         assert!(budget.try_retry().is_none());
     }
@@ -177,8 +177,8 @@ mod tests {
     #[test]
     fn clones_share_credits_but_hedges_and_retries_keep_separate_allowances() {
         let budget = AttemptBudget::new(5);
-        let first = BucketName::new("first").unwrap();
-        let second = BucketName::new("second").unwrap();
+        let first = ReplicaName::new("first").unwrap();
+        let second = ReplicaName::new("second").unwrap();
         drop(budget.try_hedge(&first).unwrap().start());
         assert!(budget.clone().try_hedge(&second).is_none());
         budget.clone().try_retry().unwrap().start();
@@ -202,12 +202,12 @@ mod tests {
 
     #[test]
     fn unstarted_permits_refund_credits_up_to_cap() {
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         let budget = AttemptBudget::new(10);
         for _ in 0..160 {
             budget.observe_success();
         }
-        let hedge = budget.try_hedge(&bucket).unwrap();
+        let hedge = budget.try_hedge(&replica).unwrap();
         let retry = budget.try_retry().unwrap();
         // Nine successes bring each budget from 1500 to 1590, so dropping the unstarted permits
         // fails if either the refund (1590) or the MAX_CREDITS cap (1690) is missing.
@@ -220,6 +220,6 @@ mod tests {
         assert_eq!(state.hedge_credits, super::MAX_CREDITS);
         assert_eq!(state.retry_credits, super::MAX_CREDITS);
         assert_eq!(state.active_hedges, 0);
-        assert!(state.active_by_bucket.is_empty());
+        assert!(state.active_by_replica.is_empty());
     }
 }

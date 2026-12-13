@@ -166,7 +166,7 @@
     "interval_ms": 1,
     "warmup_per_replica": 2,
     "max_inflight_requests": 1,
-    "bucket_timeout_ms": 300,
+    "replica_timeout_ms": 300,
     "download_timeout_ms": 600,
     "replicas": [
       {
@@ -197,7 +197,7 @@
   {
     "name": "s3_standard_cross_region_deadline",
     "download_timeout_ms": 500,
-    "bucket_timeout_ms": 500,
+    "replica_timeout_ms": 500,
     "replicas": [
       {
         "headers_ms": 25,
@@ -225,7 +225,7 @@
   {
     "name": "s3_standard_cross_region_deadline_page_admission",
     "download_timeout_ms": 500,
-    "bucket_timeout_ms": 500,
+    "replica_timeout_ms": 500,
     "replicas": [
       {
         "headers_ms": 25,
@@ -256,7 +256,7 @@
   {
     "name": "s3_standard_distant_region_cannot_fit",
     "download_timeout_ms": 100,
-    "bucket_timeout_ms": 100,
+    "replica_timeout_ms": 100,
     "replicas": [
       {
         "headers_ms": 25,
@@ -288,7 +288,7 @@
     "duration_ms": 12000,
     "interval_ms": 1000,
     "warmup_per_replica": 0,
-    "bucket_timeout_ms": 500,
+    "replica_timeout_ms": 500,
     "download_timeout_ms": 500,
     "replicas": [
       {
@@ -822,7 +822,7 @@
     "name": "s3_express_overload_sdk_retries",
     "interval_ms": 4,
     "download_timeout_ms": 500,
-    "bucket_timeout_ms": 500,
+    "replica_timeout_ms": 500,
     "replicas": [
       {
         "headers_ms": 3,
@@ -861,7 +861,7 @@
     "duration_ms": 2,
     "interval_ms": 1,
     "max_inflight_requests": 2,
-    "bucket_timeout_ms": 100,
+    "replica_timeout_ms": 100,
     "download_timeout_ms": 100,
     "faults": [
       {
@@ -967,7 +967,7 @@
     ]
   },
   {
-    "name": "capacitor_healthy",
+    "name": "buffered_healthy",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -996,7 +996,7 @@
     ]
   },
   {
-    "name": "capacitor_stalls",
+    "name": "buffered_stalls",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -1047,7 +1047,7 @@
     ]
   },
   {
-    "name": "capacitor_zone_loss",
+    "name": "buffered_zone_loss",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -1085,7 +1085,7 @@
     ]
   },
   {
-    "name": "capacitor_missing_chunks",
+    "name": "buffered_missing_chunks",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -1124,10 +1124,10 @@
     ]
   },
   {
-    "name": "capacitor_overload",
+    "name": "buffered_overload",
     "interval_ms": 4,
     "download_timeout_ms": 500,
-    "bucket_timeout_ms": 500,
+    "replica_timeout_ms": 500,
     "replicas": [
       {
         "headers_ms": 1,
@@ -1164,10 +1164,10 @@
     ]
   },
   {
-    "name": "capacitor_overload_delayed_cancel",
+    "name": "buffered_overload_delayed_cancel",
     "interval_ms": 4,
     "download_timeout_ms": 500,
-    "bucket_timeout_ms": 500,
+    "replica_timeout_ms": 500,
     "cancellation_lag_ms": 100,
     "replicas": [
       {
@@ -1205,7 +1205,7 @@
     ]
   },
   {
-    "name": "capacitor_admission_bursts",
+    "name": "buffered_admission_bursts",
     "interval_ms": 200,
     "burst": 128,
     "body_bytes": 4194304,
@@ -1222,7 +1222,7 @@
     ]
   },
   {
-    "name": "capacitor_cancel_storm",
+    "name": "buffered_cancel_storm",
     "duration_ms": 3000,
     "interval_ms": 5,
     "cancel_read_after_ms": 20,
@@ -1252,7 +1252,7 @@
     ]
   },
   {
-    "name": "capacitor_cancel_immediate",
+    "name": "buffered_cancel_immediate",
     "duration_ms": 3000,
     "interval_ms": 5,
     "cancel_read_after_ms": 20,
@@ -1532,7 +1532,7 @@
     ]
   },
   {
-    "name": "capacitor_exact_ranges_healthy",
+    "name": "buffered_exact_ranges_healthy",
     "duration_ms": 12000,
     "interval_ms": 20,
     "warmup_per_replica": 0,
@@ -1564,7 +1564,7 @@
     ]
   },
   {
-    "name": "capacitor_exact_ranges_stalls",
+    "name": "buffered_exact_ranges_stalls",
     "duration_ms": 12000,
     "interval_ms": 20,
     "warmup_per_replica": 0,

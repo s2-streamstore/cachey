@@ -17,8 +17,8 @@ use tokio::{
 };
 
 use super::{
-    BucketDeadline, BucketOperation, DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase,
-    HedgeTimer, ObjectPiece, PieceRequest, RequestConfig, RequestTimeline,
+    DownloadError, DownloadOutput, DownloadScheduler, Hedge, HedgePhase, HedgeTimer, ObjectPiece,
+    PreparedRead, ReadAttempt, ReplicaDeadline, ReplicaOperation, RequestTimeline,
 };
 use crate::{
     object_store::{
@@ -26,7 +26,7 @@ use crate::{
         budget::{HedgePermit, RetryPermit},
         stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
     },
-    types::{BucketNameSet, ObjectKey},
+    types::{ObjectKey, ReplicaList},
 };
 
 const MAX_CONCURRENT_COPIES: usize = 3;
@@ -59,71 +59,73 @@ fn priority(error: &DownloadError) -> u8 {
         DownloadError::NoSuchKey => 0,
         DownloadError::AdmissionTimeout => 1,
         DownloadError::Timeout { .. } => 2,
-        DownloadError::InvalidObjectState(_)
+        DownloadError::UnknownReplica
+        | DownloadError::InvalidObjectState(_)
         | DownloadError::InvalidResponse(_)
         | DownloadError::BodyStreaming(_)
         | DownloadError::Overloaded(_)
         | DownloadError::Unknown(_)
         | DownloadError::RangeNotSatisfied { .. }
         | DownloadError::ObjectTooLarge { .. }
-        | DownloadError::AdmissionExhausted { .. } => 3,
+        | DownloadError::AdmissionExhausted { .. }
+        | DownloadError::Conflict => 3,
     }
 }
 
 #[derive(Default)]
-struct BucketState {
+struct ReplicaState {
     tried: bool,
     body_failed: bool,
     error: Option<(usize, DownloadError)>,
 }
 
-impl BucketState {
+impl ReplicaState {
     fn settled(&self) -> bool {
         self.error
             .as_ref()
-            .is_some_and(|(_, error)| error.repeats_within_bucket())
+            .is_some_and(|(_, error)| error.repeats_within_replica())
     }
 }
 
 struct ReplicaStates {
-    buckets: Vec<BucketState>,
+    replicas: Vec<ReplicaState>,
     failure_sequence: usize,
     largest_object_size: Option<u64>,
 }
 
 impl ReplicaStates {
-    fn new(buckets: usize) -> Self {
+    fn new(replica_count: usize) -> Self {
         Self {
-            buckets: std::iter::repeat_with(BucketState::default)
-                .take(buckets)
+            replicas: std::iter::repeat_with(ReplicaState::default)
+                .take(replica_count)
                 .collect(),
             failure_sequence: 0,
             largest_object_size: None,
         }
     }
 
-    /// Conclusive errors settle their bucket; otherwise retain its highest-priority error.
-    /// Sequence numbers preserve the latest diagnostic across equally relevant bucket errors.
+    /// A conclusive error settles the replica. Otherwise keep its highest-priority error.
+    /// Sequence numbers preserve the latest diagnostic across equally relevant replica errors.
     fn record(&mut self, index: usize, error: DownloadError) {
         if let DownloadError::RangeNotSatisfied { object_size, .. } = &error {
             self.largest_object_size = self.largest_object_size.max(*object_size);
         }
-        let bucket = &mut self.buckets[index];
-        if let Some((_, previous)) = &bucket.error
-            && !error.repeats_within_bucket()
-            && (previous.repeats_within_bucket() || priority(&error) < priority(previous))
+        let replica = &mut self.replicas[index];
+        if let Some((_, previous)) = &replica.error
+            && !error.repeats_within_replica()
+            && (previous.repeats_within_replica() || priority(&error) < priority(previous))
         {
             return;
         }
         self.failure_sequence += 1;
-        bucket.error = Some((self.failure_sequence, error));
+        replica.error = Some((self.failure_sequence, error));
     }
 
     fn into_error(self, retry_budget_exhausted: bool) -> DownloadError {
         let mut last_error = self
-            .buckets
+            .replicas
             .into_iter()
-            .filter_map(|bucket| bucket.error)
+            .filter_map(|replica| replica.error)
             .max_by_key(|(sequence, error)| (priority(error), *sequence))
             .map(|(_, error)| error);
         if let Some(DownloadError::RangeNotSatisfied { object_size, .. }) = &mut last_error {
@@ -160,15 +162,15 @@ impl Drop for InFlightCopy<'_> {
 }
 
 struct ReplicaRequest<'a> {
-    downloader: &'a Downloader,
-    buckets: &'a BucketNameSet,
+    scheduler: &'a DownloadScheduler,
+    replicas: &'a ReplicaList,
     object: &'a ObjectKey,
     range: &'a Range<u64>,
     bytes: u64,
-    config: &'a RequestConfig,
+    read: &'a dyn PreparedRead,
     download_deadline: Instant,
     primary: usize,
-    deadlines: Vec<BucketDeadline>,
+    deadlines: Vec<ReplicaDeadline>,
     primary_timeline: RequestTimeline,
     /// Response length announced to a finished copy.
     finished_body_bytes: OnceLock<u64>,
@@ -194,13 +196,13 @@ impl ReplicaRequest<'_> {
             .or_else(|| self.finished_body_bytes.get().copied())
     }
 
-    /// Allow each unmeasured phase half of a bucket's share of the download timeout, within
+    /// Allow each unmeasured phase half of a replica's share of the download timeout, within
     /// its own timeout.
     fn unmeasured(&self) -> Duration {
-        let limits = self.downloader.limits;
+        let limits = self.scheduler.shared.limits;
         limits
-            .bucket_share(self.buckets.len())
-            .min(limits.bucket_timeout)
+            .replica_share(self.replicas.len())
+            .min(limits.replica_timeout)
             / 2
     }
 
@@ -213,8 +215,8 @@ impl ReplicaRequest<'_> {
     ) -> DownloadOutput {
         DownloadOutput {
             piece,
-            primary_bucket_idx: self.primary,
-            used_bucket_idx: used,
+            primary_replica_idx: self.primary,
+            used_replica_idx: used,
             latency: start.elapsed(),
             hedged: self.hedged.load(Ordering::Relaxed),
             hedge,
@@ -240,24 +242,18 @@ impl ReplicaRequest<'_> {
             None => (None, None),
         };
         let is_hedge = matches!(credit, Some(AttemptCredit::Hedge(..)));
-        let hedge_config = is_hedge.then(|| self.config.single_attempt());
-        let request = PieceRequest {
-            bucket: &self.buckets[index],
-            object: self.object,
-            range: self.range,
+        let replica = &self.replicas[index];
+        let result = ReplicaOperation {
+            scheduler: self.scheduler,
+            replica,
             bytes: self.bytes,
-            config: hedge_config.as_ref().unwrap_or(self.config),
-        };
-        let result = BucketOperation {
-            downloader: self.downloader,
-            request,
             model,
             timeline,
             deadline: &self.deadlines[index],
             unmeasured: self.unmeasured(),
             probe,
         }
-        .execute(admission, async move || {
+        .execute(admission, async move |deadline| {
             let _hedge = match credit {
                 Some(AttemptCredit::Hedge(phase, permit)) => {
                     let _ = self.started_hedge.set((phase, index));
@@ -273,7 +269,23 @@ impl ReplicaRequest<'_> {
                 self.hedged.store(true, Ordering::Relaxed);
             }
             let _in_flight = InFlightCopy(&self.copies_in_flight);
-            self.downloader.fetch_piece(request, timeline).await
+            #[cfg(test)]
+            let _simulation_copy =
+                crate::object_store::simulation::record_copy(self.object, replica, self.bytes);
+            self.scheduler
+                .fetch_piece(
+                    self.read,
+                    ReadAttempt {
+                        index,
+                        replica_name: replica,
+                        object: self.object,
+                        range: self.range,
+                        deadline,
+                        is_hedge,
+                        timeline,
+                    },
+                )
+                .await
         })
         .await;
         if let Some(bytes) = timeline.announced_body_bytes() {
@@ -308,7 +320,7 @@ enum Trigger {
 struct Followups<'a> {
     request: &'a ReplicaRequest<'a>,
     states: ReplicaStates,
-    /// Whether a failed body was retried against its bucket.
+    /// Whether a failed body was retried against its replica.
     retried: bool,
     retry_budget_exhausted: bool,
     backup_admission: Option<DownloadPermit>,
@@ -316,12 +328,12 @@ struct Followups<'a> {
 
 impl Followups<'_> {
     fn started(&mut self, index: usize) {
-        self.states.buckets[index].tried = true;
+        self.states.replicas[index].tried = true;
     }
 
     fn failed(&mut self, index: usize, error: DownloadError) {
-        let bucket = &mut self.states.buckets[index];
-        bucket.body_failed |= error.should_retry_same_bucket();
+        let replica = &mut self.states.replicas[index];
+        replica.body_failed |= error.should_retry_same_replica();
         self.states.record(index, error);
     }
 
@@ -329,8 +341,8 @@ impl Followups<'_> {
         self.states.into_error(self.retry_budget_exhausted)
     }
 
-    /// A later copy needs the time its bucket would allow before a timeout counts as a
-    /// failure, within the bucket's shared deadline.
+    /// A later copy needs the time its replica would allow before a timeout counts as a
+    /// failure, within the replica's shared deadline.
     fn has_time(&self, routing: &RoutingSnapshot, index: usize, now: Instant) -> bool {
         let request = self.request;
         request.deadlines[index]
@@ -345,7 +357,7 @@ impl Followups<'_> {
             })
     }
 
-    fn select_bucket(
+    fn select_replica(
         &self,
         routing: &RoutingSnapshot,
         trigger: Trigger,
@@ -353,7 +365,7 @@ impl Followups<'_> {
         now: Instant,
         remaining: Duration,
     ) -> Option<usize> {
-        let untried = |index: usize| !self.states.buckets[index].tried;
+        let untried = |index: usize| !self.states.replicas[index].tried;
         match trigger {
             Trigger::Rescue(rescue) => routing
                 .feasible(rescue.index, rescue.budget)
@@ -378,9 +390,9 @@ impl Followups<'_> {
                 }
                 routing.best(
                     |index| {
-                        let bucket = &self.states.buckets[index];
-                        bucket.body_failed
-                            && !bucket.settled()
+                        let replica = &self.states.replicas[index];
+                        replica.body_failed
+                            && !replica.settled()
                             && self.has_time(routing, index, now)
                     },
                     remaining,
@@ -389,11 +401,11 @@ impl Followups<'_> {
         }
     }
 
-    /// Prefer untried buckets. Retry a failed body only after other copies finish,
+    /// Prefer untried replicas. Retry a failed body only after other copies finish,
     /// at most once per download and within the retry budget.
     fn next(&mut self, trigger: Trigger, idle: bool) -> Option<CopyAttempt> {
         if let Trigger::Rescue(rescue) = trigger
-            && self.states.buckets[rescue.index].tried
+            && self.states.replicas[rescue.index].tried
         {
             return None;
         }
@@ -406,19 +418,19 @@ impl Followups<'_> {
             return None;
         }
         let early = matches!(trigger, Trigger::Hedge(_));
-        let downloader = self.request.downloader;
-        let routing = downloader.bucketed_stats.snapshot(
-            self.request.buckets,
-            self.request.bytes,
-            downloader.limits,
-        );
-        let index = self.select_bucket(&routing, trigger, idle, now, remaining)?;
+        let scheduler = self.request.scheduler;
+        let shared = &scheduler.shared;
+        let routing =
+            scheduler
+                .stats
+                .snapshot(self.request.replicas, self.request.bytes, shared.limits);
+        let index = self.select_replica(&routing, trigger, idle, now, remaining)?;
         let overloaded = routing.all_overloaded();
-        let retrying = !early && self.states.buckets[index].tried;
+        let retrying = !early && self.states.replicas[index].tried;
         // Hedges, retries, and overload copies never queue for admission, so a copy
         // cannot spend a credit and then run out of time before it starts.
         let admission = if (early || retrying || overloaded) && self.backup_admission.is_none() {
-            let Some(permit) = downloader.admission.try_acquire(self.request.bytes) else {
+            let Some(permit) = shared.admission.try_acquire(self.request.bytes) else {
                 if overloaded && !retrying && matches!(trigger, Trigger::Fallback) {
                     self.states.record(index, DownloadError::AdmissionTimeout);
                 }
@@ -431,12 +443,12 @@ impl Followups<'_> {
         let credit = if let Trigger::Hedge(phase) = trigger {
             Some(AttemptCredit::Hedge(
                 phase,
-                downloader
+                shared
                     .attempt_budget
-                    .try_hedge(&self.request.buckets[index])?,
+                    .try_hedge(&self.request.replicas[index])?,
             ))
         } else if overloaded || retrying {
-            let Some(permit) = downloader.attempt_budget.try_retry() else {
+            let Some(permit) = shared.attempt_budget.try_retry() else {
                 self.retry_budget_exhausted |= overloaded;
                 return None;
             };
@@ -459,25 +471,26 @@ impl Followups<'_> {
     }
 }
 
-impl Downloader {
-    /// Conclusive errors settle a bucket, so its remaining copies cannot keep the download waiting.
+impl DownloadScheduler {
+    /// Conclusive errors settle a replica, so its remaining copies cannot keep the download
+    /// waiting.
     pub(super) async fn download_replicas(
         &self,
-        buckets: &BucketNameSet,
+        replicas: &ReplicaList,
         object: &ObjectKey,
         range: &Range<u64>,
         bytes: u64,
-        config: &RequestConfig,
+        read: &dyn PreparedRead,
     ) -> Result<DownloadOutput, DownloadError> {
         let start = Instant::now();
         let deadline = start
-            .checked_add(self.limits.download_timeout)
+            .checked_add(self.shared.limits.download_timeout)
             .ok_or_else(|| {
                 DownloadError::Unknown(
                     "Download timeout exceeds the clock's supported range".to_owned(),
                 )
             })?;
-        let routing = self.bucketed_stats.snapshot(buckets, bytes, self.limits);
+        let routing = self.stats.snapshot(replicas, bytes, self.shared.limits);
         let (primary_copy, backup_admission) = self.prepare_primary(
             bytes,
             deadline.saturating_duration_since(Instant::now()),
@@ -486,16 +499,16 @@ impl Downloader {
         let primary = primary_copy.index;
         let probing = primary_copy.probe.is_some();
         let request = ReplicaRequest {
-            downloader: self,
-            buckets,
+            scheduler: self,
+            replicas,
             object,
             range,
             bytes,
-            config,
+            read,
             download_deadline: deadline,
             primary,
-            deadlines: (0..buckets.len())
-                .map(|_| BucketDeadline::new(deadline))
+            deadlines: (0..replicas.len())
+                .map(|_| ReplicaDeadline::new(deadline))
                 .collect(),
             primary_timeline: RequestTimeline::default(),
             finished_body_bytes: OnceLock::new(),
@@ -506,7 +519,7 @@ impl Downloader {
         let mut rescues = routing.rescue_schedule(primary, probing);
         let mut followups = Followups {
             request: &request,
-            states: ReplicaStates::new(buckets.len()),
+            states: ReplicaStates::new(replicas.len()),
             retried: false,
             retry_budget_exhausted: false,
             backup_admission,
@@ -516,7 +529,7 @@ impl Downloader {
             primary_copy.model.clone(),
             &request.primary_timeline,
             bytes,
-            self.limits.hedge_budget_percent > 0 && !probing,
+            self.shared.limits.hedge_budget_percent > 0 && !probing,
         );
         let mut active = Vec::with_capacity(MAX_CONCURRENT_COPIES);
         active.push((primary, Box::pin(request.attempt(primary_copy))));
@@ -526,9 +539,9 @@ impl Downloader {
                 Completion { index, is_primary, is_hedge, result } = next_completion(&mut active) => {
                     let error = match result {
                         Ok(piece) => {
-                            let hedge = request.started_hedge.get().map(|&(phase, bucket)| Hedge {
+                            let hedge = request.started_hedge.get().map(|&(phase, replica)| Hedge {
                                 phase,
-                                same_bucket: bucket == primary,
+                                same_replica: replica == primary,
                                 won: is_hedge,
                             });
                             return Ok(request.output(piece, index, start, hedge));
@@ -538,13 +551,13 @@ impl Downloader {
                     if error.ends_read() {
                         return Err(error);
                     }
-                    if error.repeats_within_bucket() {
-                        active.retain(|(bucket, _)| *bucket != index);
+                    if error.repeats_within_replica() {
+                        active.retain(|(replica, _)| *replica != index);
                     }
                     if is_primary {
                         hedge.disarm();
                     }
-                    let fallback = error.should_attempt_fallback_bucket();
+                    let fallback = error.should_attempt_fallback_replica();
                     followups.failed(index, error);
                     if !fallback {
                         continue;
@@ -576,8 +589,8 @@ impl Downloader {
         let (mut index, mut probe) = routing.primary(remaining);
         let reservations = probe.as_ref().and_then(|_| {
             Some((
-                self.admission.try_acquire(bytes)?,
-                self.admission.try_acquire(bytes)?,
+                self.shared.admission.try_acquire(bytes)?,
+                self.shared.admission.try_acquire(bytes)?,
             ))
         });
         if probe.is_some() && reservations.is_none() {
@@ -606,11 +619,11 @@ mod tests {
     use itertools::Itertools;
 
     use super::{DownloadError, ReplicaStates};
-    use crate::types::BucketName;
+    use crate::types::ReplicaName;
 
-    fn timeout(bucket: &str) -> DownloadError {
+    fn timeout(replica: &str) -> DownloadError {
         DownloadError::Timeout {
-            bucket: BucketName::new(bucket).unwrap(),
+            replica: ReplicaName::new(replica).unwrap(),
             timeout: Duration::from_millis(50),
         }
     }
@@ -625,7 +638,7 @@ mod tests {
         ]
     }
 
-    fn assert_bucket_errors(
+    fn assert_replica_errors(
         errors: impl IntoIterator<Item = (usize, DownloadError)>,
         expected: &DownloadError,
     ) {
@@ -638,12 +651,12 @@ mod tests {
         assert_eq!(actual.to_string(), expected.to_string());
     }
 
-    /// Records each error from its own bucket.
+    /// Records each error from its own replica.
     fn assert_accumulated_error(
         errors: impl IntoIterator<Item = DownloadError>,
         expected: &DownloadError,
     ) {
-        assert_bucket_errors(errors.into_iter().enumerate(), expected);
+        assert_replica_errors(errors.into_iter().enumerate(), expected);
     }
 
     fn assert_preferred_in_either_order(preferred: &DownloadError, other: &DownloadError) {
@@ -671,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn an_error_its_bucket_would_repeat_replaces_that_buckets_other_errors() {
+    fn an_error_its_replica_would_repeat_replaces_that_replicas_other_errors() {
         let overloaded = DownloadError::Overloaded("slow down".to_owned());
         for (errors, expected) in [
             (
@@ -691,7 +704,7 @@ mod tests {
                 &overloaded,
             ),
         ] {
-            assert_bucket_errors(errors, expected);
+            assert_replica_errors(errors, expected);
         }
     }
 

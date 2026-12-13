@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use bytesize::ByteSize;
 use cachey::{
     cache::CacheConfig,
-    service::{CacheyService, PAGE_SIZE, ServiceConfig},
+    service::{CacheyService, PAGE_SIZE, RegisteredBackend, ServiceConfig},
 };
 use common::{RustfsTestContext, upload_test_object};
 use http_body_util::BodyExt;
@@ -18,6 +18,7 @@ struct TestContext {
 async fn setup_test_server() -> TestContext {
     let rustfs = common::setup_rustfs().await;
     let service_config = ServiceConfig {
+        backends: vec![RegisteredBackend::new("s3", rustfs.client.clone())],
         cache: CacheConfig {
             memory_size: ByteSize::mib(256),
             disk_cache: None,
@@ -27,7 +28,7 @@ async fn setup_test_server() -> TestContext {
     };
 
     let server_handle = axum_server::Handle::new();
-    let cachey = CacheyService::new(service_config, rustfs.client.clone(), server_handle)
+    let cachey = CacheyService::new(service_config, server_handle)
         .await
         .expect("Failed to create cache service");
 

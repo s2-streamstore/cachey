@@ -1,0 +1,77 @@
+# Embedding Cachey with named storage clients
+
+A backend is a storage client configured by the server and registered under a name. The bundled server provides one client, `s3`, using the AWS SDK for Rust. An embedding application can register more clients of the same type with different endpoints, credentials or regions.
+
+## Registering an additional S3-compatible endpoint
+
+For example, configure a second `aws_sdk_s3::Client` with the endpoint and credentials for Cloudflare R2. Pass that client to Cachey under the name `r2`. The SDK client already implements [`Backend`](../src/object_store/downloader.rs).
+
+```rust
+use cachey::{server, service::RegisteredBackend};
+
+async fn serve(r2: aws_sdk_s3::Client) -> eyre::Result<()> {
+    server::run([RegisteredBackend::new("r2", r2)]).await
+}
+```
+
+[`server::run`](../src/server.rs) parses the server's command-line options and registers the AWS SDK client as `s3`. Pass only additional clients to this entry point.
+
+To build your own router, put **all** clients in `ServiceConfig::backends` and call `CacheyService::new(config, server_handle)`. Include `RegisteredBackend::new("s3", client)` to serve requests that omit `C0-Backend`. Without an `s3` registration, those requests return HTTP 400 even on cache hits.
+
+Register at least one client. Names must be unique and match `[a-z][a-z0-9_]{0,63}`. For example, `r2` and `archive_west` are valid.
+
+## Selecting a client
+
+```http
+GET /fetch/photos/2026/12/image.jpg HTTP/1.1
+Range: bytes=0-4095
+C0-Backend: r2
+C0-Replica: photos-west
+C0-Replica: photos-east
+```
+
+Here `photos` is the cache namespace. The `r2` name selects the configured client for a cache miss. Cachey considers the buckets `photos-west` and `photos-east` in preference order. All retries, hedges and fallbacks for a fill use the selected client. The request supplies a registered name, and the server controls the endpoint.
+
+Without replica headers, the replica name defaults to `kind`.
+
+Omitting `C0-Backend` selects `s3`. Unknown, empty or repeated selectors return HTTP 400 before cache lookup. Upgrade all servers before sending `C0-Backend`. Older servers ignore the header and may send the read to S3.
+
+A kind identifies an immutable object key space across replicas, backend implementations and server restarts. Changing that key space requires a new kind or clearing the cache.
+
+Requests for the same kind, object and cache range share cached bytes and in-flight fills across clients. Use separate kinds if two endpoints can return different bytes for the same key. The caller starting a fill selects the storage client, replica preferences and settings. All waiters share the result, including failures. `C0-Status` identifies the replica that supplied the bytes.
+
+## Implementing a custom client
+
+To add another storage system, implement `Backend` on your client or a local wrapper around it. Cachey selects a replica for each attempt and handles admission, deadlines, hedging and cancellation. Implement `async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError>` to handle one attempt.
+
+- Set `Backend::Replica` to the handle a read needs, such as `Arc<Client>`. Implement `resolve_replica` to return a handle for each known name. Cachey resolves each distinct name once per request before cache lookup. Returning `None` rejects the entire request with HTTP 400, even on a cache hit.
+- Every page, retry and hedge borrows the selected handle as `request.replica`. The original `request.replica_name` identifies the replica in metrics and `C0-Status`. If the name alone is enough, use `type Replica = ()` and return `Some(())` for accepted names. S3 uses the name as the bucket without checking bucket existence.
+- Set `Backend::Config` to `()` for a store without overrides. Otherwise, implement `parse_config`. Cachey parses an explicit `C0-Config` once before lookup or uses the registration's default settings when absent. All pages, retries and hedges borrow the same settings.
+- In `read`, fetch `request.range` (start inclusive, end exclusive) from the selected replica. Return verified bytes clipped at EOF, the full object size and the modification time in Unix seconds. Respect `request.deadline` and cancel work when Cachey drops the future. `request.is_hedge` marks early hedges, which S3 limits to one SDK attempt.
+- Cachey charges the length of `ObjectPiece::data` against its memory budget. If a small slice would retain a much larger allocation, copy just the requested bytes with `Bytes::copy_from_slice`.
+- For streaming reads, call `request.received_headers(body_bytes)` with the validated response length before reading the body. This lets Cachey hedge a slow body transfer. Cachey rejects a length mismatch and can try another replica. Buffered backends can omit the call.
+- Return `DownloadError::NoSuchKey` for a missing copy to allow fallback. The first verified response wins. A `DownloadError::Conflict` observed before then ends the read and produces HTTP 409 if the response has not started.
+
+Direct callers of `Downloader::download` also get one resolution per distinct name. If any name is unknown, the call returns `DownloadError::UnknownReplica` before starting a read.
+
+## Sharing health and metrics
+
+Each registered client tracks replica health, latency estimates and metrics across all kinds that use it. All registrations and downloader clones in a service share admission limits and the [hedge and retry budgets](replica-reads.md#attempt-budgets).
+
+Replica metrics include both `backend` and `replica` labels, so clients with identically named replicas report separate series. The limit of two active hedges per replica name applies across clients.
+
+### Backend metrics
+
+Call `RegisteredBackend::metrics_registry()` to get a Prometheus registry for that client. Cachey creates it on first use and prefixes metric names with `cachey_backend_<name>_`. For example, a counter named `sdk_retries_total` registered on `r2` appears as `cachey_backend_r2_sdk_retries_total`.
+
+```rust
+use cachey::{server, service::RegisteredBackend};
+
+async fn serve(r2: aws_sdk_s3::Client, retries: prometheus::IntCounter) -> eyre::Result<()> {
+    let backend = RegisteredBackend::new("r2", r2);
+    backend.metrics_registry()?.register(Box::new(retries))?;
+    server::run([backend]).await
+}
+```
+
+For a custom metrics handler, call `CacheyService::metrics_text()` to get the same Prometheus text as `/metrics`. Each scrape gathers the default registry, this service's replica metrics and then each backend registry in registration order. Cachey gathers each registry once, regardless of how many kinds use the client. If two metric families have the same exported name, Cachey warns and keeps the first.

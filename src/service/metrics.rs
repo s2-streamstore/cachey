@@ -3,13 +3,15 @@ use std::{sync::LazyLock, time::Duration};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use prometheus::{
-    Encoder, GaugeVec, HistogramVec, IntCounterVec, IntGauge, TextEncoder, exponential_buckets,
-    register_gauge_vec, register_histogram_vec, register_int_counter_vec, register_int_gauge,
+    Encoder, GaugeVec, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
+    exponential_buckets, register_gauge_vec, register_gauge_vec_with_registry,
+    register_histogram_vec, register_int_counter_vec, register_int_counter_vec_with_registry,
+    register_int_gauge,
 };
 
 use crate::{
-    object_store::{BucketMetrics, Hedge, Predictions, QUANTILES, REPORTED_SIZES},
-    types::{BucketName, ObjectKind},
+    object_store::{Hedge, Predictions, QUANTILES, REPORTED_SIZES, ReplicaMetrics},
+    types::{ObjectKind, ReplicaName},
 };
 
 static SIZE_LABELS: LazyLock<[String; 4]> =
@@ -18,8 +20,6 @@ static SIZE_LABELS: LazyLock<[String; 4]> =
 static QUANTILE_LABELS: LazyLock<[String; 3]> =
     LazyLock::new(|| QUANTILES.map(|quantile| quantile.to_string()));
 
-/// Only the request model's latency is reported; `phase` stays so existing queries keep
-/// matching.
 const PHASE: &str = "request";
 
 /// Median and p99, as indices into [`QUANTILES`].
@@ -32,159 +32,180 @@ const LATENCY_BUCKETS: [f64; 15] = [
     10.0,
 ];
 
-pub fn set_bucket_stats(bucket: &BucketName, metrics: &BucketMetrics) {
-    type BucketGauge = (GaugeVec, fn(&BucketMetrics) -> f64);
+pub(super) struct ReplicaCollectors {
+    error_ratio: GaugeVec,
+    deprioritized: GaugeVec,
+    consecutive_failures: GaugeVec,
+    latency: GaugeVec,
+    model_bytes: GaugeVec,
+    hedge_delay: GaugeVec,
+    predictions: IntCounterVec,
+    predictions_exceeded: IntCounterVec,
+    hedges: IntCounterVec,
+    advancing: Mutex<()>,
+}
 
-    static GAUGES: LazyLock<[BucketGauge; 3]> = LazyLock::new(|| {
-        let gauge = |name: &str, help: &str| register_gauge_vec!(name, help, &["bucket"]).unwrap();
-        [
-            (
-                gauge(
-                    "cachey_bucket_error_ratio",
-                    "Exponentially decayed fraction of completed bucket fetches that failed",
-                ),
-                |metrics| metrics.error_rate,
-            ),
-            (
-                gauge(
-                    "cachey_bucket_deprioritized",
-                    "Whether the bucket is deprioritized while remaining eligible for fallback",
-                ),
-                |metrics| f64::from(u8::from(metrics.deprioritized)),
-            ),
-            (
-                gauge(
-                    "cachey_bucket_consecutive_failures",
-                    "Number of consecutive failures per bucket",
-                ),
-                |metrics| f64::from(metrics.consecutive_failures),
-            ),
-        ]
-    });
-
-    static LATENCY: LazyLock<GaugeVec> = LazyLock::new(|| {
-        register_gauge_vec!(
-            "cachey_bucket_latency_seconds",
-            "Latency quantile at a read size in bytes",
-            &["bucket", "phase", "bytes", "quantile"]
-        )
-        .unwrap()
-    });
-
-    static MODEL_BYTES: LazyLock<GaugeVec> = LazyLock::new(|| {
-        register_gauge_vec!(
-            "cachey_bucket_latency_model_bytes",
-            "Largest size retained by the latency model",
-            &["bucket", "phase"]
-        )
-        .unwrap()
-    });
-
-    for (gauge, value) in &*GAUGES {
-        gauge.with_label_values(&[bucket]).set(value(metrics));
+impl ReplicaCollectors {
+    pub(super) fn register(backend: &str, registry: &Registry) -> prometheus::Result<Self> {
+        // prometheus 0.14 hashes variable label values without separators. A fixed backend
+        // label keeps (s3, westlogs) and (s3west, logs) in separate vectors.
+        let opts = |name: &str, help: &str| Opts::new(name, help).const_label("backend", backend);
+        let gauge = |name, help, labels: &[&str]| {
+            register_gauge_vec_with_registry!(opts(name, help), labels, registry)
+        };
+        let counter = |name, help, labels: &[&str]| {
+            register_int_counter_vec_with_registry!(opts(name, help), labels, registry)
+        };
+        Ok(Self {
+            error_ratio: gauge(
+                "cachey_replica_error_ratio",
+                "Exponentially decayed fraction of completed replica fetches that failed",
+                &["replica"],
+            )?,
+            deprioritized: gauge(
+                "cachey_replica_deprioritized",
+                "Whether the replica is deprioritized while remaining eligible for fallback",
+                &["replica"],
+            )?,
+            consecutive_failures: gauge(
+                "cachey_replica_consecutive_failures",
+                "Number of consecutive failures per replica",
+                &["replica"],
+            )?,
+            latency: gauge(
+                "cachey_replica_latency_seconds",
+                "Latency quantile at a read size in bytes",
+                &["replica", "phase", "bytes", "quantile"],
+            )?,
+            model_bytes: gauge(
+                "cachey_replica_latency_model_bytes",
+                "Largest size retained by the latency model",
+                &["replica", "phase"],
+            )?,
+            hedge_delay: gauge(
+                "cachey_replica_hedge_delay_seconds",
+                "Early hedge delay by the phase it fires in, at a read size in bytes",
+                &["replica", "phase", "bytes"],
+            )?,
+            predictions: counter(
+                "cachey_replica_latency_predictions_total",
+                "Latency observations at sizes the model predicted",
+                &["replica", "phase"],
+            )?,
+            predictions_exceeded: counter(
+                "cachey_replica_latency_predictions_exceeded_total",
+                "Latency observations slower than the model's predicted quantile",
+                &["replica", "phase", "quantile"],
+            )?,
+            hedges: counter(
+                "cachey_hedges_total",
+                "Early hedges of successful downloads by primary replica, phase, target, and outcome",
+                &["kind", "phase", "target", "outcome", "replica"],
+            )?,
+            advancing: Mutex::new(()),
+        })
     }
-    let sizes = metrics
-        .request
-        .as_ref()
-        .map_or(&[][..], |estimate| &estimate.sizes);
-    for (bytes, bytes_label) in REPORTED_SIZES.iter().zip(&*SIZE_LABELS) {
-        let quantiles = sizes
-            .iter()
-            .find(|size| size.bytes == *bytes)
-            .map(|size| size.quantiles);
-        for index in REPORTED_QUANTILES {
-            let labels = [&**bucket, PHASE, bytes_label, &QUANTILE_LABELS[index]];
-            match quantiles {
-                Some(quantiles) => LATENCY
-                    .with_label_values(&labels)
-                    .set(quantiles[index].as_secs_f64()),
-                None => {
-                    let _ = LATENCY.remove_label_values(&labels);
+
+    pub(super) fn set_replica_stats(&self, replica: &ReplicaName, metrics: &ReplicaMetrics) {
+        self.error_ratio
+            .with_label_values(&[replica])
+            .set(metrics.error_rate);
+        self.deprioritized
+            .with_label_values(&[replica])
+            .set(f64::from(u8::from(metrics.deprioritized)));
+        self.consecutive_failures
+            .with_label_values(&[replica])
+            .set(f64::from(metrics.consecutive_failures));
+        let sizes = metrics
+            .request
+            .as_ref()
+            .map_or(&[][..], |estimate| &estimate.sizes);
+        for (bytes, bytes_label) in REPORTED_SIZES.iter().zip(&*SIZE_LABELS) {
+            let quantiles = sizes
+                .iter()
+                .find(|size| size.bytes == *bytes)
+                .map(|size| size.quantiles);
+            for index in REPORTED_QUANTILES {
+                let labels = [replica, PHASE, bytes_label, &QUANTILE_LABELS[index]];
+                match quantiles {
+                    Some(quantiles) => self
+                        .latency
+                        .with_label_values(&labels)
+                        .set(quantiles[index].as_secs_f64()),
+                    None => {
+                        let _ = self.latency.remove_label_values(&labels);
+                    }
+                }
+            }
+        }
+        match &metrics.request {
+            Some(estimate) => {
+                self.model_bytes
+                    .with_label_values(&[replica, PHASE])
+                    .set(estimate.largest_bytes as f64);
+                self.count_predictions(replica, estimate.predictions);
+            }
+            None => {
+                let _ = self.model_bytes.remove_label_values(&[replica, PHASE]);
+            }
+        }
+        self.set_hedge_delays(replica, metrics);
+    }
+
+    fn set_hedge_delays(&self, replica: &ReplicaName, metrics: &ReplicaMetrics) {
+        for (phase, delays) in [
+            ("first_byte", &metrics.first_byte_hedge_delays),
+            ("body", &metrics.body_hedge_delays),
+        ] {
+            for (bytes_label, delay) in SIZE_LABELS.iter().zip(delays) {
+                let labels = [replica, phase, bytes_label];
+                match delay {
+                    Some(delay) => self
+                        .hedge_delay
+                        .with_label_values(&labels)
+                        .set(delay.as_secs_f64()),
+                    None => {
+                        let _ = self.hedge_delay.remove_label_values(&labels);
+                    }
                 }
             }
         }
     }
-    match &metrics.request {
-        Some(estimate) => {
-            MODEL_BYTES
-                .with_label_values(&[&**bucket, PHASE])
-                .set(estimate.largest_bytes as f64);
-            count_predictions(bucket, estimate.predictions);
-        }
-        None => {
-            let _ = MODEL_BYTES.remove_label_values(&[bucket, PHASE]);
-        }
-    }
-    set_hedge_delays(bucket, metrics);
-}
 
-fn set_hedge_delays(bucket: &BucketName, metrics: &BucketMetrics) {
-    static HEDGE_DELAY: LazyLock<GaugeVec> = LazyLock::new(|| {
-        register_gauge_vec!(
-            "cachey_bucket_hedge_delay_seconds",
-            "Early hedge delay by the phase it fires in, at a read size in bytes",
-            &["bucket", "phase", "bytes"]
-        )
-        .unwrap()
-    });
-
-    for (phase, delays) in [
-        ("first_byte", &metrics.first_byte_hedge_delays),
-        ("body", &metrics.body_hedge_delays),
-    ] {
-        for (bytes_label, delay) in SIZE_LABELS.iter().zip(delays) {
-            let labels = [&**bucket, phase, bytes_label];
-            match delay {
-                Some(delay) => HEDGE_DELAY
-                    .with_label_values(&labels)
-                    .set(delay.as_secs_f64()),
-                None => {
-                    let _ = HEDGE_DELAY.remove_label_values(&labels);
-                }
-            }
+    /// Advances counters to the cumulative totals of a replica's statistics. Concurrent
+    /// scrapes take turns, or each would add the same difference.
+    fn count_predictions(&self, replica: &ReplicaName, predictions: Predictions) {
+        let _advancing = self.advancing.lock();
+        for (counter, total) in [
+            (
+                self.predictions.with_label_values(&[replica, PHASE]),
+                predictions.observations,
+            ),
+            (
+                self.predictions_exceeded
+                    .with_label_values(&[replica, PHASE, &QUANTILE_LABELS[0]]),
+                predictions.above_median,
+            ),
+            (
+                self.predictions_exceeded
+                    .with_label_values(&[replica, PHASE, &QUANTILE_LABELS[2]]),
+                predictions.above_tail,
+            ),
+        ] {
+            counter.inc_by(total.saturating_sub(counter.get()));
         }
     }
-}
 
-/// Advances counters to the cumulative totals of a bucket's statistics. Concurrent
-/// scrapes take turns, or each would add the same difference.
-fn count_predictions(bucket: &BucketName, predictions: Predictions) {
-    static ADVANCING: Mutex<()> = Mutex::new(());
-
-    static PREDICTIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
-        register_int_counter_vec!(
-            "cachey_bucket_latency_predictions_total",
-            "Latency observations at sizes the model predicted",
-            &["bucket", "phase"]
-        )
-        .unwrap()
-    });
-
-    static PREDICTIONS_EXCEEDED: LazyLock<IntCounterVec> = LazyLock::new(|| {
-        register_int_counter_vec!(
-            "cachey_bucket_latency_predictions_exceeded_total",
-            "Latency observations slower than the model's predicted quantile",
-            &["bucket", "phase", "quantile"]
-        )
-        .unwrap()
-    });
-
-    for (counter, total) in [
-        (
-            PREDICTIONS.with_label_values(&[&**bucket, PHASE]),
-            predictions.observations,
-        ),
-        (
-            PREDICTIONS_EXCEEDED.with_label_values(&[&**bucket, PHASE, &QUANTILE_LABELS[0]]),
-            predictions.above_median,
-        ),
-        (
-            PREDICTIONS_EXCEEDED.with_label_values(&[&**bucket, PHASE, &QUANTILE_LABELS[2]]),
-            predictions.above_tail,
-        ),
-    ] {
-        let _advancing = ADVANCING.lock();
-        counter.inc_by(total.saturating_sub(counter.get()));
+    pub(super) fn hedge_count(
+        &self,
+        kind: &ObjectKind,
+        primary_replica: &ReplicaName,
+        hedge: Hedge,
+    ) {
+        let [phase, target, outcome] = hedge.labels();
+        self.hedges
+            .with_label_values(&[&**kind, phase, target, outcome, primary_replica])
+            .inc();
     }
 }
 
@@ -243,7 +264,7 @@ pub enum EntryRequestType {
     Download,
     /// Successful entry downloads that started overlapping requests.
     Hedged,
-    /// Downloads whose primary attempt used the client-preferred bucket.
+    /// Downloads whose primary attempt used the client-preferred replica.
     ClientPref,
     /// Downloads that succeeded using a copy other than the initially selected one.
     Fallback,
@@ -289,27 +310,11 @@ pub fn entry_request_count(kind: &ObjectKind, typ: EntryRequestType) {
     COUNTER.with_label_values(&[&**kind, typ.as_label()]).inc();
 }
 
-pub fn hedge_count(kind: &ObjectKind, primary_bucket: &BucketName, hedge: Hedge) {
-    static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
-        register_int_counter_vec!(
-            "cachey_hedges_total",
-            "Early hedges of successful downloads, by the phase they fired in, whether they went to the primary's bucket, and whether they served the response",
-            &["kind", "bucket", "phase", "target", "outcome"]
-        )
-        .unwrap()
-    });
-
-    let [phase, target, outcome] = hedge.labels();
-    COUNTER
-        .with_label_values(&[&**kind, &**primary_bucket, phase, target, outcome])
-        .inc();
-}
-
 pub fn download_latency(kind: &ObjectKind, latency: std::time::Duration) {
     static HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
         register_histogram_vec!(
             "cachey_download_latency_seconds",
-            "Successful download latency of a cache entry, including retries, hedging, and bucket fallback",
+            "Successful download latency of a cache entry, including retries, hedging, and replica fallback",
             &["kind"],
             LATENCY_BUCKETS.to_vec()
         )
@@ -437,10 +442,57 @@ pub fn observe_jemalloc_metrics() {
 #[cfg(not(feature = "jemalloc"))]
 pub fn observe_jemalloc_metrics() {}
 
-pub fn gather() -> Bytes {
-    let encoder = TextEncoder::new();
-    let metric_families = prometheus::gather();
+pub fn gather(registries: &[prometheus::Registry]) -> prometheus::Result<Bytes> {
+    let mut families = prometheus::gather();
+    if !registries.is_empty() {
+        families.extend(registries.iter().flat_map(prometheus::Registry::gather));
+        // A stable sort keeps the default registry first, then backend registration order.
+        families.sort_by(|a, b| a.name().cmp(b.name()));
+        families.dedup_by(|a, b| {
+            let duplicate = a.name() == b.name();
+            if duplicate {
+                tracing::warn!(name = a.name(), "Duplicate metric family");
+            }
+            duplicate
+        });
+    }
+
     let mut buffer = BytesMut::new().writer();
-    encoder.encode(&metric_families, &mut buffer).unwrap();
-    buffer.into_inner().freeze()
+    TextEncoder::new().encode(&families, &mut buffer)?;
+    Ok(buffer.into_inner().freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReplicaCollectors, gather};
+    use crate::{object_store::ReplicaMetrics, types::ReplicaName};
+
+    #[test]
+    fn replica_metrics_preserve_backend_and_replica_boundaries() -> eyre::Result<()> {
+        let registry = prometheus::Registry::new();
+        let pairs = [("s3", "westlogs", 1), ("s3west", "logs", 2)];
+        for (name, replica, consecutive_failures) in pairs {
+            let replica = ReplicaName::new(replica).unwrap();
+            let stats = ReplicaMetrics {
+                consecutive_failures,
+                error_rate: 1.0,
+                deprioritized: false,
+                recovery_successes: 0,
+                request: None,
+                first_byte_hedge_delays: [None; 4],
+                body_hedge_delays: [None; 4],
+            };
+            ReplicaCollectors::register(name, &registry)?.set_replica_stats(&replica, &stats);
+        }
+
+        let snapshot = gather(&[registry])?;
+        let text = std::str::from_utf8(&snapshot)?;
+        for (name, replica, failures) in pairs {
+            let series = format!(
+                r#"cachey_replica_consecutive_failures{{backend="{name}",replica="{replica}"}} {failures}"#
+            );
+            assert!(text.lines().any(|line| line == series), "expected {series}");
+        }
+        Ok(())
+    }
 }

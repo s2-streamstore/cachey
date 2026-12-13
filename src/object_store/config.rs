@@ -4,10 +4,10 @@ use aws_sdk_s3::config::{retry::RetryConfig, timeout::TimeoutConfig};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadLimits {
-    /// Shared timeout for a download's copies to one bucket, from first admission through
+    /// Shared timeout for a download's copies to one replica, from first admission through
     /// validation.
-    pub bucket_timeout: Duration,
-    /// Maximum duration of a download across bucket selection and fallback.
+    pub replica_timeout: Duration,
+    /// Maximum duration of a download across replica selection and fallback.
     pub download_timeout: Duration,
     /// Hedge credits earned per successful download, as a percentage (0–100).
     pub hedge_budget_percent: u8,
@@ -21,7 +21,7 @@ pub struct DownloadLimits {
 impl Default for DownloadLimits {
     fn default() -> Self {
         Self {
-            bucket_timeout: Duration::from_secs(5),
+            replica_timeout: Duration::from_secs(5),
             download_timeout: Duration::from_secs(10),
             hedge_budget_percent: 5,
             max_inflight_requests: 1024,
@@ -31,8 +31,8 @@ impl Default for DownloadLimits {
 }
 
 impl DownloadLimits {
-    pub(super) fn bucket_share(self, buckets: usize) -> Duration {
-        self.download_timeout / u32::try_from(buckets).unwrap_or(u32::MAX)
+    pub(super) fn replica_share(self, replicas: usize) -> Duration {
+        self.download_timeout / u32::try_from(replicas).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn validate(self) -> eyre::Result<()> {
@@ -47,8 +47,8 @@ impl DownloadLimits {
             "max_inflight_bytes must fit a positive semaphore capacity"
         );
         eyre::ensure!(
-            !self.bucket_timeout.is_zero(),
-            "bucket timeout must be positive"
+            !self.replica_timeout.is_zero(),
+            "replica timeout must be positive"
         );
         eyre::ensure!(
             !self.download_timeout.is_zero(),
@@ -68,8 +68,9 @@ impl DownloadLimits {
     }
 }
 
+/// S3 request overrides parsed from `C0-Config`. Omitted fields use the SDK client settings.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RequestConfig {
+pub struct S3RequestConfig {
     pub connect_timeout: Option<Duration>,
     pub read_timeout: Option<Duration>,
     pub operation_timeout: Option<Duration>,
@@ -80,7 +81,52 @@ pub struct RequestConfig {
     pub force_path_style: Option<bool>,
 }
 
-impl RequestConfig {
+impl std::str::FromStr for S3RequestConfig {
+    type Err = &'static str;
+
+    fn from_str(header: &str) -> Result<Self, Self::Err> {
+        let duration = |value: &str| {
+            value
+                .parse::<u64>()
+                .map(Duration::from_millis)
+                .map_err(|_| "Invalid duration value in C0-Config header")
+        };
+        let mut config = Self::default();
+        for pair in header.split_whitespace() {
+            let (key, value) = pair
+                .split_once('=')
+                .ok_or("Malformed C0-Config header: missing '=' in key-value pair")?;
+            match key {
+                "ct" => config.connect_timeout = Some(duration(value)?),
+                "rt" => config.read_timeout = Some(duration(value)?),
+                "ot" => config.operation_timeout = Some(duration(value)?),
+                "oat" => config.operation_attempt_timeout = Some(duration(value)?),
+                "ma" => {
+                    let attempts = value
+                        .parse()
+                        .map_err(|_| "Invalid value for ma in C0-Config header")?;
+                    if !(1..=Self::MAX_ATTEMPTS).contains(&attempts) {
+                        return Err("ma in C0-Config header must be between 1 and 16");
+                    }
+                    config.max_attempts = Some(attempts);
+                }
+                "ib" => config.initial_backoff = Some(duration(value)?),
+                "mb" => config.max_backoff = Some(duration(value)?),
+                "fps" => {
+                    config.force_path_style = Some(
+                        value
+                            .parse()
+                            .map_err(|_| "Invalid value for fps in C0-Config header")?,
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(config)
+    }
+}
+
+impl S3RequestConfig {
     pub const MAX_ATTEMPTS: u32 = 16;
 
     #[must_use]
@@ -155,7 +201,69 @@ mod tests {
 
     use aws_sdk_s3::config::{retry::RetryConfig, timeout::TimeoutConfig};
 
-    use super::RequestConfig;
+    use super::S3RequestConfig;
+
+    #[test]
+    fn c0_config_preserves_unspecified_settings() {
+        assert_eq!(
+            "ct=1000".parse::<S3RequestConfig>().unwrap(),
+            S3RequestConfig {
+                connect_timeout: Some(Duration::from_secs(1)),
+                ..S3RequestConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn c0_config_parses_settings_and_ignores_unknown_keys() {
+        let config = "ct=1000 rt=2000 ot=3000 oat=1500 unknown=123 ib=100 mb=5000 ma=3 fps=true"
+            .parse::<S3RequestConfig>()
+            .unwrap();
+        assert_eq!(
+            config,
+            S3RequestConfig {
+                connect_timeout: Some(Duration::from_secs(1)),
+                read_timeout: Some(Duration::from_secs(2)),
+                operation_timeout: Some(Duration::from_secs(3)),
+                operation_attempt_timeout: Some(Duration::from_millis(1500)),
+                initial_backoff: Some(Duration::from_millis(100)),
+                max_backoff: Some(Duration::from_secs(5)),
+                max_attempts: Some(3),
+                force_path_style: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn c0_config_rejects_invalid_headers() {
+        for (value, message) in [
+            (
+                "ct1000",
+                "Malformed C0-Config header: missing '=' in key-value pair",
+            ),
+            ("ct=invalid", "Invalid duration value in C0-Config header"),
+            ("ma=invalid", "Invalid value for ma in C0-Config header"),
+            ("ma=0", "ma in C0-Config header must be between 1 and 16"),
+            ("ma=17", "ma in C0-Config header must be between 1 and 16"),
+            (
+                "ma=4294967295",
+                "ma in C0-Config header must be between 1 and 16",
+            ),
+            ("fps=1", "Invalid value for fps in C0-Config header"),
+        ] {
+            assert_eq!(value.parse::<S3RequestConfig>().unwrap_err(), message);
+        }
+    }
+
+    #[test]
+    fn c0_config_accepts_max_attempts_bounds() {
+        for max_attempts in [1, S3RequestConfig::MAX_ATTEMPTS] {
+            let config = format!("ma={max_attempts}")
+                .parse::<S3RequestConfig>()
+                .unwrap();
+            assert_eq!(config.max_attempts, Some(max_attempts));
+        }
+    }
 
     #[test]
     fn timeout_overrides_preserve_disabled_and_inherited_settings() {
@@ -164,9 +272,9 @@ mod tests {
             .disable_read_timeout()
             .operation_timeout(Duration::from_mins(1))
             .build();
-        let request = RequestConfig {
+        let request = S3RequestConfig {
             connect_timeout: Some(Duration::ZERO),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
 
         let mut merged = request
@@ -190,9 +298,9 @@ mod tests {
 
     #[test]
     fn merged_timeout_config_without_timeout_overrides_is_none() {
-        let request = RequestConfig {
+        let request = S3RequestConfig {
             max_attempts: Some(5),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
 
         assert!(request.merged_timeout_config(None).is_none());
@@ -208,9 +316,9 @@ mod tests {
             .with_max_attempts(7)
             .with_initial_backoff(Duration::from_millis(250))
             .with_max_backoff(Duration::from_mins(1));
-        let request = RequestConfig {
+        let request = S3RequestConfig {
             max_attempts: Some(5),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
 
         let merged = request
@@ -224,9 +332,9 @@ mod tests {
 
     #[test]
     fn merged_retry_config_without_base_uses_standard_defaults() {
-        let request = RequestConfig {
+        let request = S3RequestConfig {
             max_attempts: Some(9),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
 
         let merged = request
@@ -240,9 +348,9 @@ mod tests {
 
     #[test]
     fn merged_retry_config_without_retry_overrides_is_none() {
-        let request = RequestConfig {
+        let request = S3RequestConfig {
             connect_timeout: Some(Duration::from_secs(5)),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
 
         assert!(request.merged_retry_config(None).is_none());
@@ -253,13 +361,16 @@ mod tests {
         for (requested, expected) in [
             (0, 1),
             (1, 1),
-            (RequestConfig::MAX_ATTEMPTS, RequestConfig::MAX_ATTEMPTS),
-            (RequestConfig::MAX_ATTEMPTS + 1, RequestConfig::MAX_ATTEMPTS),
-            (u32::MAX, RequestConfig::MAX_ATTEMPTS),
+            (S3RequestConfig::MAX_ATTEMPTS, S3RequestConfig::MAX_ATTEMPTS),
+            (
+                S3RequestConfig::MAX_ATTEMPTS + 1,
+                S3RequestConfig::MAX_ATTEMPTS,
+            ),
+            (u32::MAX, S3RequestConfig::MAX_ATTEMPTS),
         ] {
-            let request = RequestConfig {
+            let request = S3RequestConfig {
                 max_attempts: Some(requested),
-                ..RequestConfig::default()
+                ..S3RequestConfig::default()
             };
             let merged = request
                 .merged_retry_config(None)

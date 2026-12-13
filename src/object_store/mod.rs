@@ -16,8 +16,13 @@ pub(crate) fn isolated_retry_partition() -> aws_sdk_s3::config::retry::RetryPart
     aws_sdk_s3::config::retry::RetryPartition::new(format!("cachey-test-{partition}"))
 }
 
-pub use config::{DownloadLimits, RequestConfig};
-pub use downloader::{DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase, ObjectPiece};
+pub use config::{DownloadLimits, S3RequestConfig};
+pub use downloader::{
+    Backend, DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase, ObjectPiece, ReadRequest,
+};
+pub(crate) use downloader::{
+    DownloadResources, DownloadScheduler, PreparedRead, ReadAttempt, resolve_replicas,
+};
 pub use stats::{
-    BucketMetrics, LatencyEstimate, Predictions, QUANTILES, REPORTED_SIZES, SizeLatency,
+    LatencyEstimate, Predictions, QUANTILES, REPORTED_SIZES, ReplicaMetrics, SizeLatency,
 };

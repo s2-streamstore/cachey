@@ -345,6 +345,7 @@ impl Report {
 
 pub fn error_name(error: &DownloadError) -> &'static str {
     match error {
+        DownloadError::UnknownReplica => "unknown_replica",
         DownloadError::InvalidObjectState(_) => "invalid_object_state",
         DownloadError::NoSuchKey => "missing",
         DownloadError::RangeNotSatisfied { .. } => "range",
@@ -355,6 +356,7 @@ pub fn error_name(error: &DownloadError) -> &'static str {
         DownloadError::AdmissionTimeout => "admission_timeout",
         DownloadError::AdmissionExhausted { .. } => "admission_exhausted",
         DownloadError::Timeout { .. } => "timeout",
+        DownloadError::Conflict => "conflict",
         DownloadError::Unknown(_) => "unknown",
     }
 }

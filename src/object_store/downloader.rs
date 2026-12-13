@@ -1,11 +1,7 @@
 use std::{ops::Range, pin::pin, sync::Arc, time::Duration};
 
-use aws_sdk_s3::{
-    error::{ProvideErrorMetadata, SdkError},
-    operation::get_object::{GetObjectError, GetObjectOutput},
-};
-use bytes::{Bytes, BytesMut};
-use http_content_range::ContentRange;
+use bytes::Bytes;
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::{
     select,
@@ -14,24 +10,28 @@ use tokio::{
 
 use crate::{
     object_store::{
-        BucketMetrics,
+        ReplicaMetrics,
         admission::{DownloadAdmission, DownloadPermit},
         budget::AttemptBudget,
-        config::{DownloadLimits, RequestConfig},
-        stats::{BucketedStats, LatencyModel, Outcome, ProbePermit, RequestTimeline},
+        config::DownloadLimits,
+        stats::{LatencyModel, Outcome, ProbePermit, ReplicaStats, RequestTimeline},
     },
     service::{MAX_OBJECT_SIZE, SlidingThroughput},
-    types::{BucketName, BucketNameSet, ObjectKey},
+    types::{ObjectKey, ReplicaList, ReplicaName},
 };
 
 mod replicas;
+mod s3;
 mod timeline;
 
 pub use timeline::HedgePhase;
-use timeline::{BucketDeadline, HedgeTimer};
+use timeline::{HedgeTimer, ReplicaDeadline};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DownloadError {
+    /// The backend does not recognize a requested replica name. This ends the read.
+    #[error("Unknown replica for the selected backend")]
+    UnknownReplica,
     #[error("Invalid object state: {0}")]
     InvalidObjectState(String),
     #[error("No such key")]
@@ -59,27 +59,36 @@ pub enum DownloadError {
         requested_bytes: u64,
         limit_bytes: u64,
     },
-    #[error("Bucket {bucket} download timed out after {timeout:?}")]
+    #[error("Replica {replica} download timed out after {timeout:?}")]
     Timeout {
-        bucket: BucketName,
+        replica: ReplicaName,
         /// Duration before timeout, excluding admission.
         timeout: Duration,
     },
+    /// An observed conflict ends the read immediately, cancelling all outstanding copies.
+    #[error("Conflicting object metadata")]
+    Conflict,
     #[error("Unknown error: {0}")]
     Unknown(String),
 }
 
 impl DownloadError {
-    /// No copy could be admitted, so the read ends at once.
+    /// Another copy cannot resolve these failures.
     fn ends_read(&self) -> bool {
-        matches!(self, Self::AdmissionExhausted { .. })
+        matches!(
+            self,
+            Self::AdmissionExhausted { .. } | Self::Conflict | Self::UnknownReplica
+        )
     }
 
-    /// Every bucket's copies wait in the same admission queue, so admission failures do
+    /// Every replica's copies wait in the same admission queue, so admission failures do
     /// not fall back.
-    fn should_attempt_fallback_bucket(&self) -> bool {
+    fn should_attempt_fallback_replica(&self) -> bool {
         match self {
-            Self::AdmissionTimeout | Self::AdmissionExhausted { .. } => false,
+            Self::AdmissionTimeout
+            | Self::AdmissionExhausted { .. }
+            | Self::Conflict
+            | Self::UnknownReplica => false,
             Self::InvalidObjectState(_)
             | Self::NoSuchKey
             | Self::RangeNotSatisfied { .. }
@@ -92,13 +101,15 @@ impl DownloadError {
         }
     }
 
-    /// Another copy from the same bucket would return the same error.
-    fn repeats_within_bucket(&self) -> bool {
+    /// Another copy from the same replica would return the same error.
+    fn repeats_within_replica(&self) -> bool {
         match self {
             Self::InvalidObjectState(_)
             | Self::NoSuchKey
             | Self::RangeNotSatisfied { .. }
-            | Self::ObjectTooLarge { .. } => true,
+            | Self::ObjectTooLarge { .. }
+            | Self::Conflict
+            | Self::UnknownReplica => true,
             Self::InvalidResponse(_)
             | Self::BodyStreaming(_)
             | Self::Overloaded(_)
@@ -110,7 +121,7 @@ impl DownloadError {
     }
 
     /// The SDK cannot retry body transfer failures. Length mismatches are not retried here.
-    fn should_retry_same_bucket(&self) -> bool {
+    fn should_retry_same_replica(&self) -> bool {
         matches!(self, Self::BodyStreaming(_))
     }
 
@@ -126,82 +137,126 @@ impl DownloadError {
     }
 }
 
-fn map_get_object_error(
-    bucket: &BucketName,
-    req_range: &Range<u64>,
-    elapsed: Duration,
-    error: SdkError<GetObjectError>,
-) -> DownloadError {
-    if match &error {
-        SdkError::TimeoutError(_) => true,
-        SdkError::DispatchFailure(error) => error.is_timeout(),
-        _ => false,
-    } {
-        return DownloadError::Timeout {
-            bucket: bucket.clone(),
-            timeout: elapsed,
-        };
+/// A storage client that reads immutable objects from the replica Cachey selects for each attempt.
+/// Cachey owns admission, deadlines and hedging. Dropping the future cancels the attempt.
+pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
+    /// Settings shared by every page and attempt. Without a header, the service reuses the
+    /// registration's default settings. Use `()` for a backend without overrides.
+    type Config: Default + Send + Sync + 'static;
+
+    /// Per-replica state, such as a client handle. Use `()` if the name alone is sufficient.
+    type Replica: Send + Sync + 'static;
+
+    /// Resolve each distinct name once before cache lookup. Returning `None` rejects the request.
+    fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica>;
+
+    /// Parse an explicit `C0-Config` header once before cache lookup. Clients see errors as HTTP
+    /// 400.
+    fn parse_config(&self, _value: &str) -> Result<Self::Config, &'static str> {
+        Err("This backend does not support C0-Config")
     }
-    let status = error
-        .raw_response()
-        .map(|response| response.status().as_u16());
-    let object_size = error
-        .raw_response()
-        .and_then(|response| response.headers().get("content-range"))
-        .and_then(ContentRange::parse)
-        .and_then(|content_range| match content_range {
-            ContentRange::Unsatisfied(range) => Some(range.complete_length),
-            ContentRange::Bytes(_) | ContentRange::UnboundBytes(_) => None,
-        });
-    match error.into_service_error() {
-        GetObjectError::InvalidObjectState(invalid_object_state) => {
-            DownloadError::InvalidObjectState(invalid_object_state.message.unwrap_or_default())
-        }
-        GetObjectError::NoSuchKey(_) => DownloadError::NoSuchKey,
-        // S3-compatible stores and proxies may answer a miss or an unsatisfiable range by
-        // status alone. The SDK codes an empty 404 `NotFound`, and leaves other bodies
-        // without XML uncoded.
-        service_error
-            if status == Some(404) && matches!(service_error.code(), None | Some("NotFound")) =>
-        {
-            DownloadError::NoSuchKey
-        }
-        service_error
-            if service_error.code() == Some("InvalidRange")
-                || (status == Some(416) && service_error.code().is_none()) =>
-        {
-            DownloadError::RangeNotSatisfied {
-                requested: req_range.clone(),
-                object_size,
-            }
-        }
-        // S3-compatible stores and proxies may signal overload by status alone.
-        service_error
-            if matches!(status, Some(429 | 503))
-                || matches!(
-                    service_error.code(),
-                    Some(
-                        "SlowDown"
-                            | "ServiceUnavailable"
-                            | "Throttling"
-                            | "ThrottlingException"
-                            | "TooManyRequests"
-                            | "TooManyRequestsException"
-                    )
-                ) =>
-        {
-            DownloadError::Overloaded(match status {
-                Some(status) => format!("HTTP {status}: {service_error}"),
-                None => service_error.to_string(),
-            })
-        }
-        other => DownloadError::Unknown(format!("{other:?}")),
+
+    /// Verify the response before returning the requested bytes, clipped at EOF.
+    fn read(
+        &self,
+        request: ReadRequest<'_, Self>,
+    ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send;
+}
+
+pub struct ReadRequest<'a, B: Backend + ?Sized> {
+    /// The original name used for routing, metrics and `C0-Status`.
+    pub replica_name: &'a ReplicaName,
+    /// The handle returned by the selected backend for this name.
+    pub replica: &'a B::Replica,
+    pub object: &'a ObjectKey,
+    pub range: &'a Range<u64>,
+    pub deadline: Instant,
+    pub config: &'a B::Config,
+    /// Only an early, latency-triggered hedge. Fallback and rescue copies get normal retries.
+    pub is_hedge: bool,
+    timeline: &'a RequestTimeline,
+}
+
+pub(crate) struct ReadAttempt<'a> {
+    index: usize,
+    replica_name: &'a ReplicaName,
+    object: &'a ObjectKey,
+    range: &'a Range<u64>,
+    deadline: Instant,
+    is_hedge: bool,
+    timeline: &'a RequestTimeline,
+}
+
+impl<'a> ReadAttempt<'a> {
+    pub(crate) fn execute<B: Backend>(
+        self,
+        backend: &'a B,
+        config: &'a B::Config,
+        replicas: &'a [B::Replica],
+    ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
+        Box::pin(backend.read(ReadRequest {
+            replica_name: self.replica_name,
+            replica: &replicas[self.index],
+            object: self.object,
+            range: self.range,
+            deadline: self.deadline,
+            is_hedge: self.is_hedge,
+            config,
+            timeline: self.timeline,
+        }))
+    }
+}
+
+impl<B: Backend + ?Sized> ReadRequest<'_, B> {
+    /// Streaming backends report the validated response length before reading the body
+    /// so Cachey can time a body hedge. Buffered backends can omit this.
+    pub fn received_headers(&self, body_bytes: u64) {
+        self.timeline.receive_headers(body_bytes);
+    }
+}
+
+pub(crate) trait PreparedRead: Send + Sync {
+    fn read<'a>(
+        &'a self,
+        attempt: ReadAttempt<'a>,
+    ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>>;
+}
+
+pub(crate) fn resolve_replicas<B: Backend>(
+    backend: &B,
+    names: &ReplicaList,
+) -> Result<Vec<B::Replica>, DownloadError> {
+    let mut replicas = Vec::with_capacity(names.len());
+    for name in names.iter() {
+        replicas.push(
+            backend
+                .resolve_replica(name)
+                .ok_or(DownloadError::UnknownReplica)?,
+        );
+    }
+    Ok(replicas)
+}
+
+struct DirectRead<'a, B: Backend> {
+    backend: &'a B,
+    config: &'a B::Config,
+    replicas: Vec<B::Replica>,
+}
+
+impl<B: Backend> PreparedRead for DirectRead<'_, B> {
+    fn read<'a>(
+        &'a self,
+        attempt: ReadAttempt<'a>,
+    ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
+        attempt.execute(self.backend, self.config, &self.replicas)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ObjectPiece {
     pub mtime: u32,
+    /// Cache weight counts the visible bytes. Copy small slices that would otherwise
+    /// keep a much larger allocation alive for the lifetime of the entry.
     pub data: Bytes,
     pub object_size: u64,
 }
@@ -209,9 +264,9 @@ pub struct ObjectPiece {
 #[derive(Debug, Clone)]
 pub struct DownloadOutput {
     pub piece: ObjectPiece,
-    pub primary_bucket_idx: usize,
-    pub used_bucket_idx: usize,
-    /// Time to validated data, including SDK retries, hedging, and bucket fallback.
+    pub primary_replica_idx: usize,
+    pub used_replica_idx: usize,
+    /// Time to validated data, including SDK retries, hedging, and replica fallback.
     pub latency: Duration,
     /// Whether an overlapping request was started, including deadline or recovery probes.
     pub hedged: bool,
@@ -223,8 +278,8 @@ pub struct DownloadOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hedge {
     pub phase: HedgePhase,
-    /// Sent to the primary copy's bucket rather than a peer.
-    pub same_bucket: bool,
+    /// Sent to the primary copy's replica rather than a peer.
+    pub same_replica: bool,
     pub won: bool,
 }
 
@@ -237,38 +292,29 @@ impl Hedge {
                 HedgePhase::FirstByte => "first_byte",
                 HedgePhase::Body => "body",
             },
-            if self.same_bucket { "primary" } else { "peer" },
+            if self.same_replica { "primary" } else { "peer" },
             if self.won { "won" } else { "lost" },
         ]
     }
 }
 
-#[derive(Clone, Copy)]
-struct PieceRequest<'a> {
-    bucket: &'a BucketName,
-    object: &'a ObjectKey,
-    range: &'a Range<u64>,
-    /// Bytes the range is expected to return.
+struct ReplicaOperation<'a> {
+    scheduler: &'a DownloadScheduler,
+    replica: &'a ReplicaName,
     bytes: u64,
-    config: &'a RequestConfig,
-}
-
-struct BucketOperation<'a> {
-    downloader: &'a Downloader,
-    request: PieceRequest<'a>,
-    /// The bucket's latency model when the copy was routed.
+    /// The replica's latency model when the copy was routed.
     model: LatencyModel,
     timeline: &'a RequestTimeline,
-    deadline: &'a BucketDeadline,
+    deadline: &'a ReplicaDeadline,
     /// Time allowed for each unmeasured phase.
     unmeasured: Duration,
     probe: Option<ProbePermit>,
 }
 
-impl BucketOperation<'_> {
+impl ReplicaOperation<'_> {
     fn timeout_allowance(&self) -> Duration {
         self.model.timeout_allowance(
-            self.request.bytes,
+            self.bytes,
             self.timeline.announced_body_bytes(),
             self.unmeasured,
         )
@@ -277,51 +323,50 @@ impl BucketOperation<'_> {
     async fn execute<T>(
         mut self,
         admission: Option<DownloadPermit>,
-        fetch: impl AsyncFnOnce() -> Result<T, DownloadError>,
+        fetch: impl AsyncFnOnce(Instant) -> Result<T, DownloadError>,
     ) -> Result<T, DownloadError> {
         let _admission = if let Some(permit) = admission {
             permit
         } else {
-            // A copy queues while it can still finish by the deadline. Only a bucket's first
-            // copy queues, so no bucket deadline applies.
+            // A copy queues while it can still finish by the deadline. Only a replica's first
+            // copy queues, so no replica deadline applies.
             let deadline = self.deadline.download();
             let allowance = self.timeout_allowance();
             let latest_start = deadline.checked_sub(allowance).unwrap_or_else(Instant::now);
-            self.downloader
+            self.scheduler
+                .shared
                 .admission
-                .acquire(self.request.bytes, latest_start, allowance)
+                .acquire(self.bytes, latest_start, allowance)
                 .await?
         };
         let now = Instant::now();
-        let bucket_deadline = self
+        let replica_deadline = self
             .deadline
-            .admit(now, self.downloader.limits.bucket_timeout);
-        let budget = bucket_deadline.saturating_duration_since(now);
+            .admit(now, self.scheduler.shared.limits.replica_timeout);
+        let budget = replica_deadline.saturating_duration_since(now);
         if budget.is_zero() {
             return Err(DownloadError::Timeout {
-                bucket: self.request.bucket.clone(),
+                replica: self.replica.clone(),
                 timeout: budget,
             });
         }
-        let mut observation = self.downloader.bucketed_stats.begin(
-            self.request.bucket,
+        let mut observation = self.scheduler.stats.begin(
+            self.replica,
             self.probe.take(),
             self.timeline,
-            self.request.bytes,
+            self.bytes,
             self.timeout_allowance(),
         );
-        let mut fetch = pin!(fetch());
-        let mut expiry = pin!(sleep_until(bucket_deadline));
-        let mut expired = false;
+        let mut fetch = pin!(fetch(replica_deadline));
+        let mut expiry = pin!(sleep_until(replica_deadline));
         let mut announced = false;
         let result = loop {
             select! {
                 biased;
                 result = &mut fetch => break result,
                 () = &mut expiry => {
-                    expired = true;
                     break Err(DownloadError::Timeout {
-                        bucket: self.request.bucket.clone(),
+                        replica: self.replica.clone(),
                         timeout: budget,
                     });
                 }
@@ -332,10 +377,12 @@ impl BucketOperation<'_> {
                 }
             }
         };
+        // The backend can observe the shared deadline before the expiry timer is polled.
+        let expired = matches!(result, Err(DownloadError::Timeout { .. }))
+            && Instant::now() >= replica_deadline;
         let outcome = match &result {
             Ok(_) => Outcome::Success,
             Err(error) => match error.health_outcome(self.timeout_allowance()) {
-                // Copies to a bucket share its deadline, whose expiry counts once.
                 Outcome::Failure if expired && !self.deadline.report_expiry() => Outcome::Neutral,
                 outcome => outcome,
             },
@@ -345,59 +392,124 @@ impl BucketOperation<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Downloader {
-    s3: aws_sdk_s3::Client,
-    bucketed_stats: BucketedStats,
-    throughput: Arc<Mutex<SlidingThroughput>>,
-    limits: DownloadLimits,
-    attempt_budget: AttemptBudget,
-    admission: Arc<DownloadAdmission>,
+#[derive(Debug)]
+pub struct Downloader<B> {
+    backend: Arc<B>,
+    scheduler: DownloadScheduler,
 }
 
-impl Downloader {
+impl<B> Clone for Downloader<B> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            scheduler: self.scheduler.clone(),
+        }
+    }
+}
+
+impl<B: Backend> Downloader<B> {
     pub fn new(
-        s3: aws_sdk_s3::Client,
+        backend: B,
         limits: DownloadLimits,
         throughput: Arc<Mutex<SlidingThroughput>>,
     ) -> eyre::Result<Self> {
-        limits.validate()?;
         Ok(Self {
-            s3,
-            bucketed_stats: BucketedStats::default(),
-            throughput,
-            limits,
-            attempt_budget: AttemptBudget::new(limits.hedge_budget_percent),
-            admission: Arc::new(DownloadAdmission::new(limits)),
+            backend: Arc::new(backend),
+            scheduler: DownloadResources::new(limits, throughput)?.scheduler(),
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn with_test_limits(self, limits: DownloadLimits) -> eyre::Result<Self> {
-        let mut configured = Self::new(self.s3, limits, self.throughput)?;
-        configured.bucketed_stats = self.bucketed_stats;
-        Ok(configured)
-    }
-
-    #[cfg(test)]
-    pub(super) fn simulation_histograms(&self) -> Vec<(u64, usize)> {
-        self.bucketed_stats.simulation_histograms()
-    }
-
-    pub fn observe_bucket_metrics(&self, f: impl FnMut(&BucketName, &BucketMetrics)) {
-        self.bucketed_stats.export_bucket_metrics(f);
-    }
-
+    /// Resolves every distinct replica before starting any I/O. An unrecognized name returns
+    /// [`DownloadError::UnknownReplica`], even when it only appears as a fallback.
+    /// The first verified response wins. A conflict observed before then ends the read.
+    ///
     /// A known object size sets how much of the range the read is expected to return, by
     /// which it is admitted and timed. The whole range is still requested, so a wrong size
     /// never shortens the download, but a range starting at or past it fails at once.
     pub async fn download(
         &self,
-        buckets: &BucketNameSet,
+        replicas: &ReplicaList,
         object: ObjectKey,
         byterange: &Range<u64>,
         object_size: Option<u64>,
-        req_config: &RequestConfig,
+        config: &B::Config,
+    ) -> Result<DownloadOutput, DownloadError> {
+        let read = DirectRead {
+            backend: self.backend.as_ref(),
+            config,
+            replicas: resolve_replicas(self.backend.as_ref(), replicas)?,
+        };
+        self.scheduler
+            .download_prepared(replicas, &object, byterange, object_size, &read)
+            .await
+    }
+
+    pub fn observe_replica_metrics(&self, f: impl FnMut(&ReplicaName, &ReplicaMetrics)) {
+        self.scheduler.observe_replica_metrics(f);
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_limits(mut self, limits: DownloadLimits) -> eyre::Result<Self> {
+        self.scheduler.shared =
+            DownloadResources::new(limits, self.scheduler.shared.throughput.clone())?;
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulation_histograms(&self) -> Vec<(u64, usize)> {
+        self.scheduler.stats.simulation_histograms()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DownloadResources {
+    limits: DownloadLimits,
+    admission: DownloadAdmission,
+    attempt_budget: AttemptBudget,
+    throughput: Arc<Mutex<SlidingThroughput>>,
+}
+
+impl DownloadResources {
+    pub(crate) fn new(
+        limits: DownloadLimits,
+        throughput: Arc<Mutex<SlidingThroughput>>,
+    ) -> eyre::Result<Arc<Self>> {
+        limits.validate()?;
+        Ok(Arc::new(Self {
+            limits,
+            admission: DownloadAdmission::new(limits),
+            attempt_budget: AttemptBudget::new(limits.hedge_budget_percent),
+            throughput,
+        }))
+    }
+
+    /// Each registered client learns its own replica health and latency.
+    pub(crate) fn scheduler(self: &Arc<Self>) -> DownloadScheduler {
+        DownloadScheduler {
+            shared: self.clone(),
+            stats: ReplicaStats::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadScheduler {
+    shared: Arc<DownloadResources>,
+    stats: ReplicaStats,
+}
+
+impl DownloadScheduler {
+    pub(crate) fn observe_replica_metrics(&self, f: impl FnMut(&ReplicaName, &ReplicaMetrics)) {
+        self.stats.export_replica_metrics(f);
+    }
+
+    pub(crate) async fn download_prepared(
+        &self,
+        replicas: &ReplicaList,
+        object: &ObjectKey,
+        byterange: &Range<u64>,
+        object_size: Option<u64>,
+        read: &dyn PreparedRead,
     ) -> Result<DownloadOutput, DownloadError> {
         if let Some(object_size) = object_size
             && object_size > MAX_OBJECT_SIZE
@@ -415,134 +527,46 @@ impl Downloader {
             });
         }
         let output = self
-            .download_replicas(
-                buckets,
-                &object,
-                byterange,
-                end - byterange.start,
-                req_config,
-            )
+            .download_replicas(replicas, object, byterange, end - byterange.start, read)
             .await?;
-        self.attempt_budget.observe_success();
+        self.shared.attempt_budget.observe_success();
         Ok(output)
     }
 
     async fn fetch_piece(
         &self,
-        request: PieceRequest<'_>,
-        timeline: &RequestTimeline,
+        read: &dyn PreparedRead,
+        attempt: ReadAttempt<'_>,
     ) -> Result<ObjectPiece, DownloadError> {
-        let PieceRequest {
-            bucket,
-            object,
-            range,
-            config,
-            ..
-        } = request;
-        #[cfg(test)]
-        let _simulation_copy =
-            crate::object_store::simulation::record_copy(object, bucket, request.bytes);
-        let get_object = self
-            .s3
-            .get_object()
-            .bucket(&**bucket)
-            .key(&**object)
-            .range(format!("bytes={}-{}", range.start, range.end - 1))
-            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled);
-
-        let started = timeline.start();
-        let output = if config.is_noop() {
-            get_object.send().await
-        } else {
-            let client_config = self.s3.config();
-            let mut config_override = client_config.to_builder();
-            if let Some(timeout_config) =
-                config.merged_timeout_config(client_config.timeout_config())
-            {
-                config_override = config_override.timeout_config(timeout_config);
-            }
-            if let Some(retry_config) = config.merged_retry_config(client_config.retry_config()) {
-                config_override = config_override.retry_config(retry_config);
-            }
-            if let Some(force_path_style) = config.force_path_style {
-                config_override = config_override.force_path_style(force_path_style);
-            }
-
-            get_object
-                .customize()
-                .config_override(config_override)
-                .send()
-                .await
-        }
-        .map_err(|error| map_get_object_error(bucket, range, started.elapsed(), error))?;
-        self.read_response(range, output, timeline).await
-    }
-
-    async fn read_response(
-        &self,
-        req_range: &Range<u64>,
-        output: GetObjectOutput,
-        timeline: &RequestTimeline,
-    ) -> Result<ObjectPiece, DownloadError> {
-        let invalid_range = || {
-            DownloadError::InvalidResponse(format!(
-                "Expected range {req_range:?}, received Content-Range {:?}",
-                output.content_range()
-            ))
-        };
-        let Some(ContentRange::Bytes(content_range)) =
-            output.content_range().and_then(ContentRange::parse)
-        else {
-            return Err(invalid_range());
-        };
-        let expected_end = req_range.end.min(content_range.complete_length);
-        if content_range.first_byte != req_range.start
-            || content_range.last_byte + 1 != expected_end
-        {
-            return Err(invalid_range());
-        }
-        let object_size = content_range.complete_length;
-        if object_size > MAX_OBJECT_SIZE {
+        let ReadAttempt {
+            range, timeline, ..
+        } = attempt;
+        timeline.start();
+        let piece = read.read(attempt).await?;
+        if piece.object_size > MAX_OBJECT_SIZE {
             return Err(DownloadError::ObjectTooLarge {
-                object_size,
+                object_size: piece.object_size,
                 max_object_size: MAX_OBJECT_SIZE,
             });
         }
-        let expected_data_len = expected_end - req_range.start;
-        timeline.receive_headers(expected_data_len);
-        let mtime = output
-            .last_modified()
-            .and_then(|dt| dt.secs().try_into().ok())
-            .unwrap_or(0);
-        let capacity = usize::try_from(expected_data_len).map_err(|_| {
-            DownloadError::InvalidResponse("Response range exceeds addressable memory".to_owned())
-        })?;
-        let mut body = output.body;
-        let mut data = BytesMut::with_capacity(capacity);
-        while let Some(chunk) = body
-            .try_next()
-            .await
-            .map_err(|error| DownloadError::BodyStreaming(error.to_string()))?
-        {
-            if chunk.len() as u64 > expected_data_len.saturating_sub(data.len() as u64) {
+        let end = range.end.min(piece.object_size);
+        let bytes = piece.data.len() as u64;
+        if range.start >= end || bytes != end - range.start {
+            return Err(DownloadError::InvalidResponse(
+                "Replica returned an invalid range length".into(),
+            ));
+        }
+        if let Some(announced) = timeline.announced_body_bytes() {
+            if announced != bytes {
                 return Err(DownloadError::InvalidResponse(format!(
-                    "Body exceeds expected {expected_data_len} bytes"
+                    "Replica announced {announced} bytes but returned {bytes}"
                 )));
             }
-            data.extend_from_slice(&chunk);
+        } else {
+            timeline.receive_headers(bytes);
         }
-        if data.len() as u64 != expected_data_len {
-            return Err(DownloadError::InvalidResponse(format!(
-                "Expected {expected_data_len} bytes, got {}",
-                data.len()
-            )));
-        }
-        self.throughput.lock().record(data.len());
-        Ok(ObjectPiece {
-            mtime,
-            data: data.freeze(),
-            object_size,
-        })
+        self.shared.throughput.lock().record(piece.data.len());
+        Ok(piece)
     }
 }
 
@@ -580,17 +604,31 @@ mod tests {
     use tokio::time::{advance, sleep, timeout};
 
     use super::{
-        BucketDeadline, BucketMetrics, DownloadError, DownloadLimits, DownloadOutput, Downloader,
-        Hedge, HedgePhase, RequestConfig, RequestTimeline, map_get_object_error,
+        Backend, DownloadError, DownloadLimits, DownloadOutput, Downloader, Hedge, HedgePhase,
+        ReplicaDeadline, ReplicaMetrics, RequestTimeline,
+        s3::{map_get_object_error, read_response},
     };
     use crate::{
         object_store::{
+            S3RequestConfig,
             admission::MIN_WAIT,
             stats::{LatencyModel, Outcome, Sample},
         },
         service::{MAX_OBJECT_SIZE, SlidingThroughput},
-        types::{BucketName, BucketNameSet, ObjectKey},
+        types::{ObjectKey, ReplicaList, ReplicaName},
     };
+
+    type S3Downloader = Downloader<aws_sdk_s3::Client>;
+
+    impl<B> Downloader<B> {
+        fn admission(&self) -> &super::DownloadAdmission {
+            &self.scheduler.shared.admission
+        }
+
+        fn budget(&self) -> &super::AttemptBudget {
+            &self.scheduler.shared.attempt_budget
+        }
+    }
 
     // Each response specifies its bucket, header delay, body delay, and body failure.
     type ResponseStep = (&'static str, u64, u64, bool);
@@ -688,11 +726,11 @@ mod tests {
         }
     }
 
-    fn downloader(responses: impl IntoIterator<Item = ResponseStep>) -> Downloader {
+    fn downloader(responses: impl IntoIterator<Item = ResponseStep>) -> S3Downloader {
         scripted_downloader(responses).0
     }
 
-    fn downloader_with_connector(connector: impl HttpConnector + 'static) -> Downloader {
+    fn downloader_with_connector(connector: impl HttpConnector + 'static) -> S3Downloader {
         let connector = SharedHttpConnector::new(connector);
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
@@ -714,7 +752,7 @@ mod tests {
 
     fn scripted_downloader(
         responses: impl IntoIterator<Item = ResponseStep>,
-    ) -> (Downloader, Arc<ScriptState>) {
+    ) -> (S3Downloader, Arc<ScriptState>) {
         let state = Arc::new(ScriptState::default());
         let downloader = downloader_with_connector(ScriptedConnector {
             responses: Mutex::new(responses.into_iter().collect()),
@@ -724,42 +762,42 @@ mod tests {
     }
 
     /// Exhaust the retry budget to test errors without a body retry.
-    fn spend_retry_budget(downloader: &Downloader) {
-        while let Some(permit) = downloader.attempt_budget.try_retry() {
+    fn spend_retry_budget(downloader: &S3Downloader) {
+        while let Some(permit) = downloader.budget().try_retry() {
             permit.start();
         }
     }
 
-    fn spend_hedge_credit(downloader: &Downloader, bucket: &BucketName) {
-        drop(downloader.attempt_budget.try_hedge(bucket).unwrap().start());
+    fn spend_hedge_credit(downloader: &S3Downloader, replica: &ReplicaName) {
+        drop(downloader.budget().try_hedge(replica).unwrap().start());
     }
 
-    async fn fetch(downloader: &Downloader, buckets: &[&str]) -> DownloadOutput {
-        fetch_with_config(downloader, buckets, &RequestConfig::default())
+    async fn fetch(downloader: &S3Downloader, replicas: &[&str]) -> DownloadOutput {
+        fetch_with_config(downloader, replicas, &S3RequestConfig::default())
             .await
             .unwrap()
     }
 
     async fn fetch_with_config(
-        downloader: &Downloader,
-        buckets: &[&str],
-        config: &RequestConfig,
+        downloader: &Downloader<impl Backend<Config = S3RequestConfig>>,
+        replicas: &[&str],
+        config: &S3RequestConfig,
     ) -> Result<DownloadOutput, DownloadError> {
-        fetch_range(downloader, buckets, 0..4, None, config).await
+        fetch_range(downloader, replicas, 0..4, None, config).await
     }
 
     async fn fetch_range(
-        downloader: &Downloader,
-        buckets: &[&str],
+        downloader: &Downloader<impl Backend<Config = S3RequestConfig>>,
+        replicas: &[&str],
         range: Range<u64>,
         object_size: Option<u64>,
-        config: &RequestConfig,
+        config: &S3RequestConfig,
     ) -> Result<DownloadOutput, DownloadError> {
-        let buckets =
-            BucketNameSet::new(buckets.iter().map(|name| BucketName::new(*name).unwrap())).unwrap();
+        let replicas =
+            ReplicaList::new(replicas.iter().map(|name| ReplicaName::new(*name).unwrap())).unwrap();
         downloader
             .download(
-                &buckets,
+                &replicas,
                 ObjectKey::new("object").unwrap(),
                 &range,
                 object_size,
@@ -768,23 +806,26 @@ mod tests {
             .await
     }
 
-    fn seed(downloader: &Downloader, bucket: &str, sample: Sample) {
+    fn seed(downloader: &S3Downloader, replica: &str, sample: Sample) {
         downloader
-            .bucketed_stats
-            .seed(&BucketName::new(bucket).unwrap(), sample);
+            .scheduler
+            .stats
+            .seed(&ReplicaName::new(replica).unwrap(), sample);
     }
 
-    fn seed_latency(downloader: &Downloader, bucket: &str, millis: u64) {
+    fn seed_latency(downloader: &Downloader<impl Backend>, replica: &str, millis: u64) {
         downloader
-            .bucketed_stats
-            .seed_latency(&BucketName::new(bucket).unwrap(), millis);
+            .scheduler
+            .stats
+            .seed_latency(&ReplicaName::new(replica).unwrap(), millis);
     }
 
-    fn record_outcome(downloader: &Downloader, bucket: &str, outcome: Outcome) {
+    fn record_outcome(downloader: &S3Downloader, replica: &str, outcome: Outcome) {
         downloader
-            .bucketed_stats
+            .scheduler
+            .stats
             .begin(
-                &BucketName::new(bucket).unwrap(),
+                &ReplicaName::new(replica).unwrap(),
                 None,
                 &RequestTimeline::default(),
                 4,
@@ -793,36 +834,36 @@ mod tests {
             .complete(outcome);
     }
 
-    fn model(downloader: &Downloader, bucket: &str) -> LatencyModel {
+    fn model(downloader: &S3Downloader, replica: &str) -> LatencyModel {
         downloader
-            .bucketed_stats
-            .model(&BucketName::new(bucket).unwrap())
+            .scheduler
+            .stats
+            .model(&ReplicaName::new(replica).unwrap())
     }
 
     /// The uncapped body tail for the 4-byte objects tests read.
-    fn object_body_tail(downloader: &Downloader, bucket: &str) -> Option<Duration> {
-        model(downloader, bucket).body.tail(4)
+    fn object_body_tail(downloader: &S3Downloader, replica: &str) -> Option<Duration> {
+        model(downloader, replica).body.tail(4)
     }
 
     /// The uncapped time to first byte for the 4-byte objects tests read.
-    fn object_first_byte_tail(downloader: &Downloader, bucket: &str) -> Option<Duration> {
-        model(downloader, bucket).first_byte.tail(4)
+    fn object_first_byte_tail(downloader: &S3Downloader, replica: &str) -> Option<Duration> {
+        model(downloader, replica).first_byte.tail(4)
     }
 
-    async fn metrics(downloader: &Downloader, bucket: &str) -> BucketMetrics {
+    async fn metrics(downloader: &Downloader<impl Backend>, replica: &str) -> ReplicaMetrics {
         advance(Duration::from_secs(1)).await;
         let mut found = None;
-        downloader.observe_bucket_metrics(|name, metrics| {
-            if &**name == bucket {
+        downloader.observe_replica_metrics(|name, metrics| {
+            if &**name == replica {
                 found = Some(metrics.clone());
             }
         });
-        found.expect("bucket observation")
+        found.expect("replica observation")
     }
 
     #[tokio::test]
     async fn rejects_mismatched_or_missing_response_ranges() {
-        let downloader = downloader([]);
         for header in [
             None,
             Some("bytes 1-10/100"),
@@ -833,9 +874,7 @@ mod tests {
             let output = GetObjectOutput::builder()
                 .set_content_range(header.map(str::to_owned))
                 .build();
-            let result = downloader
-                .read_response(&(0..10), output, &RequestTimeline::default())
-                .await;
+            let result = read_response(&(0..10), output, |_| {}).await;
             assert!(
                 matches!(result, Err(DownloadError::InvalidResponse(_))),
                 "{header:?}: {result:?}"
@@ -845,7 +884,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn rejects_short_bodies_and_stops_reading_excess_data() {
-        let downloader = downloader([]);
         let excess = stream::iter([Ok::<_, io::Error>(Frame::data(Bytes::from_static(
             b"01234567890",
         )))])
@@ -860,7 +898,7 @@ mod tests {
                 .build();
             let result = timeout(
                 Duration::from_millis(1),
-                downloader.read_response(&(0..10), output, &RequestTimeline::default()),
+                read_response(&(0..10), output, |_| {}),
             )
             .await
             .expect("excess data must be rejected without waiting for the rest of the body");
@@ -879,7 +917,7 @@ mod tests {
             .build();
         let result = timeout(
             Duration::from_millis(1),
-            downloader.read_response(&(0..4), output, &RequestTimeline::default()),
+            read_response(&(0..4), output, |_| {}),
         )
         .await
         .expect("oversized object must be rejected before reading the body");
@@ -895,8 +933,7 @@ mod tests {
             .content_range(format!("bytes 0-3/{MAX_OBJECT_SIZE}"))
             .body(ByteStream::from_static(b"data"))
             .build();
-        let piece = downloader
-            .read_response(&(0..4), at_limit, &RequestTimeline::default())
+        let piece = read_response(&(0..4), at_limit, |_| {})
             .await
             .expect("MAX_OBJECT_SIZE is supported");
         assert_eq!(piece.object_size, MAX_OBJECT_SIZE);
@@ -906,7 +943,7 @@ mod tests {
             &["primary"],
             0..4,
             Some(MAX_OBJECT_SIZE + 1),
-            &RequestConfig::default(),
+            &S3RequestConfig::default(),
         )
         .await;
         assert!(matches!(result, Err(DownloadError::ObjectTooLarge { .. })));
@@ -921,7 +958,7 @@ mod tests {
             .insert("content-range", "bytes */512");
         let error = aws_sdk_s3::error::SdkError::service_error(error, response);
         let error = map_get_object_error(
-            &BucketName::new("bucket").unwrap(),
+            &ReplicaName::new("bucket").unwrap(),
             &(1024..2048),
             Duration::ZERO,
             error,
@@ -947,19 +984,17 @@ mod tests {
             if let Some(size) = fallback_size {
                 script.range_error_sizes.lock().insert(2, size);
             }
-            let buckets = BucketNameSet::new(
-                ["primary", "peer", "fallback"]
-                    .into_iter()
-                    .map(|name| BucketName::new(name).unwrap()),
+            let replicas = ReplicaList::new(
+                ["primary", "peer", "fallback"].map(|name| ReplicaName::new(name).unwrap()),
             )
             .unwrap();
             let error = downloader
                 .download(
-                    &buckets,
+                    &replicas,
                     ObjectKey::new("object").unwrap(),
                     &(32..64),
                     None,
-                    &RequestConfig::default(),
+                    &S3RequestConfig::default(),
                 )
                 .await
                 .unwrap_err();
@@ -1020,7 +1055,7 @@ mod tests {
             script.service_errors.lock().insert(0, status);
             script.service_error_bodies.lock().insert(0, body);
             let result =
-                fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+                fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
             let error = result.as_ref().err();
             assert_eq!(
                 error.map(discriminant),
@@ -1046,8 +1081,8 @@ mod tests {
     }
 
     #[test]
-    fn sdk_and_connector_timeouts_preserve_bucket_and_duration() {
-        let bucket = BucketName::new("bucket").unwrap();
+    fn sdk_and_connector_timeouts_preserve_replica_and_duration() {
+        let replica = ReplicaName::new("bucket").unwrap();
         let elapsed = Duration::from_millis(10);
         for error in [
             aws_sdk_s3::error::SdkError::timeout_error(io::Error::from(io::ErrorKind::TimedOut)),
@@ -1055,11 +1090,11 @@ mod tests {
                 io::Error::from(io::ErrorKind::TimedOut),
             ))),
         ] {
-            let error = map_get_object_error(&bucket, &(0..4), elapsed, error);
+            let error = map_get_object_error(&replica, &(0..4), elapsed, error);
             assert!(matches!(
                 error,
-                DownloadError::Timeout { bucket: actual, timeout }
-                    if actual == bucket && timeout == elapsed
+                DownloadError::Timeout { replica: actual, timeout }
+                    if actual == replica && timeout == elapsed
             ));
         }
     }
@@ -1077,7 +1112,7 @@ mod tests {
                 &["bucket"],
                 range,
                 object_size,
-                &RequestConfig::default(),
+                &S3RequestConfig::default(),
             )
             .await;
             assert!(matches!(
@@ -1103,10 +1138,100 @@ mod tests {
                 ..DownloadLimits::default()
             };
             assert!(
-                Downloader::new(downloader.s3.clone(), limits, downloader.throughput.clone())
+                Downloader::new(downloader.backend.as_ref().clone(), limits, Arc::default())
                     .is_err(),
                 "{limits:?}"
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_reads_learn_when_to_hedge_and_cancel_the_loser() {
+        use super::{ObjectPiece, ReadRequest};
+
+        #[derive(Debug)]
+        struct Buffered {
+            resolutions: AtomicUsize,
+        }
+
+        impl Backend for Buffered {
+            type Config = Duration;
+            type Replica = usize;
+
+            fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+                self.resolutions.fetch_add(1, Ordering::Relaxed);
+                ["local", "peer"]
+                    .iter()
+                    .position(|&zone| zone == name.as_ref())
+            }
+
+            async fn read(
+                &self,
+                request: ReadRequest<'_, Self>,
+            ) -> Result<ObjectPiece, DownloadError> {
+                if request.is_hedge {
+                    assert_eq!(*request.replica, 1);
+                    if &**request.object == "conflict" {
+                        return Err(DownloadError::Conflict);
+                    }
+                } else {
+                    assert_eq!(*request.replica, 0);
+                    sleep(*request.config).await;
+                }
+                Ok(ObjectPiece {
+                    data: Bytes::from_static(b"data"),
+                    object_size: 4,
+                    mtime: 0,
+                })
+            }
+        }
+
+        for key in ["slow", "conflict"] {
+            let downloader = Downloader::new(
+                Buffered {
+                    resolutions: AtomicUsize::new(0),
+                },
+                DownloadLimits {
+                    max_inflight_requests: 2,
+                    ..DownloadLimits::default()
+                },
+                Arc::new(Mutex::new(SlidingThroughput::default())),
+            )
+            .unwrap();
+            let replicas = ReplicaList::new(
+                ["local", "peer", "local"].map(|name| ReplicaName::new(name).unwrap()),
+            )
+            .unwrap();
+            let read = async |key: &str, ms| {
+                downloader
+                    .download(
+                        &replicas,
+                        ObjectKey::new(key).unwrap(),
+                        &(0..4),
+                        None,
+                        &Duration::from_millis(ms),
+                    )
+                    .await
+            };
+            assert!(!read("warm", 10).await.unwrap().hedged);
+            let start = tokio::time::Instant::now();
+            let result = read(key, 1000).await;
+            assert_eq!(downloader.backend.resolutions.load(Ordering::Relaxed), 4);
+            assert_eq!(start.elapsed(), Duration::from_millis(10));
+            if key == "conflict" {
+                assert!(matches!(result, Err(DownloadError::Conflict)));
+            } else {
+                assert_eq!(
+                    result.unwrap().hedge,
+                    Some(Hedge {
+                        phase: HedgePhase::FirstByte,
+                        same_replica: false,
+                        won: true,
+                    })
+                );
+            }
+            let _first = downloader.admission().try_acquire(4).unwrap();
+            assert!(downloader.admission().try_acquire(4).is_some());
         }
     }
 
@@ -1163,7 +1288,7 @@ mod tests {
             let (output, admitted_during_peer) =
                 tokio::join!(fetch(&downloader, &["bucket"]), async {
                     sleep(Duration::from_millis(150)).await;
-                    downloader.admission.try_acquire(4).is_some()
+                    downloader.admission().try_acquire(4).is_some()
                 });
             assert!(output.hedged);
             assert_eq!(output.latency, Duration::from_millis(elapsed_ms));
@@ -1181,7 +1306,7 @@ mod tests {
         ]);
         script.service_errors.lock().extend([(1, 503), (2, 404)]);
         fetch(&downloader, &["bucket"]).await;
-        let result = fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+        let result = fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
         assert!(
             matches!(result, Err(DownloadError::NoSuchKey)),
             "{result:?}"
@@ -1194,7 +1319,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_body_failing_after_headers_is_retried_against_its_bucket() {
+    async fn a_body_failing_after_headers_is_retried_against_its_replica() {
         let (downloader, script) =
             scripted_downloader([("bucket", 5, 5, true), ("bucket", 5, 5, false)]);
         let output = fetch(&downloader, &["bucket"]).await;
@@ -1211,13 +1336,13 @@ mod tests {
                 scripted_downloader([("bucket", 5, 5, true), ("bucket", 5, 5, true)]);
             if funded {
                 for _ in 0..20 {
-                    downloader.attempt_budget.observe_success();
+                    downloader.budget().observe_success();
                 }
             } else {
                 spend_retry_budget(&downloader);
             }
             let result =
-                fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+                fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
             assert!(
                 matches!(result, Err(DownloadError::BodyStreaming(_))),
                 "{result:?}"
@@ -1240,14 +1365,14 @@ mod tests {
                 ..DownloadLimits::default()
             })
             .unwrap();
-        let config = RequestConfig::default();
+        let config = S3RequestConfig::default();
         let start = tokio::time::Instant::now();
         let (result, _queued) = tokio::join!(
             fetch_with_config(&downloader, &["bucket"], &config),
             async {
                 sleep(Duration::from_millis(1)).await;
                 downloader
-                    .admission
+                    .admission()
                     .acquire(4, start + Duration::from_secs(60), Duration::from_secs(60))
                     .await
                     .unwrap()
@@ -1259,27 +1384,88 @@ mod tests {
         );
         assert_eq!(start.elapsed(), Duration::from_millis(10));
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
-        assert!(downloader.attempt_budget.try_retry().is_some());
+        assert!(downloader.budget().try_retry().is_some());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stall_shared_by_a_same_bucket_hedge_counts_once() {
+    async fn a_stall_shared_by_a_same_replica_hedge_counts_once() {
         let (downloader, script) =
             scripted_downloader([("bucket", 1_000, 0, false), ("bucket", 1_000, 0, false)]);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(200),
+                replica_timeout: Duration::from_millis(200),
                 ..DownloadLimits::default()
             })
             .unwrap();
         seed_latency(&downloader, "bucket", 10);
-        let result = fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+        let result = fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
         assert!(
             matches!(result, Err(DownloadError::Timeout { .. })),
             "{result:?}"
         );
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert_eq!(metrics(&downloader, "bucket").await.consecutive_failures, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backend_timeouts_share_only_the_replica_deadline_failure() {
+        use super::{ObjectPiece, ReadRequest};
+
+        #[derive(Debug)]
+        struct TimedOut(Arc<AtomicUsize>);
+
+        impl Backend for TimedOut {
+            type Config = S3RequestConfig;
+            type Replica = ();
+
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+                Some(())
+            }
+
+            async fn read(
+                &self,
+                request: ReadRequest<'_, Self>,
+            ) -> Result<ObjectPiece, DownloadError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let start = tokio::time::Instant::now();
+                let deadline = request
+                    .config
+                    .operation_timeout
+                    .map_or(request.deadline, |timeout| {
+                        request.deadline.min(start + timeout)
+                    });
+                tokio::time::sleep_until(deadline).await;
+                Err(DownloadError::Timeout {
+                    replica: request.replica_name.clone(),
+                    timeout: start.elapsed(),
+                })
+            }
+        }
+
+        for (operation_timeout, failures) in [(None, 1), (Some(Duration::from_millis(35)), 2)] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let downloader = Downloader::new(
+                TimedOut(attempts.clone()),
+                DownloadLimits {
+                    replica_timeout: Duration::from_millis(100),
+                    ..DownloadLimits::default()
+                },
+                Arc::default(),
+            )
+            .unwrap();
+            seed_latency(&downloader, "bucket", 10);
+            let config = S3RequestConfig {
+                operation_timeout,
+                ..S3RequestConfig::default()
+            };
+            let result = fetch_with_config(&downloader, &["bucket"], &config).await;
+            assert!(matches!(result, Err(DownloadError::Timeout { .. })));
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                metrics(&downloader, "bucket").await.consecutive_failures,
+                failures
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1297,7 +1483,7 @@ mod tests {
                 &["local"],
                 0..16 * MIB,
                 object_size,
-                &RequestConfig::default(),
+                &S3RequestConfig::default(),
             )
             .await
         };
@@ -1316,7 +1502,7 @@ mod tests {
             &["local"],
             0..16 * MIB,
             Some(2),
-            &RequestConfig::default(),
+            &S3RequestConfig::default(),
         )
         .await
         .unwrap();
@@ -1342,7 +1528,7 @@ mod tests {
                 ..DownloadLimits::default()
             })
             .unwrap();
-        for (bucket, count, first_byte_ms, body_bytes, body_ms) in [
+        for (replica, count, first_byte_ms, body_bytes, body_ms) in [
             ("local", 5, 10, 4, 1),
             ("local", 3, 10, page, 400),
             ("peer", 1, 45, 4, 5),
@@ -1350,7 +1536,7 @@ mod tests {
             for _ in 0..count {
                 seed(
                     &downloader,
-                    bucket,
+                    replica,
                     Sample {
                         requested_bytes: page,
                         first_byte: Duration::from_millis(first_byte_ms),
@@ -1360,13 +1546,13 @@ mod tests {
                 );
             }
         }
-        let read = async |buckets: &[&str]| {
+        let read = async |replicas: &[&str]| {
             fetch_range(
                 &downloader,
-                buckets,
+                replicas,
                 0..page,
                 None,
-                &RequestConfig::default(),
+                &S3RequestConfig::default(),
             )
             .await
             .unwrap()
@@ -1380,7 +1566,7 @@ mod tests {
                 read(&["local", "peer"]).await
             }
         );
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.used_replica_idx, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1389,13 +1575,13 @@ mod tests {
             scripted_downloader([("bucket", 1, 92, true), ("bucket", 300, 0, false)]);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(200),
+                replica_timeout: Duration::from_millis(200),
                 ..DownloadLimits::default()
             })
             .unwrap();
         seed(&downloader, "bucket", Sample::from_millis(10, 4, 90));
         let start = tokio::time::Instant::now();
-        let result = fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+        let result = fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
         assert!(
             matches!(result, Err(DownloadError::BodyStreaming(_))),
             "{result:?}"
@@ -1413,27 +1599,21 @@ mod tests {
         {
             let downloader = downloader([]);
             seed_latency(&downloader, "bucket", 30);
-            let bucket = BucketName::new("bucket").unwrap();
-            let object = ObjectKey::new("object").unwrap();
+            let replica = ReplicaName::new("bucket").unwrap();
             let timeline = RequestTimeline::default();
-            let result = super::BucketOperation {
-                downloader: &downloader,
-                request: super::PieceRequest {
-                    bucket: &bucket,
-                    object: &object,
-                    range: &(0..4),
-                    bytes: 4,
-                    config: &RequestConfig::default(),
-                },
+            let result = super::ReplicaOperation {
+                scheduler: &downloader.scheduler,
+                replica: &replica,
+                bytes: 4,
                 model: model(&downloader, "bucket"),
                 timeline: &timeline,
-                deadline: &BucketDeadline::new(
+                deadline: &ReplicaDeadline::new(
                     tokio::time::Instant::now() + Duration::from_millis(budget_ms),
                 ),
                 unmeasured: Duration::from_millis(20),
                 probe: None,
             }
-            .execute(None, async || {
+            .execute(None, async |_| {
                 timeline.start();
                 sleep(Duration::from_millis(10)).await;
                 if headers {
@@ -1463,9 +1643,9 @@ mod tests {
         ]);
         fetch(&downloader, &["bucket"]).await;
         spend_retry_budget(&downloader);
-        let config = RequestConfig {
+        let config = S3RequestConfig {
             operation_timeout: Some(Duration::from_millis(50)),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
         let result = fetch_with_config(&downloader, &["bucket"], &config).await;
         assert!(
@@ -1478,12 +1658,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_retry_past_its_buckets_deadline_spends_no_retry_credit() {
+    async fn a_retry_past_its_replicas_deadline_spends_no_retry_credit() {
         let (downloader, script) =
             scripted_downloader([("local", 5, 5, true), ("peer", 1_000, 0, false)]);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(100),
+                replica_timeout: Duration::from_millis(100),
                 download_timeout: Duration::from_secs(1),
                 ..DownloadLimits::default()
             })
@@ -1491,21 +1671,21 @@ mod tests {
         seed_latency(&downloader, "local", 2);
         let start = tokio::time::Instant::now();
         let result =
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(
             matches!(result, Err(DownloadError::BodyStreaming(_))),
             "{result:?}"
         );
         assert_eq!(start.elapsed(), Duration::from_millis(102));
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
-        assert!(downloader.attempt_budget.try_retry().is_some());
+        assert!(downloader.budget().try_retry().is_some());
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
 
-    /// An unmeasured body needs half the bucket's share of the download timeout.
+    /// An unmeasured body needs half the replica's share of the download timeout.
     #[tokio::test(start_paused = true)]
-    async fn a_body_retry_shares_its_buckets_deadline() {
-        for (bucket_timeout_ms, elapsed_ms, requests) in [(100, 86, 2), (400, 401, 3)] {
+    async fn a_body_retry_shares_its_replicas_deadline() {
+        for (replica_timeout_ms, elapsed_ms, requests) in [(100, 86, 2), (400, 401, 3)] {
             let (downloader, script) = scripted_downloader([
                 ("local", 1, 0, false),
                 ("peer", 5, 80, true),
@@ -1514,14 +1694,15 @@ mod tests {
             script.service_errors.lock().insert(0, 404);
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
-                    bucket_timeout: Duration::from_millis(bucket_timeout_ms),
+                    replica_timeout: Duration::from_millis(replica_timeout_ms),
                     download_timeout: Duration::from_secs(1),
                     ..DownloadLimits::default()
                 })
                 .unwrap();
             let start = tokio::time::Instant::now();
             let result =
-                fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+                fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default())
+                    .await;
             assert!(
                 matches!(result, Err(DownloadError::BodyStreaming(_))),
                 "{result:?}"
@@ -1530,16 +1711,16 @@ mod tests {
             assert_eq!(script.requests.load(Ordering::SeqCst), requests);
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
             assert_eq!(
-                downloader.attempt_budget.try_retry().is_some(),
+                downloader.budget().try_retry().is_some(),
                 requests == 2,
-                "{bucket_timeout_ms}ms"
+                "{replica_timeout_ms}ms"
             );
         }
     }
 
     /// Both bodies fail, but only the peer has enough time left for another request.
     #[tokio::test(start_paused = true)]
-    async fn a_body_retry_goes_to_a_failed_bucket_with_time_left() {
+    async fn a_body_retry_goes_to_a_failed_replica_with_time_left() {
         let (downloader, script) = scripted_downloader([
             ("local", 10, 440, true),
             ("peer", 10, 100, true),
@@ -1547,22 +1728,22 @@ mod tests {
         ]);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(500),
+                replica_timeout: Duration::from_millis(500),
                 ..DownloadLimits::default()
             })
             .unwrap();
-        for bucket in ["local", "peer"] {
-            seed(&downloader, bucket, Sample::from_millis(20, 4, 80));
+        for replica in ["local", "peer"] {
+            seed(&downloader, replica, Sample::from_millis(20, 4, 80));
         }
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.latency, Duration::from_millis(480));
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
 
     /// The local primary's body hedge is due at 59ms, after a rescue gave the peer a copy at 58ms.
-    fn hedge_after_rescue(responses: [ResponseStep; 3]) -> (Downloader, Arc<ScriptState>) {
+    fn hedge_after_rescue(responses: [ResponseStep; 3]) -> (S3Downloader, Arc<ScriptState>) {
         let (downloader, script) = scripted_downloader(responses);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
@@ -1593,7 +1774,7 @@ mod tests {
             record_outcome(&downloader, "peer", Outcome::Failure);
         }
         let result =
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(
             matches!(result, Err(DownloadError::Timeout { .. })),
             "{result:?}"
@@ -1603,7 +1784,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_same_bucket_miss_ends_the_read_once_no_other_bucket_can_serve_it() {
+    async fn a_same_replica_miss_ends_the_read_once_no_other_replica_can_serve_it() {
         let (downloader, script) = hedge_after_rescue([
             ("local", 29, 1_000, false),
             ("peer", 1, 0, false),
@@ -1612,7 +1793,7 @@ mod tests {
         script.service_errors.lock().extend([(1, 404), (2, 404)]);
         let start = tokio::time::Instant::now();
         let result =
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(
             matches!(result, Err(DownloadError::NoSuchKey)),
             "{result:?}"
@@ -1623,7 +1804,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn settling_a_bucket_releases_capacity_for_another_replicas_rescue() {
+    async fn settling_a_replica_releases_capacity_for_another_replicas_rescue() {
         for (status, failed_copy) in [(404, 0), (404, 1), (416, 0), (416, 1)] {
             let (downloader, script) = scripted_downloader([
                 ("local", if failed_copy == 0 { 20 } else { 1000 }, 0, false),
@@ -1639,14 +1820,14 @@ mod tests {
                     ..DownloadLimits::default()
                 })
                 .unwrap();
-            for (bucket, millis) in [("local", 10), ("peer", 20), ("third", 30)] {
-                seed_latency(&downloader, bucket, millis);
+            for (replica, millis) in [("local", 10), ("peer", 20), ("third", 30)] {
+                seed_latency(&downloader, replica, millis);
             }
-            for bucket in ["peer", "third"] {
-                record_outcome(&downloader, bucket, Outcome::Overload);
+            for replica in ["peer", "third"] {
+                record_outcome(&downloader, replica, Outcome::Overload);
             }
             let output = fetch(&downloader, &["local", "peer", "third"]).await;
-            assert_eq!(output.used_bucket_idx, 2);
+            assert_eq!(output.used_replica_idx, 2);
             assert!(output.latency < Duration::from_millis(300));
             assert_eq!(script.requests.load(Ordering::SeqCst), 4);
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -1670,7 +1851,7 @@ mod tests {
                 output.hedge,
                 Some(Hedge {
                     phase: HedgePhase::Body,
-                    same_bucket: true,
+                    same_replica: true,
                     won: false,
                 })
             );
@@ -1693,31 +1874,31 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn header_stalls_count_once_they_outlast_the_complete_request_tail() {
-        for (bucket_timeout_ms, counts) in [(300, false), (500, true)] {
+        for (replica_timeout_ms, counts) in [(300, false), (500, true)] {
             let (downloader, script) = scripted_downloader([("bucket", 1_000, 0, false)]);
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
-                    bucket_timeout: Duration::from_millis(bucket_timeout_ms),
+                    replica_timeout: Duration::from_millis(replica_timeout_ms),
                     hedge_budget_percent: 0,
                     ..DownloadLimits::default()
                 })
                 .unwrap();
             seed(&downloader, "bucket", Sample::from_millis(5, 4 * MIB, 400));
             assert!(matches!(
-                fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await,
+                fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await,
                 Err(DownloadError::Timeout { .. })
             ));
             assert_eq!(
                 metrics(&downloader, "bucket").await.deprioritized,
                 counts,
-                "{bucket_timeout_ms}ms"
+                "{replica_timeout_ms}ms"
             );
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn either_peer_recovers_a_body_failure_that_still_counts_against_the_bucket() {
+    async fn either_peer_recovers_a_body_failure_that_still_counts_against_the_replica() {
         for (primary, hedge, elapsed_ms) in [
             (("bucket", 10, 100, true), ("bucket", 10, 20, false), 130),
             (("bucket", 10, 190, false), ("bucket", 5, 10, true), 200),
@@ -1732,7 +1913,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fallback_accounts_for_both_buckets_without_double_counting_failure() {
+    async fn fallback_accounts_for_both_replicas_without_double_counting_failure() {
         let downloader = downloader([
             ("primary", 10, 90, false),
             ("primary", 10, 100, true),
@@ -1740,8 +1921,8 @@ mod tests {
         ]);
         fetch(&downloader, &["primary"]).await;
         let output = fetch(&downloader, &["primary", "fallback"]).await;
-        assert_eq!(output.used_bucket_idx, 1);
-        assert!(output.hedged, "the failed first bucket started a hedge");
+        assert_eq!(output.used_replica_idx, 1);
+        assert!(output.hedged, "the failed first replica started a hedge");
         assert_eq!(output.latency, Duration::from_millis(130));
         let primary = metrics(&downloader, "primary").await;
         assert_eq!(primary.consecutive_failures, 1);
@@ -1756,28 +1937,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn download_deadline_caps_single_bucket_and_fallback() {
-        for buckets in [&["primary"][..], &["primary", "fallback"][..]] {
+    async fn download_deadline_caps_single_replica_and_fallback() {
+        for replicas in [&["primary"][..], &["primary", "fallback"][..]] {
             let (downloader, script) =
-                scripted_downloader(buckets.iter().map(|bucket| (*bucket, 10, 1_000, false)));
+                scripted_downloader(replicas.iter().map(|replica| (*replica, 10, 1_000, false)));
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
-                    bucket_timeout: Duration::from_millis(500),
+                    replica_timeout: Duration::from_millis(500),
                     download_timeout: Duration::from_millis(300),
                     ..DownloadLimits::default()
                 })
                 .unwrap();
             let start = tokio::time::Instant::now();
-            let error = fetch_with_config(&downloader, buckets, &RequestConfig::default())
+            let error = fetch_with_config(&downloader, replicas, &S3RequestConfig::default())
                 .await
                 .unwrap_err();
             assert!(matches!(error, DownloadError::Timeout { .. }));
             assert_eq!(start.elapsed(), Duration::from_millis(300));
-            assert_eq!(script.requests.load(Ordering::SeqCst), buckets.len());
+            assert_eq!(script.requests.load(Ordering::SeqCst), replicas.len());
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
-            for bucket in buckets {
-                assert_eq!(metrics(&downloader, bucket).await.consecutive_failures, 1);
-                let model = model(&downloader, bucket);
+            for replica in replicas {
+                assert_eq!(metrics(&downloader, replica).await.consecutive_failures, 1);
+                let model = model(&downloader, replica);
                 assert!(model.request.tail(4).is_none());
                 assert_eq!(model.first_byte.tail(4), Some(Duration::from_millis(10)));
             }
@@ -1785,7 +1966,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn bucket_deadline_includes_sdk_retries_and_backoff() {
+    async fn replica_deadline_includes_sdk_retries_and_backoff() {
         let (downloader, script) =
             scripted_downloader(std::iter::repeat_n(("bucket", 40, 0, false), 5));
         script
@@ -1794,15 +1975,15 @@ mod tests {
             .extend((0..5).map(|index| (index, 503)));
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(50),
+                replica_timeout: Duration::from_millis(50),
                 ..DownloadLimits::default()
             })
             .unwrap();
-        let config = RequestConfig {
+        let config = S3RequestConfig {
             max_attempts: Some(5),
             initial_backoff: Some(Duration::from_secs(1)),
             max_backoff: Some(Duration::from_secs(1)),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
         let start = tokio::time::Instant::now();
         let error = fetch_with_config(&downloader, &["bucket"], &config)
@@ -1816,17 +1997,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cold_bucket_headers_are_bounded_without_hedging() {
+    async fn cold_replica_headers_are_bounded_without_hedging() {
         let (downloader, script) = scripted_downloader([("bucket", 1_000, 10, false)]);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(50),
+                replica_timeout: Duration::from_millis(50),
                 ..DownloadLimits::default()
             })
             .unwrap();
         let start = tokio::time::Instant::now();
         assert!(matches!(
-            fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await,
+            fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await,
             Err(DownloadError::Timeout { .. })
         ));
         assert_eq!(start.elapsed(), Duration::from_millis(50));
@@ -1835,10 +2016,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn same_bucket_hedges_need_the_request_tail_before_the_bucket_deadline() {
-        // Timer rounding reaches the bucket deadline. A later deadline must also leave
+    async fn same_replica_hedges_need_the_request_tail_before_the_replica_deadline() {
+        // Timer rounding reaches the replica deadline. A later deadline must also leave
         // time for a fresh request.
-        for (body_tail_us, body_ms, bucket_timeout_ms, requests) in [
+        for (body_tail_us, body_ms, replica_timeout_ms, requests) in [
             (90_000, 90, 100, 1),
             (90_000, 400, 100, 1),
             (89_500, 90, 100, 1),
@@ -1850,7 +2031,7 @@ mod tests {
             let (downloader, script) = scripted_downloader(responses.into_iter().take(requests));
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
-                    bucket_timeout: Duration::from_millis(bucket_timeout_ms),
+                    replica_timeout: Duration::from_millis(replica_timeout_ms),
                     ..DownloadLimits::default()
                 })
                 .unwrap();
@@ -1865,7 +2046,7 @@ mod tests {
                 },
             );
             let result =
-                fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+                fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
             if body_ms == 90 {
                 assert_eq!(result.unwrap().latency, Duration::from_millis(100));
             } else if requests == 1 {
@@ -1892,15 +2073,15 @@ mod tests {
                     .unwrap();
                 seed_latency(&downloader, "local", 50);
                 let duration = Some(Duration::from_millis(timeout_ms));
-                let config = RequestConfig {
+                let config = S3RequestConfig {
                     operation_timeout: if attempt_timeout { None } else { duration },
                     operation_attempt_timeout: if attempt_timeout { duration } else { None },
-                    ..RequestConfig::default()
+                    ..S3RequestConfig::default()
                 };
                 let output = fetch_with_config(&downloader, &["local", "peer"], &config)
                     .await
                     .unwrap();
-                assert_eq!(output.used_bucket_idx, 1);
+                assert_eq!(output.used_replica_idx, 1);
                 assert_eq!(output.latency, Duration::from_millis(timeout_ms + 2));
                 assert_eq!(
                     metrics(&downloader, "local").await.deprioritized,
@@ -1923,9 +2104,9 @@ mod tests {
             let output = fetch_with_config(
                 &downloader,
                 &["local"],
-                &RequestConfig {
+                &S3RequestConfig {
                     operation_timeout: Some(Duration::from_millis(10)),
-                    ..RequestConfig::default()
+                    ..S3RequestConfig::default()
                 },
             )
             .await
@@ -1943,18 +2124,18 @@ mod tests {
             .chain(std::iter::repeat_n(("bucket", 10, 490, false), 101));
         let (downloader, script) = scripted_downloader(responses);
         fetch(&downloader, &["bucket"]).await;
-        let buckets = BucketNameSet::from(BucketName::new("bucket").unwrap());
+        let replicas = ReplicaList::from(ReplicaName::new("bucket").unwrap());
         let requests = (0..100).map(|index| {
             let downloader = downloader.clone();
-            let buckets = &buckets;
+            let replicas = &replicas;
             async move {
                 downloader
                     .download(
-                        buckets,
+                        replicas,
                         ObjectKey::new(format!("object-{index}")).unwrap(),
                         &(0..4),
                         None,
-                        &RequestConfig::default(),
+                        &S3RequestConfig::default(),
                     )
                     .await
                     .unwrap()
@@ -1979,10 +2160,10 @@ mod tests {
             ("fallback", 10, 10, false),
         ]);
         fetch(&downloader, &["primary"]).await;
-        spend_hedge_credit(&downloader, &BucketName::new("primary").unwrap());
+        spend_hedge_credit(&downloader, &ReplicaName::new("primary").unwrap());
         let output = fetch(&downloader, &["primary", "fallback"]).await;
         assert!(!output.hedged);
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.latency, Duration::from_millis(140));
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(
@@ -2008,8 +2189,8 @@ mod tests {
             })
             .unwrap();
         let _occupied = downloader
-            .attempt_budget
-            .try_hedge(&BucketName::new("bucket").unwrap())
+            .budget()
+            .try_hedge(&ReplicaName::new("bucket").unwrap())
             .unwrap();
         fetch(&downloader, &["bucket"]).await;
         assert!(
@@ -2018,9 +2199,9 @@ mod tests {
                 .is_err()
         );
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
-        let bucket_metrics = metrics(&downloader, "bucket").await;
-        assert_eq!(bucket_metrics.consecutive_failures, 0);
-        assert!(bucket_metrics.error_rate.abs() < f64::EPSILON);
+        let replica_metrics = metrics(&downloader, "bucket").await;
+        assert_eq!(replica_metrics.consecutive_failures, 0);
+        assert!(replica_metrics.error_rate.abs() < f64::EPSILON);
         assert!(!fetch(&downloader, &["bucket"]).await.hedged);
         let output = fetch(&downloader, &["bucket"]).await;
         assert!(output.hedged);
@@ -2038,7 +2219,7 @@ mod tests {
             ]);
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
-                    bucket_timeout: Duration::from_millis(100),
+                    replica_timeout: Duration::from_millis(100),
                     hedge_budget_percent: if fail_body { 0 } else { 5 },
                     ..DownloadLimits::default()
                 })
@@ -2056,13 +2237,13 @@ mod tests {
     async fn small_announced_bodies_can_time_out_after_large_reads() {
         let downloader = downloader([("bucket", 5, 1000, false)])
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(100),
+                replica_timeout: Duration::from_millis(100),
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             })
             .unwrap();
         seed(&downloader, "bucket", Sample::from_millis(5, 16 * MIB, 200));
-        let result = fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+        let result = fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
         assert!(matches!(result, Err(DownloadError::Timeout { .. })));
         assert_eq!(metrics(&downloader, "bucket").await.consecutive_failures, 1);
     }
@@ -2076,11 +2257,11 @@ mod tests {
         ]);
         script.service_errors.lock().extend([(0, 503), (2, 503)]);
         seed_latency(&downloader, "bucket", 100);
-        let config = RequestConfig {
+        let config = S3RequestConfig {
             max_attempts: Some(3),
             initial_backoff: Some(Duration::from_millis(1)),
             max_backoff: Some(Duration::from_millis(1)),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
         let output = fetch_with_config(&downloader, &["bucket"], &config)
             .await
@@ -2107,7 +2288,7 @@ mod tests {
             })
             .unwrap();
         let output = fetch(&downloader, &["local", "peer", "third"]).await;
-        assert_eq!(output.used_bucket_idx, 2);
+        assert_eq!(output.used_replica_idx, 2);
         assert_eq!(output.latency, Duration::from_millis(10));
         assert!(!output.hedged);
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
@@ -2123,22 +2304,22 @@ mod tests {
         ]);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(500),
+                replica_timeout: Duration::from_millis(500),
                 download_timeout: Duration::from_millis(500),
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             })
             .unwrap();
-        for (bucket, millis) in [("local", 10), ("peer", 60), ("third", 150)] {
-            seed_latency(&downloader, bucket, millis);
+        for (replica, millis) in [("local", 10), ("peer", 60), ("third", 150)] {
+            seed_latency(&downloader, replica, millis);
         }
         let output = fetch(&downloader, &["local", "peer", "third"]).await;
-        assert_eq!(output.used_bucket_idx, 2);
+        assert_eq!(output.used_replica_idx, 2);
         assert!(output.latency < Duration::from_millis(500));
         assert!(output.hedged);
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
-        assert!(downloader.admission.try_acquire(4).is_some());
+        assert!(downloader.admission().try_acquire(4).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2156,15 +2337,15 @@ mod tests {
                     ..DownloadLimits::default()
                 })
                 .unwrap();
-            for (bucket, latency) in [("local", 250), ("peer", 300), ("third", 300)] {
-                seed_latency(&downloader, bucket, latency);
+            for (replica, latency) in [("local", 250), ("peer", 300), ("third", 300)] {
+                seed_latency(&downloader, replica, latency);
             }
             let output = fetch(&downloader, &["local", "peer", "third"]).await;
             if primary_body_ms == 250 {
-                assert_eq!(output.used_bucket_idx, 0);
+                assert_eq!(output.used_replica_idx, 0);
                 assert_eq!(output.latency, Duration::from_millis(250));
             } else {
-                assert_ne!(output.used_bucket_idx, 0);
+                assert_ne!(output.used_replica_idx, 0);
                 assert!(output.latency < Duration::from_millis(400));
             }
             assert!(output.hedged);
@@ -2188,8 +2369,8 @@ mod tests {
         record_outcome(&downloader, "local", Outcome::Failure);
         advance(Duration::from_secs(37)).await;
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.primary_bucket_idx, 0);
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.primary_replica_idx, 0);
+        assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.latency, Duration::from_millis(15));
         assert!(metrics(&downloader, "local").await.deprioritized);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -2205,14 +2386,14 @@ mod tests {
                 ..DownloadLimits::default()
             })
             .unwrap();
-        for (bucket, millis) in [("local", 10), ("peer", 60), ("third", 150)] {
-            seed_latency(&downloader, bucket, millis);
+        for (replica, millis) in [("local", 10), ("peer", 60), ("third", 150)] {
+            seed_latency(&downloader, replica, millis);
         }
-        for bucket in ["local", "peer"] {
-            record_outcome(&downloader, bucket, Outcome::Failure);
+        for replica in ["local", "peer"] {
+            record_outcome(&downloader, replica, Outcome::Failure);
         }
         let output = fetch(&downloader, &["local", "peer", "third"]).await;
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
     }
 
@@ -2223,11 +2404,11 @@ mod tests {
             ("peer", 0, 1, true),
             ("third", 0, 50, false),
         ]);
-        for (bucket, millis) in [("local", 10), ("peer", 20), ("third", 30)] {
-            seed_latency(&downloader, bucket, millis);
+        for (replica, millis) in [("local", 10), ("peer", 20), ("third", 30)] {
+            seed_latency(&downloader, replica, millis);
         }
         let output = fetch(&downloader, &["local", "peer", "third"]).await;
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert_eq!(output.latency, Duration::from_millis(40));
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert!(metrics(&downloader, "peer").await.deprioritized);
@@ -2255,7 +2436,7 @@ mod tests {
         seed(&downloader, "local", Sample::from_millis(10, 4, 40));
         seed_latency(&downloader, "peer", 60);
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert!(output.hedged);
         assert_eq!(output.latency, Duration::from_millis(50));
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
@@ -2276,7 +2457,7 @@ mod tests {
         seed_latency(&downloader, "local", 99);
         seed_latency(&downloader, "peer", 100);
         assert!(
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default())
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default())
                 .await
                 .is_err()
         );
@@ -2295,25 +2476,20 @@ mod tests {
                 ..DownloadLimits::default()
             })
             .unwrap();
-        let permit = downloader.admission.try_acquire(4).unwrap();
-        let result = fetch_with_config(&downloader, &["local"], &RequestConfig::default()).await;
+        let permit = downloader.admission().try_acquire(4).unwrap();
+        let result = fetch_with_config(&downloader, &["local"], &S3RequestConfig::default()).await;
         assert!(matches!(result, Err(DownloadError::AdmissionTimeout)));
-        let result = super::BucketOperation {
-            downloader: &downloader,
-            request: super::PieceRequest {
-                bucket: &BucketName::new("local").unwrap(),
-                object: &ObjectKey::new("object").unwrap(),
-                range: &(0..4),
-                bytes: 4,
-                config: &RequestConfig::default(),
-            },
+        let result = super::ReplicaOperation {
+            scheduler: &downloader.scheduler,
+            replica: &ReplicaName::new("local").unwrap(),
+            bytes: 4,
             model: model(&downloader, "local"),
             timeline: &RequestTimeline::default(),
-            deadline: &BucketDeadline::new(tokio::time::Instant::now()),
+            deadline: &ReplicaDeadline::new(tokio::time::Instant::now()),
             unmeasured: Duration::from_millis(5),
             probe: None,
         }
-        .execute(Some(permit), async || Ok(()))
+        .execute(Some(permit), async |_| Ok(()))
         .await;
         assert!(matches!(result, Err(DownloadError::Timeout { .. })));
         assert_eq!(script.requests.load(Ordering::SeqCst), 0);
@@ -2321,7 +2497,7 @@ mod tests {
         assert!(!local.deprioritized);
         assert_eq!(local.consecutive_failures, 0);
         assert!(local.error_rate.abs() < f64::EPSILON);
-        assert!(downloader.admission.try_acquire(4).is_some());
+        assert!(downloader.admission().try_acquire(4).is_some());
     }
     #[tokio::test(start_paused = true)]
     async fn widespread_overload_limits_extra_attempts_but_keeps_initial_reads() {
@@ -2334,15 +2510,15 @@ mod tests {
             .service_errors
             .lock()
             .extend((0..3).map(|index| (index, 503)));
-        for bucket in ["local", "peer", "third"] {
-            record_outcome(&downloader, bucket, Outcome::Overload);
+        for replica in ["local", "peer", "third"] {
+            record_outcome(&downloader, replica, Outcome::Overload);
         }
         for _ in 0..2 {
             assert!(matches!(
                 fetch_with_config(
                     &downloader,
                     &["local", "peer", "third"],
-                    &RequestConfig::default()
+                    &S3RequestConfig::default()
                 )
                 .await,
                 Err(DownloadError::Overloaded(_))
@@ -2359,16 +2535,16 @@ mod tests {
         seed_latency(&downloader, "local", 10);
         seed_latency(&downloader, "peer", 20);
         script.service_errors.lock().insert(1, 503);
-        let config = RequestConfig {
+        let config = S3RequestConfig {
             max_attempts: Some(3),
             initial_backoff: Some(Duration::from_millis(1)),
             max_backoff: Some(Duration::from_millis(1)),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
         let output = fetch_with_config(&downloader, &["local", "peer"], &config)
             .await
             .unwrap();
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert!(output.hedged);
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -2388,8 +2564,8 @@ mod tests {
         record_outcome(&downloader, "local", Outcome::Failure);
         advance(Duration::from_secs(37)).await;
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.primary_bucket_idx, 1);
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.primary_replica_idx, 1);
+        assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.latency, Duration::from_millis(5));
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
     }
@@ -2411,16 +2587,18 @@ mod tests {
         record_outcome(&downloader, "local", Outcome::Failure);
         advance(Duration::from_secs(37)).await;
 
-        let occupied = downloader.admission.try_acquire(4).unwrap();
+        let occupied = downloader.admission().try_acquire(4).unwrap();
         assert_eq!(
-            fetch(&downloader, &["local", "peer"]).await.used_bucket_idx,
+            fetch(&downloader, &["local", "peer"])
+                .await
+                .used_replica_idx,
             1
         );
         drop(occupied);
 
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.primary_bucket_idx, 0);
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.primary_replica_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert_eq!(output.latency, Duration::from_millis(3));
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -2440,7 +2618,7 @@ mod tests {
         seed_latency(&downloader, "local", 10);
         seed_latency(&downloader, "peer", 20);
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert!(!output.hedged);
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -2452,7 +2630,7 @@ mod tests {
         let downloader = downloader
             .with_test_limits(DownloadLimits {
                 download_timeout: Duration::from_millis(500),
-                bucket_timeout: Duration::from_millis(500),
+                replica_timeout: Duration::from_millis(500),
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             })
@@ -2461,18 +2639,18 @@ mod tests {
         seed_latency(&downloader, "peer", 150);
         record_outcome(&downloader, "peer", Outcome::Failure);
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.used_replica_idx, 1);
         assert!(output.latency < Duration::from_millis(500));
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn malformed_response_falls_back_and_deprioritizes_its_bucket() {
+    async fn malformed_response_falls_back_and_deprioritizes_its_replica() {
         let (downloader, script) =
             scripted_downloader([("local", 1, 2, false), ("peer", 1, 2, false)]);
         script.service_errors.lock().insert(0, 206);
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.used_replica_idx, 1);
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert!(metrics(&downloader, "local").await.deprioritized);
     }
@@ -2488,7 +2666,8 @@ mod tests {
                 .lock()
                 .extend(missing.iter().map(|index| (*index, 404)));
             let result =
-                fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+                fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default())
+                    .await;
             if missing.len() == 2 {
                 assert!(matches!(result, Err(DownloadError::NoSuchKey)));
             } else {
@@ -2513,12 +2692,12 @@ mod tests {
             .service_errors
             .lock()
             .extend((0..3).map(|index| (index, 404)));
-        for bucket in ["local", "peer"] {
-            record_outcome(&downloader, bucket, Outcome::Overload);
+        for replica in ["local", "peer"] {
+            record_outcome(&downloader, replica, Outcome::Overload);
         }
-        downloader.attempt_budget.try_retry().unwrap().start();
+        downloader.budget().try_retry().unwrap().start();
         let result =
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(
             matches!(result, Err(DownloadError::Overloaded(_))),
             "{result:?}"
@@ -2527,7 +2706,7 @@ mod tests {
 
         advance(Duration::from_secs(1)).await;
         let result =
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(matches!(result, Err(DownloadError::NoSuchKey)));
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -2540,21 +2719,21 @@ mod tests {
         let downloader = downloader
             .with_test_limits(DownloadLimits {
                 download_timeout,
-                bucket_timeout: download_timeout,
+                replica_timeout: download_timeout,
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             })
             .unwrap();
-        for bucket in ["local", "peer"] {
-            record_outcome(&downloader, bucket, Outcome::Overload);
+        for replica in ["local", "peer"] {
+            record_outcome(&downloader, replica, Outcome::Overload);
         }
-        downloader.attempt_budget.try_retry().unwrap().start();
+        downloader.budget().try_retry().unwrap().start();
         let start = tokio::time::Instant::now();
         let result =
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(
-            matches!(result, Err(DownloadError::Timeout { ref bucket, timeout })
-                if &**bucket == "local" && timeout == download_timeout),
+            matches!(result, Err(DownloadError::Timeout { ref replica, timeout })
+                if &**replica == "local" && timeout == download_timeout),
             "{result:?}"
         );
         assert_eq!(start.elapsed(), download_timeout);
@@ -2572,23 +2751,26 @@ mod tests {
         let downloader = downloader
             .with_test_limits(DownloadLimits {
                 download_timeout: Duration::from_millis(100),
-                bucket_timeout: Duration::from_millis(100),
+                replica_timeout: Duration::from_millis(100),
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             })
             .unwrap();
-        for (bucket, latency) in [("local", 3), ("peer", 5), ("third", 6)] {
-            seed_latency(&downloader, bucket, latency);
+        for (replica, latency) in [("local", 3), ("peer", 5), ("third", 6)] {
+            seed_latency(&downloader, replica, latency);
         }
         let result = fetch_with_config(
             &downloader,
             &["local", "peer", "third"],
-            &RequestConfig::default(),
+            &S3RequestConfig::default(),
         )
         .await;
         assert!(matches!(result, Err(DownloadError::Timeout { .. })));
-        for bucket in ["local", "peer", "third"] {
-            assert!(metrics(&downloader, bucket).await.deprioritized, "{bucket}");
+        for replica in ["local", "peer", "third"] {
+            assert!(
+                metrics(&downloader, replica).await.deprioritized,
+                "{replica}"
+            );
         }
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
@@ -2609,7 +2791,8 @@ mod tests {
             seed_latency(&downloader, "peer", peer_latency);
             let start = tokio::time::Instant::now();
             let result =
-                fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+                fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default())
+                    .await;
             assert!(
                 matches!(result, Err(DownloadError::BodyStreaming(_))),
                 "{result:?}"
@@ -2634,7 +2817,7 @@ mod tests {
         seed_latency(&downloader, "local", 2);
         seed_latency(&downloader, "peer", 150);
         let output = fetch(&downloader, &["local", "peer"]).await;
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.latency, Duration::from_millis(7));
         assert_eq!(output.piece.data, Bytes::from_static(b"data"));
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
@@ -2642,13 +2825,13 @@ mod tests {
     }
 
     /// A fallback waits for admission while it could still finish in time; a body retry
-    /// against the same bucket does not wait.
+    /// against the same replica does not wait.
     #[tokio::test(start_paused = true)]
     async fn fallback_admission_timeout_preserves_backend_failure_but_overrides_missing() {
         let download_timeout = Duration::from_millis(100);
         // The peer's 5 ms reads must start 5 ms before the download deadline.
         let latest_start = Duration::from_millis(95);
-        for (buckets, missing, elapsed) in [
+        for (replicas, missing, elapsed) in [
             (&["local", "peer"][..], false, latest_start),
             (&["local", "peer"], true, latest_start),
             (&["local"], false, Duration::from_millis(2)),
@@ -2671,14 +2854,14 @@ mod tests {
             let start = tokio::time::Instant::now();
             let read = async {
                 let result =
-                    fetch_with_config(&downloader, buckets, &RequestConfig::default()).await;
+                    fetch_with_config(&downloader, replicas, &S3RequestConfig::default()).await;
                 assert_eq!(start.elapsed(), elapsed);
                 result
             };
             let competing_read = async {
                 sleep(Duration::from_millis(1)).await;
                 let permit = downloader
-                    .admission
+                    .admission()
                     .acquire(4, start + download_timeout, download_timeout)
                     .await
                     .unwrap();
@@ -2699,12 +2882,12 @@ mod tests {
             }
             assert_eq!(script.requests.load(Ordering::SeqCst), 1);
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
-            assert!(downloader.admission.try_acquire(4).is_some());
+            assert!(downloader.admission().try_acquire(4).is_some());
         }
     }
 
     /// Behind a standing queue, a read far from its deadline waits only as long as it is
-    /// expected to take, or long enough not to shed short reads. Another bucket's copy
+    /// expected to take, or long enough not to shed short reads. Another replica's copy
     /// would wait in the same queue, so it does not fall back.
     #[tokio::test(start_paused = true)]
     async fn a_read_behind_a_standing_queue_gives_up_long_before_a_distant_deadline() {
@@ -2716,23 +2899,26 @@ mod tests {
                     ..DownloadLimits::default()
                 })
                 .unwrap();
-            for bucket in ["bucket", "peer"] {
-                seed_latency(&downloader, bucket, latency);
+            for replica in ["bucket", "peer"] {
+                seed_latency(&downloader, replica, latency);
             }
-            let _held = downloader.admission.try_acquire(4).unwrap();
+            let _held = downloader.admission().try_acquire(4).unwrap();
             let far = tokio::time::Instant::now() + Duration::from_secs(60);
             let read = async {
                 sleep(Duration::from_millis(100)).await;
                 let start = tokio::time::Instant::now();
-                let result =
-                    fetch_with_config(&downloader, &["bucket", "peer"], &RequestConfig::default())
-                        .await;
+                let result = fetch_with_config(
+                    &downloader,
+                    &["bucket", "peer"],
+                    &S3RequestConfig::default(),
+                )
+                .await;
                 (result, start.elapsed())
             };
             let (result, elapsed) = tokio::select! {
                 biased;
                 read = read => read,
-                _ = downloader.admission.acquire(4, far, Duration::from_secs(60)) => {
+                _ = downloader.admission().acquire(4, far, Duration::from_secs(60)) => {
                     unreachable!("the only slot stays held")
                 }
             };
@@ -2748,16 +2934,16 @@ mod tests {
             ("bucket", 1000, 90, false),
             ("bucket", 10, 90, false),
         ]);
-        let bucket = BucketName::new("bucket").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
         for _ in 0..50 {
             seed(&downloader, "bucket", Sample::from_millis(10, 4, 90));
         }
-        spend_hedge_credit(&downloader, &bucket);
+        spend_hedge_credit(&downloader, &replica);
         let first = fetch(&downloader, &["bucket"]).await;
         assert!(!first.hedged);
         advance(Duration::from_secs(1)).await;
         for _ in 0..20 {
-            downloader.attempt_budget.observe_success();
+            downloader.budget().observe_success();
         }
         let second = fetch(&downloader, &["bucket"]).await;
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
@@ -2766,7 +2952,7 @@ mod tests {
             second.hedge,
             Some(Hedge {
                 phase: HedgePhase::FirstByte,
-                same_bucket: true,
+                same_replica: true,
                 won: true,
             })
         );
@@ -2778,7 +2964,7 @@ mod tests {
     async fn timeout_health_uses_uncapped_predictions() {
         let downloader = downloader([("bucket", 10, 400, false)])
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_millis(100),
+                replica_timeout: Duration::from_millis(100),
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             })
@@ -2787,14 +2973,14 @@ mod tests {
             seed(&downloader, "bucket", Sample::from_millis(10, 4, 40));
         }
         seed(&downloader, "bucket", Sample::from_millis(10, 4, 400));
-        let result = fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+        let result = fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
         assert!(matches!(result, Err(DownloadError::Timeout { .. })));
         let observed = metrics(&downloader, "bucket").await;
         assert_eq!(observed.consecutive_failures, 0, "{observed:?}");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_overloaded_peer_does_not_block_a_same_bucket_hedge() {
+    async fn an_overloaded_peer_does_not_block_a_same_replica_hedge() {
         let (downloader, script) =
             scripted_downloader([("local", 1000, 0, false), ("local", 10, 0, false)]);
         seed_latency(&downloader, "local", 10);
@@ -2803,7 +2989,7 @@ mod tests {
 
         let output = fetch(&downloader, &["local", "peer"]).await;
         assert_eq!(output.latency, Duration::from_millis(20));
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert!(output.hedged);
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -2813,8 +2999,8 @@ mod tests {
     async fn hedging_prefers_an_eligible_untried_peer_to_the_primary() {
         let (downloader, script) =
             scripted_downloader([("local", 1000, 0, false), ("other", 10, 0, false)]);
-        for bucket in ["local", "peer", "other"] {
-            seed_latency(&downloader, bucket, 10);
+        for replica in ["local", "peer", "other"] {
+            seed_latency(&downloader, replica, 10);
         }
         record_outcome(&downloader, "peer", Outcome::Overload);
         for _ in 0..2 {
@@ -2823,21 +3009,21 @@ mod tests {
 
         let output = fetch(&downloader, &["local", "peer", "other"]).await;
         assert_eq!(output.latency, Duration::from_millis(20));
-        assert_eq!(output.used_bucket_idx, 2);
+        assert_eq!(output.used_replica_idx, 2);
         assert!(output.hedged);
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn hedges_skip_peers_that_cannot_finish_within_the_download_or_bucket_timeout() {
+    async fn hedges_skip_peers_that_cannot_finish_within_the_download_or_replica_timeout() {
         for limits in [
             DownloadLimits {
                 download_timeout: Duration::from_millis(500),
                 ..DownloadLimits::default()
             },
             DownloadLimits {
-                bucket_timeout: Duration::from_millis(500),
+                replica_timeout: Duration::from_millis(500),
                 ..DownloadLimits::default()
             },
         ] {
@@ -2847,7 +3033,7 @@ mod tests {
             seed_latency(&downloader, "local", 10);
             seed_latency(&downloader, "distant", 2_000);
             let output = fetch(&downloader, &["local", "distant"]).await;
-            assert_eq!(output.used_bucket_idx, 0);
+            assert_eq!(output.used_replica_idx, 0);
             assert!(output.hedged);
             assert_eq!(output.latency, Duration::from_millis(20));
             assert_eq!(script.requests.load(Ordering::SeqCst), 2);
@@ -2858,10 +3044,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unbounded_max_attempts_override_is_clamped_before_sdk_execution() {
         let (downloader, script) = scripted_downloader([("bucket", 0, 0, false)]);
-        let config = RequestConfig {
+        let config = S3RequestConfig {
             max_attempts: Some(u32::MAX),
             operation_attempt_timeout: Some(Duration::from_millis(u64::MAX)),
-            ..RequestConfig::default()
+            ..S3RequestConfig::default()
         };
         let output = fetch_with_config(&downloader, &["bucket"], &config)
             .await
@@ -2886,19 +3072,19 @@ mod tests {
             ]);
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
-                    bucket_timeout: Duration::from_millis(500),
+                    replica_timeout: Duration::from_millis(500),
                     download_timeout: Duration::from_millis(500),
                     hedge_budget_percent: 0,
                     ..DownloadLimits::default()
                 })
                 .unwrap();
-            for (bucket, millis) in [("local", 10), ("peer", 60), ("third", 150)] {
-                seed_latency(&downloader, bucket, millis);
+            for (replica, millis) in [("local", 10), ("peer", 60), ("third", 150)] {
+                seed_latency(&downloader, replica, millis);
             }
             if scheduled_overloaded {
                 record_outcome(&downloader, "third", Outcome::Overload);
             }
-            let config = RequestConfig::default();
+            let config = S3RequestConfig::default();
             let (result, ()) = tokio::join!(
                 fetch_with_config(&downloader, &["local", "peer", "third"], &config),
                 async {
@@ -2917,7 +3103,7 @@ mod tests {
                 }
             );
             if launches {
-                assert_eq!(result.unwrap().used_bucket_idx, 2);
+                assert_eq!(result.unwrap().used_replica_idx, 2);
                 assert_eq!(script.requests.load(Ordering::SeqCst), 3);
             } else {
                 assert!(
@@ -2943,35 +3129,35 @@ mod tests {
         ]);
         let downloader = downloader
             .with_test_limits(DownloadLimits {
-                bucket_timeout: Duration::from_secs(3),
+                replica_timeout: Duration::from_secs(3),
                 download_timeout: Duration::from_secs(3),
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             })
             .unwrap();
-        for bucket in ["local", "peer", "third"] {
-            seed_latency(&downloader, bucket, 1_500);
+        for replica in ["local", "peer", "third"] {
+            seed_latency(&downloader, replica, 1_500);
         }
         // Overloaded at schedule time, so third is staggered to 2 s (1 s remaining < 1.5 s tail).
         // Overload expires after 1 s, before the rescue fires, yet the rescue still launches.
         record_outcome(&downloader, "third", Outcome::Overload);
         let output = fetch(&downloader, &["local", "peer", "third"]).await;
-        assert_eq!(output.used_bucket_idx, 2);
+        assert_eq!(output.used_replica_idx, 2);
         assert_eq!(output.latency, Duration::from_millis(2_500));
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn post_header_bucket_timeouts_deprioritize_buckets_with_anticorrelated_phases() {
-        for (first_byte_ms, bucket_timeout_ms, deprioritized) in
+    async fn post_header_replica_timeouts_deprioritize_replicas_with_anticorrelated_phases() {
+        for (first_byte_ms, replica_timeout_ms, deprioritized) in
             [(50, 500, true), (300, 500, true), (50, 300, false)]
         {
             let (downloader, script) =
                 scripted_downloader([("bucket", first_byte_ms, 1_000, false)]);
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
-                    bucket_timeout: Duration::from_millis(bucket_timeout_ms),
+                    replica_timeout: Duration::from_millis(replica_timeout_ms),
                     download_timeout: Duration::from_secs(1),
                     hedge_budget_percent: 0,
                     ..DownloadLimits::default()
@@ -2981,17 +3167,17 @@ mod tests {
                 seed(&downloader, "bucket", Sample::from_millis(300, 4, 50));
                 seed(&downloader, "bucket", Sample::from_millis(50, 4, 300));
             }
-            let bucket_model = model(&downloader, "bucket");
+            let replica_model = model(&downloader, "bucket");
             assert_eq!(
-                bucket_model.request.tail(4),
+                replica_model.request.tail(4),
                 Some(Duration::from_millis(350))
             );
             assert_eq!(
-                bucket_model.first_byte.tail(4).unwrap() + bucket_model.body.tail(4).unwrap(),
+                replica_model.first_byte.tail(4).unwrap() + replica_model.body.tail(4).unwrap(),
                 Duration::from_millis(600)
             );
             let result =
-                fetch_with_config(&downloader, &["bucket"], &RequestConfig::default()).await;
+                fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
             assert!(
                 matches!(result, Err(DownloadError::Timeout { .. })),
                 "{result:?}"
@@ -2999,7 +3185,7 @@ mod tests {
             let observed = metrics(&downloader, "bucket").await;
             assert_eq!(
                 observed.deprioritized, deprioritized,
-                "first_byte: {first_byte_ms}ms, bucket_timeout: {bucket_timeout_ms}ms"
+                "first_byte: {first_byte_ms}ms, replica_timeout: {replica_timeout_ms}ms"
             );
             assert_eq!(observed.consecutive_failures, u32::from(deprioritized));
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -3023,22 +3209,22 @@ mod tests {
                     ..DownloadLimits::default()
                 })
                 .unwrap();
-            for bucket in ["local", "peer"] {
-                seed_latency(&downloader, bucket, 5);
-                record_outcome(&downloader, bucket, Outcome::Overload);
+            for replica in ["local", "peer"] {
+                seed_latency(&downloader, replica, 5);
+                record_outcome(&downloader, replica, Outcome::Overload);
             }
             let start = tokio::time::Instant::now();
             let competing_read = async {
                 sleep(Duration::from_millis(1)).await;
                 let permit = downloader
-                    .admission
+                    .admission()
                     .acquire(4, start + download_timeout, download_timeout)
                     .await
                     .unwrap();
                 sleep(download_timeout).await;
                 drop(permit);
             };
-            let config = RequestConfig::default();
+            let config = S3RequestConfig::default();
             let (result, ()) = tokio::join!(
                 fetch_with_config(&downloader, &["local", "peer"], &config),
                 competing_read
@@ -3056,7 +3242,7 @@ mod tests {
             }
             assert_eq!(script.requests.load(Ordering::SeqCst), 1);
             assert!(
-                downloader.attempt_budget.try_retry().is_some(),
+                downloader.budget().try_retry().is_some(),
                 "missing: {missing}: retry credit must not be burned without admission"
             );
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -3070,25 +3256,25 @@ mod tests {
         let downloader = downloader
             .with_test_limits(DownloadLimits {
                 download_timeout,
-                bucket_timeout: download_timeout,
+                replica_timeout: download_timeout,
                 max_inflight_requests: 1,
                 max_inflight_bytes: 4,
                 hedge_budget_percent: 0,
             })
             .unwrap();
-        for bucket in ["local", "peer"] {
-            seed_latency(&downloader, bucket, 10);
-            record_outcome(&downloader, bucket, Outcome::Overload);
+        for replica in ["local", "peer"] {
+            seed_latency(&downloader, replica, 10);
+            record_outcome(&downloader, replica, Outcome::Overload);
         }
         let result =
-            fetch_with_config(&downloader, &["local", "peer"], &RequestConfig::default()).await;
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(
-            matches!(result, Err(DownloadError::Timeout { ref bucket, .. }) if &**bucket == "local"),
+            matches!(result, Err(DownloadError::Timeout { ref replica, .. }) if &**replica == "local"),
             "{result:?}"
         );
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
         assert!(
-            downloader.attempt_budget.try_retry().is_some(),
+            downloader.budget().try_retry().is_some(),
             "retry credit must not be burned by a rescue without admission"
         );
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
@@ -3112,12 +3298,12 @@ mod tests {
         advance(Duration::from_secs(37)).await;
         let (output, ()) = tokio::join!(fetch(&downloader, &["local", "peer"]), async {
             sleep(Duration::from_millis(1)).await;
-            for bucket in ["local", "peer"] {
-                record_outcome(&downloader, bucket, Outcome::Overload);
+            for replica in ["local", "peer"] {
+                record_outcome(&downloader, replica, Outcome::Overload);
             }
         });
-        assert_eq!(output.primary_bucket_idx, 0);
-        assert_eq!(output.used_bucket_idx, 1);
+        assert_eq!(output.primary_replica_idx, 0);
+        assert_eq!(output.used_replica_idx, 1);
         assert_eq!(script.requests.load(Ordering::SeqCst), 2);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
@@ -3127,7 +3313,7 @@ mod tests {
         requests: Arc<AtomicUsize>,
         primary_missing: bool,
         budget: Arc<std::sync::OnceLock<crate::object_store::budget::AttemptBudget>>,
-        hedge_bucket: Option<BucketName>,
+        hedge_replica: Option<ReplicaName>,
         saw_credit_spent: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -3136,7 +3322,7 @@ mod tests {
             let request_idx = self.requests.fetch_add(1, Ordering::SeqCst);
             let primary_missing = self.primary_missing;
             let budget = self.budget.clone();
-            let hedge_bucket = self.hedge_bucket.clone();
+            let hedge_replica = self.hedge_replica.clone();
             let saw_credit_spent = self.saw_credit_spent.clone();
             let start = tokio::time::Instant::now();
             HttpConnectorFuture::new(async move {
@@ -3155,8 +3341,8 @@ mod tests {
                     })
                     .await;
                     let budget = budget.get().expect("budget initialized");
-                    let spent = match &hedge_bucket {
-                        Some(bucket) => budget.try_hedge(bucket).is_none(),
+                    let spent = match &hedge_replica {
+                        Some(replica) => budget.try_hedge(replica).is_none(),
                         None => budget.try_retry().is_none(),
                     };
                     saw_credit_spent.store(spent, Ordering::SeqCst);
@@ -3181,9 +3367,9 @@ mod tests {
     fn complete_after_timer_downloader(
         primary_missing: bool,
         limits: DownloadLimits,
-        hedge_bucket: Option<&str>,
+        hedge_replica: Option<&str>,
     ) -> (
-        Downloader,
+        S3Downloader,
         Arc<AtomicUsize>,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -3194,12 +3380,12 @@ mod tests {
             requests: requests.clone(),
             primary_missing,
             budget: budget.clone(),
-            hedge_bucket: hedge_bucket.map(|name| BucketName::new(name).unwrap()),
+            hedge_replica: hedge_replica.map(|name| ReplicaName::new(name).unwrap()),
             saw_credit_spent: saw_credit_spent.clone(),
         })
         .with_test_limits(limits)
         .unwrap();
-        budget.set(downloader.attempt_budget.clone()).unwrap();
+        budget.set(downloader.budget().clone()).unwrap();
         (downloader, requests, saw_credit_spent)
     }
 
@@ -3234,8 +3420,8 @@ mod tests {
                 DownloadLimits::default(),
                 Some(case.hedge_target),
             );
-            for bucket in ["local", "peer"] {
-                seed_latency(&downloader, bucket, 10);
+            for replica in ["local", "peer"] {
+                seed_latency(&downloader, replica, 10);
             }
             if case.overload_peer {
                 record_outcome(&downloader, "peer", Outcome::Overload);
@@ -3247,13 +3433,13 @@ mod tests {
                 case.primary_missing
             );
             assert_eq!(requests.load(Ordering::SeqCst), case.expected_requests);
-            assert_eq!(output.used_bucket_idx, case.expected_used);
+            assert_eq!(output.used_replica_idx, case.expected_used);
             assert!(!output.hedged);
             assert_eq!(output.hedge, None);
             assert!(
                 downloader
-                    .attempt_budget
-                    .try_hedge(&BucketName::new(case.hedge_target).unwrap())
+                    .budget()
+                    .try_hedge(&ReplicaName::new(case.hedge_target).unwrap())
                     .is_some(),
                 "primary_missing: {}: unpolled hedge must refund its credit",
                 case.primary_missing
@@ -3267,15 +3453,15 @@ mod tests {
             false,
             DownloadLimits {
                 download_timeout: Duration::from_millis(100),
-                bucket_timeout: Duration::from_millis(100),
+                replica_timeout: Duration::from_millis(100),
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
             },
             None,
         );
-        for bucket in ["local", "peer"] {
-            seed_latency(&downloader, bucket, 10);
-            record_outcome(&downloader, bucket, Outcome::Overload);
+        for replica in ["local", "peer"] {
+            seed_latency(&downloader, replica, 10);
+            record_outcome(&downloader, replica, Outcome::Overload);
         }
         let output = fetch(&downloader, &["local", "peer"]).await;
         assert!(
@@ -3283,8 +3469,8 @@ mod tests {
             "overload rescue must have spent retry credit before primary finished"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert_eq!(output.used_bucket_idx, 0);
+        assert_eq!(output.used_replica_idx, 0);
         assert!(!output.hedged);
-        assert!(downloader.attempt_budget.try_retry().is_some());
+        assert!(downloader.budget().try_retry().is_some());
     }
 }

@@ -2,15 +2,15 @@
 
 High-performance read-through cache for object storage.
 
-- Simple HTTP API
+- Simple HTTP API – `/fetch` requires a `Range` header with start and end offsets
 - Hybrid memory + disk cache powered by [foyer](https://github.com/foyer-rs/foyer)
 - Designed for caching immutable blobs
-- Works with any S3-compatible backend, but has its own `/fetch` API requiring a precise `Range`
+- Supports S3-compatible storage out of the box and [custom backends in Rust](docs/backends.md#implementing-a-custom-client)
 - Fixed page size (16 MiB) – maps requested byte range to page-aligned lookups
 - Exact-range mode for small reads of large objects – caches just the requested range
 - Coalesces concurrent requests for the same cache entry
 - Makes hedged requests to manage tail latency of object storage
-- Can attempt redundant buckets for a given object
+- Can read replicas of the same object from multiple buckets
 
 [Motivating context](https://www.reddit.com/r/databasedevelopment/comments/1nh1goo/cachey_a_readthrough_cache_for_s3)
 
@@ -23,21 +23,28 @@ High-performance read-through cache for object storage.
 ```
 HEAD|GET /fetch/{kind}/{object}
 ```
-- `kind` + `object` form the cache key
-- `kind` identifies the bucket set (up to 64 chars)
-- `object` is the S3 object key
+- `kind` (up to 64 bytes) identifies the cache namespace. If you omit the replica headers, Cachey also uses `kind` as the S3 bucket name.
+- `object` is the S3 object key.
+
+Cachey keys entries by kind, object and byte range. Every replica must return the same bytes for a given key, even after a server restart. If you replace objects under existing keys, use a new kind or clear the cache.
 
 | Header | Required | Description |
 |--------|----------|-------------|
 | `Range` | yes | Byte range in format `bytes={first}-{last}` |
-| `C0-Bucket` | no | Bucket(s) containing the object |
-| `C0-Config` | no | Override S3 request config |
+| `C0-Backend` | no | Name of the configured storage client. Defaults to `s3`, the only client in the bundled server |
+| `C0-Replica` | no | S3 bucket name, repeated in preference order |
+| `C0-Config` | no | S3 request overrides |
 | `C0-Object-Size` | no | Size of the object in bytes |
 | `C0-Exact` | no | `true` to fetch and cache exactly the requested range, up to 16 MiB |
 
-`C0-Bucket` behavior:
-- Multiple headers specify redundant buckets, with the preferred bucket first
-- If omitted, `kind` is used as the singular bucket name
+#### Choosing replicas
+
+- Send one `C0-Replica` header per bucket, preferred bucket first. Cachey also considers health and latency.
+- Replica names must be 1–64 printable ASCII characters and cannot contain semicolons. If `kind` doesn't meet these rules, specify the bucket with `C0-Replica`.
+- Unknown or repeated `C0-Backend` values, invalid replica names and malformed `C0-Config` values return HTTP 400 before cache lookup. Cache hits do not check whether a bucket exists.
+- Concurrent reads of the same cache entry share one fill. The first request selects the storage client, replica order and overrides. All waiters share the result, including failures.
+
+#### Range and size options
 
 `C0-Object-Size` behavior:
 - A page of a small object is admitted and timed at its own size, though the whole page is still requested
@@ -51,8 +58,9 @@ HEAD|GET /fetch/{kind}/{object}
 
 See [replica reads](docs/replica-reads.md) for selection, fallback, hedging, and download limits.
 
-`C0-Config` overrides:
-Space-separated key-value pairs to override S3 request configuration per cache miss.
+#### S3 request overrides
+
+`C0-Config` accepts space-separated key-value pairs. The settings apply to every page of the request.
 - `ct=<ms>` Connect timeout (in case an existing connection could not be reused)
 - `rt=<ms>` Read timeout (time-to-first-byte)
 - `ot=<ms>` Operation timeout (across retries)
@@ -62,15 +70,15 @@ Space-separated key-value pairs to override S3 request configuration per cache m
 - `mb=<ms>` Maximum backoff duration
 - `fps=<bool>` Force path-style addressing
 
-SDK overrides are bounded by the server's download deadlines; early hedges use one SDK attempt.
+The server's download deadlines bound SDK overrides. Early hedges use one SDK attempt.
 
 #### Example Request
 
 ```http
 GET /fetch/prod-videos/movie-2024.mp4 HTTP/1.1
 Range: bytes=1048576-18874367
-C0-Bucket: us-west-videos
-C0-Bucket: us-east-videos-backup
+C0-Replica: us-west-videos
+C0-Replica: us-east-videos-backup
 C0-Config: ct=1000 oat=1500 ma=5 ib=10 mb=100
 ```
 
@@ -86,8 +94,8 @@ The service maps requests to 16 MiB page-aligned ranges, or with `C0-Exact` to t
 | `Content-Type` | Always `application/octet-stream` |
 | `C0-Status` | Status for first cache entry |
 
-`C0-Status` format: `{first}-{last}; {bucket}; {cached_at}`
-- Byte range and which bucket was used
+`C0-Status` uses the format `{first}-{last}; {replica}; {cached_at}`.
+- Byte range and the name of the replica that served it
 - `cached_at` is Unix timestamp with 0 implying a cache miss
 - The first entry's status is sent as a header over both HTTP/1.1 and HTTP/2
 - GET responses spanning several pages include later pages' statuses as trailers over HTTP/2 only
@@ -131,8 +139,8 @@ Options:
           Maximum disk cache capacity (e.g., "100GiB") If not specified, up to 80% of the available space will be used
       --iouring
           Use `io_uring` (if available) for disk IO
-      --bucket-timeout-ms <BUCKET_TIMEOUT_MS>
-          Maximum time for a download's copies to one bucket, from first admission through body validation, in milliseconds [default: 5000]
+      --replica-timeout-ms <REPLICA_TIMEOUT_MS>
+          Maximum time for a download's copies to one replica, from first admission through body validation, in milliseconds [default: 5000]
       --download-timeout-ms <DOWNLOAD_TIMEOUT_MS>
           Maximum download time including fallback, in milliseconds [default: 10000]
       --hedge-budget-percent <HEDGE_BUDGET_PERCENT>
@@ -158,6 +166,7 @@ Options:
 - [justfile](./justfile) contains commands for [just](https://just.systems/man/en/) doing things
 - [AGENTS.md](./AGENTS.md) and symlinks for your favorite coding buddies
 - [Replica simulation harness](docs/simulation/README.md)
+- [Embedding Cachey with named storage clients in Rust](docs/backends.md)
 
 Use Cargo dependency commands so that the three-day publication cooldown applies:
 

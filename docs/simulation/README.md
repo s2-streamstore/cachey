@@ -55,7 +55,7 @@ Production sampling is unseeded, so repeat runs when comparing small differences
 
 ## Fixtures
 
-The S3 model streams bodies after headers. The Capacitor model reads the range
+The S3 model streams bodies after headers. The buffered model reads the range
 before headers, then serves it from memory.
 
 | Profile | Replicas | Before headers | After headers |
@@ -64,11 +64,11 @@ before headers, then serves it from memory.
 | S3 Standard, cold objects | one bucket in the region, objects 1 s to 1 h old | 27 ms, plus 80 ms when cold | 6 ms per MiB |
 | S3 Standard, cross-region | the local bucket and replicas in two other regions | 25, 85, 165 ms | 11 ms per MiB |
 | S3 Express One Zone | a directory bucket per AZ, the first local | 3, 4, 5 ms | 4 ms per MiB |
-| Capacitor | a deployment per AZ, the first local, chunks up to 4 MiB | 1, 2, 2 ms plus 1 ms per MiB | 1 ms per MiB |
+| Buffered reads | one replica per AZ, the first local, objects up to 4 MiB | 1, 2, 2 ms plus 1 ms per MiB | 1 ms per MiB |
 
 Exact-range fixtures read sizes log-uniformly from 1 KiB to each profile's largest
 response, starting cold. A sparse Express fixture reads once per second. Admission
-burst fixtures send groups of simultaneous reads to one bucket through eight
+burst fixtures send groups of simultaneous reads to one replica through eight
 admission slots. The cold-object fixtures read 16 KiB to 16 MiB log-uniformly, one
 with 1% of reads stalling before headers and 1% slowed.
 

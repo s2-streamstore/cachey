@@ -13,15 +13,15 @@ use tokio::{
 
 use crate::object_store::stats::{Headers, LatencyModel, RequestTimeline};
 
-/// A deadline shared by a download's copies to one bucket, starting at first admission.
+/// A deadline shared by a download's copies to one replica, starting at first admission.
 #[derive(Debug)]
-pub(super) struct BucketDeadline {
+pub(super) struct ReplicaDeadline {
     download: Instant,
     expires_at: OnceLock<Instant>,
     expiry_reported: AtomicBool,
 }
 
-impl BucketDeadline {
+impl ReplicaDeadline {
     pub fn new(download: Instant) -> Self {
         Self {
             download,
@@ -39,11 +39,11 @@ impl BucketDeadline {
         self.expires_at.get().copied()
     }
 
-    /// First admission starts the bucket timeout, capped by the download deadline.
-    pub fn admit(&self, now: Instant, bucket_timeout: Duration) -> Instant {
+    /// First admission starts the replica timeout, capped by the download deadline.
+    pub fn admit(&self, now: Instant, replica_timeout: Duration) -> Instant {
         *self
             .expires_at
-            .get_or_init(|| now + bucket_timeout.min(self.download.saturating_duration_since(now)))
+            .get_or_init(|| now + replica_timeout.min(self.download.saturating_duration_since(now)))
     }
 
     /// Whether this is the first report of the deadline's expiry.
@@ -142,17 +142,17 @@ mod tests {
 
     use super::HedgeTimer;
     use crate::{
-        object_store::stats::{BucketedStats, LatencyModel, RequestTimeline, Sample},
-        types::BucketName,
+        object_store::stats::{LatencyModel, ReplicaStats, RequestTimeline, Sample},
+        types::ReplicaName,
     };
 
     fn seeded(samples: impl IntoIterator<Item = Sample>) -> LatencyModel {
-        let stats = BucketedStats::default();
-        let bucket = BucketName::new("bucket").unwrap();
+        let stats = ReplicaStats::default();
+        let replica = ReplicaName::new("bucket").unwrap();
         for sample in samples {
-            stats.seed(&bucket, sample);
+            stats.seed(&replica, sample);
         }
-        stats.model(&bucket)
+        stats.model(&replica)
     }
 
     fn model(first_byte_ms: u64, body_bytes: u64, body_ms: u64) -> LatencyModel {
@@ -171,7 +171,6 @@ mod tests {
         HedgeTimer::new(model, timeline, bytes, true)
     }
 
-    /// Capacitor reads the range before sending headers.
     #[tokio::test(start_paused = true)]
     async fn header_hedges_scale_with_the_requested_size() {
         let model = seeded(
