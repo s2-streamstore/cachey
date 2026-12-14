@@ -19,7 +19,7 @@ bytesize = "2.7"
 clap = { version = "4.6", features = ["derive"] }
 compact_str = { version = "0.10", features = ["serde"] }
 dashmap = "6.2"
-eyre = "0.6.12"
+eyre = "0.6"
 foyer = "0.22"
 futures = "0.3"
 http = "1.6"
@@ -38,9 +38,9 @@ serde = "1.0"
 thiserror = "2.0"
 tikv-jemallocator = { version = "0.7", optional = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-ctl = { version = "0.7", optional = true, features = ["stats"] }
-tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tokio = { version = "1.54", features = ["full", "test-util"] }
 tracing = "0.1"
-tracing-subscriber = "0.3.20"
+tracing-subscriber = "0.3"
 
 [features]
 jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ctl"]
@@ -51,7 +51,7 @@ hyper = "1.13"
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http2", "tokio"] }
 proptest = "1.12"
 reqwest = { version = "0.13", features = ["json"] }
-serde_json = "1.0.157"
+serde_json = "1.0"
 tempfile = "3.27"
 testcontainers = { version = "0.28", default-features = false, features = ["aws-lc-rs", "http_wait"] }
 
