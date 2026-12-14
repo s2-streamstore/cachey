@@ -20,6 +20,7 @@ pub const WARM_READ: u64 = 1 << 60;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Transport {
+    pub copy: Option<usize>,
     pub read: u64,
     pub replica: usize,
     pub invocation: u32,
@@ -379,6 +380,7 @@ impl SimulatedBackend {
         let fault = self.fault(read, replica, invocation, attempt, now_us);
         let index = state.transports.len();
         state.transports.push(Transport {
+            copy: super::COPY_INDEX.try_with(|index| *index).ok(),
             read,
             replica,
             invocation,

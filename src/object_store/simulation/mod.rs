@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 use parking_lot::Mutex;
 use tokio::time::{Instant, sleep_until};
 
+pub(super) use self::report::AttemptKind;
 use self::{
     backend::{SimulatedBackend, WARM_READ},
     model::{Scenario, mix},
@@ -33,6 +34,7 @@ struct ControlState {
 }
 
 tokio::task_local! { static CONTROLS: Arc<Controls>; }
+tokio::task_local! { static COPY_INDEX: usize; }
 
 pub(super) fn histogram_capacity() -> Option<usize> {
     CONTROLS
@@ -51,10 +53,11 @@ pub(super) fn recovery_delay() -> Option<Duration> {
         .ok()
 }
 
-pub(super) struct CopyGuard {
+struct CopyGuard {
     controls: Arc<Controls>,
     index: usize,
     bytes: u64,
+    won: bool,
 }
 
 impl Drop for CopyGuard {
@@ -62,44 +65,61 @@ impl Drop for CopyGuard {
         let mut state = self.controls.state.lock();
         let now = state.epoch.elapsed().as_micros() as u64;
         state.copies[self.index].end_us = now;
+        state.copies[self.index].won = self.won;
         state.active_copies -= 1;
         state.active_bytes -= self.bytes;
     }
 }
 
-pub(super) fn record_copy(object: &ObjectKey, name: &ReplicaName, bytes: u64) -> Option<CopyGuard> {
-    CONTROLS
-        .try_with(|controls| {
-            let read = object
-                .strip_prefix("read-")
-                .expect("simulation object")
-                .parse()
-                .unwrap();
-            let replica = name
-                .strip_prefix("replica-")
-                .expect("simulation replica")
-                .parse()
-                .unwrap();
-            let mut state = controls.state.lock();
-            let index = state.copies.len();
-            let start_us = state.epoch.elapsed().as_micros() as u64;
-            state.active_copies += 1;
-            state.peak_copies = state.peak_copies.max(state.active_copies);
-            state.active_bytes += bytes;
-            state.peak_bytes = state.peak_bytes.max(state.active_bytes);
-            state.copies.push(Copy {
-                read,
-                replica,
-                start_us,
-                end_us: 0,
-            });
-            CopyGuard {
-                controls: controls.clone(),
-                index,
-                bytes,
-            }
-        })
-        .ok()
+pub(super) async fn record_copy<T, E>(
+    object: &ObjectKey,
+    name: &ReplicaName,
+    bytes: u64,
+    kind: AttemptKind,
+    overlaps: bool,
+    fetch: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let Ok(mut guard) = CONTROLS.try_with(|controls| {
+        let read = object
+            .strip_prefix("read-")
+            .expect("simulation object")
+            .parse()
+            .unwrap();
+        let replica = name
+            .strip_prefix("replica-")
+            .expect("simulation replica")
+            .parse()
+            .unwrap();
+        let mut state = controls.state.lock();
+        let index = state.copies.len();
+        let start_us = state.epoch.elapsed().as_micros() as u64;
+        state.active_copies += 1;
+        state.peak_copies = state.peak_copies.max(state.active_copies);
+        state.active_bytes += bytes;
+        state.peak_bytes = state.peak_bytes.max(state.active_bytes);
+        state.copies.push(Copy {
+            read,
+            replica,
+            kind,
+            overlaps,
+            won: false,
+            attempts: 0,
+            start_us,
+            end_us: 0,
+        });
+        CopyGuard {
+            controls: controls.clone(),
+            index,
+            bytes,
+            won: false,
+        }
+    }) else {
+        return fetch.await;
+    };
+    // Retries and simultaneous copies on the same replica must remain distinguishable.
+    let result = COPY_INDEX.scope(guard.index, fetch).await;
+    guard.won = result.is_ok();
+    result
 }
 
 async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: bool) -> Report {
@@ -427,6 +447,11 @@ async fn simulation_guarantees() {
         if name == "s3_standard_internal_errors" {
             assert_eq!(report.sdk_invocations, report.arrivals);
             assert_eq!(report.transport_attempts, report.arrivals * 2);
+            assert_eq!(
+                report.attempts_by_kind[&AttemptKind::SdkRetry].wins,
+                report.arrivals
+            );
+            assert_eq!(report.overlapping_reads, 0);
         } else {
             assert_eq!(report.sdk_invocations, 0, "{name}");
         }
@@ -439,8 +464,71 @@ async fn simulation_guarantees() {
             );
         }
         if name == "s3_express_delayed_cancellation" {
-            assert!(report.post_read_service_us >= 40_000);
+            let primary = &report.attempts_by_kind[&AttemptKind::Primary];
+            assert_eq!(primary.cancelled_service_us, primary.service_us);
+            assert_eq!(primary.post_read_service_us, report.post_read_service_us);
+            assert!(primary.post_read_service_us >= 40_000);
+            assert_eq!(report.attempts_by_kind[&AttemptKind::EarlyHedge].wins, 1);
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_counts_overlap_even_when_no_copy_wins() {
+    let mut scenario = scenario_named("s3_standard_cross_region_deadline");
+    scenario.duration_ms = 1;
+    scenario.download_timeout_ms = 100;
+    scenario.faults[0].start_ms = 0;
+    for (cancel, error) in [(None, "timeout"), (Some(50), "caller_cancelled")] {
+        scenario.cancel_read_after_ms = cancel;
+        let report = simulate(scenario.clone(), 7, false, true).await;
+        let read = &report.reads.as_ref().unwrap()[0];
+        assert_eq!(read.error.as_deref(), Some(error));
+        assert_eq!(read.primary, Some(0));
+        assert!(read.hedged);
+        assert_eq!(report.overlapping_reads, 1);
+        assert!(report.hedges.is_empty());
+        let rescue = &report.attempts_by_kind[&AttemptKind::DeadlineRescue];
+        assert_eq!((rescue.attempts, rescue.cancelled, rescue.wins), (1, 1, 0));
+    }
+    scenario.max_inflight_requests = 1;
+    scenario.cancel_read_after_ms = Some(50);
+    let queued = simulate(scenario, 7, false, false).await;
+    assert_eq!(queued.transport_attempts, 1);
+    assert_eq!(queued.overlapping_reads, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_distinguishes_winning_copies_and_retries() {
+    use model::{Fault, FaultKind};
+
+    for (fault, replicas, hedge_percent, winner) in [
+        (FaultKind::HeaderStall, 1, 100, AttemptKind::EarlyHedge),
+        (FaultKind::BodyError, 1, 0, AttemptKind::BodyRetry),
+        (FaultKind::Missing, 2, 0, AttemptKind::Fallback),
+    ] {
+        let mut scenario = Scenario {
+            name: "first_copy_fault".into(),
+            duration_ms: 1,
+            hedge_percent,
+            faults: vec![Fault {
+                kind: fault,
+                start_ms: 0,
+                end_ms: 1,
+                clock_at_arrival: false,
+                duration_ms: 20,
+                ..Fault::default()
+            }],
+            ..Scenario::default()
+        };
+        scenario.replicas.truncate(replicas);
+        let report = simulate(scenario, 7, false, false).await;
+        assert_eq!(report.transport_attempts, 2, "{fault:?}");
+        assert_eq!(report.attempts_by_kind[&winner].wins, 1);
+        assert_eq!(
+            report.overlapping_reads,
+            usize::from(winner == AttemptKind::EarlyHedge)
+        );
     }
 }
 

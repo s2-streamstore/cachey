@@ -33,9 +33,26 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 [Fixtures](../../tests/scenarios/replica_reads.json) inherit omitted fields from
 [model defaults](../../src/object_store/simulation/model.rs). Reports include the
 resolved configuration, seed, sampling mode, Git revision, and dirty-tree flag.
-`hedges` counts early hedges of successful reads by phase, target, and outcome, as
-`cachey_hedges_total` does. `transport_attempts` counts every attempt on either
-path. `sdk_invocations` counts calls into the SDK and is zero for direct reads.
+
+## Reading a report
+
+`overlapping_reads` counts reads that had multiple admitted copies in flight
+at once, including failed and cancelled reads. A queued copy or a sequential
+retry alone doesn't count. `hedges` follows `cachey_hedges_total` and counts
+early hedges of successful reads by phase, target, and outcome.
+
+`attempts_by_kind` accounts for each wire attempt once. The first attempt of
+each copy is a `primary`, `early_hedge`, `deadline_rescue`, `fallback` to another
+replica after an error, or `body_retry` on the same replica. Further attempts
+within that SDK call count as `sdk_retry`. A win goes to the attempt that
+returned the winning response. Attempts sum to `transport_attempts` and wins
+sum to `completed`. `sdk_invocations` is zero for direct reads.
+
+`service_us` measures time occupying a server slot, excluding queueing.
+`cancelled_service_us` counts all service time of cancelled attempts.
+`post_read_service_us` counts only work after the read ended. These two
+subsets can overlap. With tracing enabled, `transports[].copy` indexes
+`copies` so even concurrent requests to the same replica can be told apart.
 
 ## Model
 

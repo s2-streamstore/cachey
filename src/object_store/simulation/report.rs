@@ -8,12 +8,48 @@ use super::{
 };
 use crate::object_store::DownloadError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptKind {
+    Primary,
+    EarlyHedge,
+    DeadlineRescue,
+    Fallback,
+    BodyRetry,
+    SdkRetry,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct AttemptStats {
+    pub attempts: usize,
+    pub wins: usize,
+    pub cancelled: usize,
+    pub service_us: u64,
+    pub cancelled_service_us: u64,
+    pub post_read_service_us: u64,
+    pub delivered_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Copy {
     pub read: u64,
     pub replica: usize,
+    pub kind: AttemptKind,
+    pub overlaps: bool,
+    pub won: bool,
+    pub attempts: u32,
     pub start_us: u64,
     pub end_us: u64,
+}
+
+impl Copy {
+    fn attempt_kind(&self, attempt: u32) -> AttemptKind {
+        if attempt > 1 {
+            AttemptKind::SdkRetry
+        } else {
+            self.kind
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +139,7 @@ pub struct Report {
     all_arrival_latency: Latency,
     copy_operations: usize,
     pub transport_attempts: usize,
+    pub attempts_by_kind: BTreeMap<AttemptKind, AttemptStats>,
     pub sdk_invocations: usize,
     peak_copy_operations: usize,
     peak_copy_bytes: u64,
@@ -143,6 +180,64 @@ pub struct Observations<'a> {
     pub histograms: Vec<(u64, usize)>,
 }
 
+fn service_after(transport: &Transport, time: u64) -> u64 {
+    transport.service_start_us.map_or(0, |start| {
+        transport
+            .server_end_us
+            .unwrap()
+            .saturating_sub(start.max(time))
+    })
+}
+
+fn summarize_attempts(
+    reads: &mut [Read],
+    copies: &mut [Copy],
+    transports: &[Transport],
+) -> BTreeMap<AttemptKind, AttemptStats> {
+    let mut by_kind = BTreeMap::<AttemptKind, AttemptStats>::new();
+    for transport in transports {
+        let index = transport
+            .copy
+            .expect("transport belongs to an admitted copy");
+        let copy = &mut copies[index];
+        assert_eq!(
+            (transport.read, transport.replica),
+            (copy.read, copy.replica)
+        );
+        copy.attempts += 1;
+        assert_eq!(copy.attempts, transport.attempt);
+        let stats = by_kind
+            .entry(copy.attempt_kind(transport.attempt))
+            .or_default();
+        stats.attempts += 1;
+        let service_us = service_after(transport, 0);
+        stats.service_us += service_us;
+        if transport.cancelled {
+            stats.cancelled += 1;
+            stats.cancelled_service_us += service_us;
+        }
+        stats.post_read_service_us += service_after(transport, reads[copy.read as usize].end_us);
+        stats.delivered_bytes += transport.delivered_bytes;
+    }
+    for copy in copies {
+        let read = &mut reads[copy.read as usize];
+        if read.error.is_some() {
+            read.hedged |= copy.overlaps;
+            if copy.kind == AttemptKind::Primary {
+                read.primary = Some(copy.replica);
+            }
+        } else if copy.overlaps {
+            assert!(read.hedged);
+        }
+        if copy.won {
+            assert_eq!(read.winner, Some(copy.replica));
+            let kind = copy.attempt_kind(copy.attempts);
+            by_kind.get_mut(&kind).expect("winning attempt").wins += 1;
+        }
+    }
+    by_kind
+}
+
 impl Report {
     #[allow(clippy::too_many_lines)]
     pub fn new(
@@ -153,8 +248,8 @@ impl Report {
         observed: Observations<'_>,
     ) -> Self {
         let Observations {
-            reads,
-            copies,
+            mut reads,
+            mut copies,
             peak_copies,
             peak_bytes,
             backend: state,
@@ -174,24 +269,14 @@ impl Report {
         let completed = reads.iter().filter(|read| read.error.is_none()).count();
         assert!(peak_copies <= scenario.max_inflight_requests as usize);
         assert!(peak_bytes <= scenario.max_inflight_bytes);
-        let service_after = |transport: &Transport, time: u64| {
-            transport.service_start_us.map_or(0, |start| {
-                transport
-                    .server_end_us
-                    .unwrap()
-                    .saturating_sub(start.max(time))
-            })
-        };
-        let service_us = state
-            .transports
-            .iter()
-            .map(|transport| service_after(transport, 0))
-            .sum();
-        let post_read_service_us = state
-            .transports
-            .iter()
-            .map(|transport| service_after(transport, reads[transport.read as usize].end_us))
-            .sum();
+        let attempts_by_kind = summarize_attempts(&mut reads, &mut copies, &state.transports);
+        assert_eq!(
+            attempts_by_kind
+                .values()
+                .map(|stats| stats.wins)
+                .sum::<usize>(),
+            completed
+        );
         let mut chronological: Vec<_> = reads.iter().collect();
         chronological.sort_by_key(|read| read.completion_order);
         let mut impaired = vec![None; scenario.replicas.len()];
@@ -278,13 +363,15 @@ impl Report {
                 .iter()
                 .filter(|transport| transport.capacity_rejected)
                 .count(),
-            cancelled_transports: state
-                .transports
-                .iter()
-                .filter(|transport| transport.cancelled)
-                .count(),
-            service_us,
-            post_read_service_us,
+            cancelled_transports: attempts_by_kind.values().map(|stats| stats.cancelled).sum(),
+            service_us: attempts_by_kind
+                .values()
+                .map(|stats| stats.service_us)
+                .sum(),
+            post_read_service_us: attempts_by_kind
+                .values()
+                .map(|stats| stats.post_read_service_us)
+                .sum(),
             server_work_after_last_read_us: state
                 .transports
                 .iter()
@@ -311,11 +398,11 @@ impl Report {
                 .iter()
                 .map(|transport| transport.produced_bytes)
                 .sum(),
-            delivered_bytes: state
-                .transports
-                .iter()
-                .map(|transport| transport.delivered_bytes)
+            delivered_bytes: attempts_by_kind
+                .values()
+                .map(|stats| stats.delivered_bytes)
                 .sum(),
+            attempts_by_kind,
             useful_bytes: reads
                 .iter()
                 .filter(|read| read.error.is_none())
