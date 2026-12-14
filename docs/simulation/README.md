@@ -52,8 +52,10 @@ Fixtures cover errors, missing objects, stalls, overload, cancellation, and reco
 Warmup reads establish latency history; zero warmup tests cold starts. Admission
 reservations are independent of response size.
 
-Seeds control faults, jitter, and recovery probes. SDK retries use deterministic
-backoff. By default, histograms keep every observation until it ages out.
+Seeds control faults, jitter, and recovery probes. Each phase includes its
+size-dependent cost and jitter before rounding to the nearest millisecond.
+SDK retries use deterministic backoff. By default, histograms keep every
+observation until it ages out.
 Production sampling is unseeded, so repeat runs when comparing small differences.
 
 ## Fixtures
@@ -69,7 +71,10 @@ stalls and partial work on cancellation. The SDK path requires streaming.
 | S3 Standard, cold objects | one bucket in the region, objects 1 s to 1 h old | 27 ms, plus 80 ms when cold | 6 ms per MiB |
 | S3 Standard, cross-region | the local bucket and replicas in two other regions | 25, 85, 165 ms | 11 ms per MiB |
 | S3 Express One Zone | a directory bucket per AZ, the first local | 3, 4, 5 ms | 4 ms per MiB |
-| Buffered reads | one replica per AZ, the first local, objects up to 4 MiB | 1, 2, 2 ms plus 1 ms per MiB | 1 ms per MiB |
+| Buffered reads | one replica per AZ, the first local, objects up to 4 MiB | 1, 2, 2 ms plus 0.5 ms per MiB | 0.25 ms per MiB |
+
+The synthetic buffered profile gives a local 4 MiB read 3 ms of processing
+and 1 ms of transfer before jitter. Cachey sees a single 4 ms read.
 
 Exact-range fixtures read sizes log-uniformly from 1 KiB to each profile's largest
 response, starting cold. A sparse Express fixture reads once per second. Admission

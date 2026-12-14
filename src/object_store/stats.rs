@@ -112,14 +112,19 @@ impl RequestTimeline {
         )
     }
 
-    fn sample(&self, now: Instant, requested_bytes: u64, body_bytes: u64) -> Option<Sample> {
+    fn sample(
+        &self,
+        completed_at: Instant,
+        requested_bytes: u64,
+        body_bytes: u64,
+    ) -> Option<Sample> {
         let headers = self.headers();
-        let first_byte_at = headers.map_or(now, |headers| headers.at);
+        let first_byte_at = headers.map_or(completed_at, |headers| headers.at);
         Some(Sample {
             requested_bytes: requested_bytes.max(body_bytes),
             first_byte: first_byte_at.saturating_duration_since(self.started()?),
             body_bytes,
-            body: headers.map(|headers| now.saturating_duration_since(headers.at)),
+            body: headers.map(|headers| completed_at.saturating_duration_since(headers.at)),
         })
     }
 }
@@ -472,6 +477,7 @@ pub(super) enum Outcome {
     /// A validated response, including its actual size even if the backend omitted headers.
     Success {
         bytes: u64,
+        completed_at: Instant,
     },
     Failure,
     Overload,
@@ -526,25 +532,30 @@ impl Drop for ReplicaObservation<'_> {
         let now = Instant::now();
         stats.active -= 1;
         stats.untrack(self.timed);
-        let probe = self.probe.is_some();
-        // A response longer than expected shows the request was at least that large.
-        let requested_bytes = self
-            .requested_bytes
-            .max(self.timeline.announced_body_bytes().unwrap_or(0));
         match self.outcome {
-            Some(Outcome::Success { bytes }) => {
-                if let Some(sample) = self.timeline.sample(now, self.requested_bytes, bytes) {
+            Some(Outcome::Success {
+                bytes,
+                completed_at,
+            }) => {
+                let probe = self.probe.is_some();
+                if let Some(sample) =
+                    self.timeline
+                        .sample(completed_at, self.requested_bytes, bytes)
+                {
                     stats.record(now, &sample, probe);
                 }
                 stats.succeed(now, self.generation, probe);
                 return;
             }
-            None => {
-                stats.raise_routing_latency(now, now.duration_since(self.started), requested_bytes);
-            }
             Some(Outcome::Failure) => stats.fail(now, false),
             Some(Outcome::Overload) => stats.fail(now, true),
-            Some(Outcome::Neutral) => {}
+            Some(Outcome::Neutral) | None => {}
+        }
+        let requested_bytes = self
+            .requested_bytes
+            .max(self.timeline.announced_body_bytes().unwrap_or(0));
+        if self.outcome.is_none() {
+            stats.raise_routing_latency(now, now.duration_since(self.started), requested_bytes);
         }
         // An unvalidated copy still measures any headers it received.
         if let Some(first_byte) = self.timeline.first_byte() {
@@ -965,6 +976,13 @@ mod tests {
             .unwrap()
     }
 
+    fn success() -> Outcome {
+        Outcome::Success {
+            bytes: 4,
+            completed_at: Instant::now(),
+        }
+    }
+
     /// A copy of the 4-byte objects most tests read.
     fn begin<'a>(
         stats: &ReplicaStats,
@@ -1095,7 +1113,7 @@ mod tests {
             .collect::<Vec<_>>();
         begin(&stats, replica, None, &timeline).complete(Outcome::Failure);
         for observation in old {
-            observation.complete(Outcome::Success { bytes: 4 });
+            observation.complete(success());
         }
         advance(Duration::from_secs(300)).await;
         assert!(stats.entry(replica).lock().deprioritized);
@@ -1134,11 +1152,42 @@ mod tests {
             let observation = begin(&stats, &replicas[0], probe, &timeline);
             advance(Duration::from_millis(3)).await;
             timeline.receive_headers(4);
-            observation.complete(Outcome::Success { bytes: 4 });
+            observation.complete(success());
             assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
             let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
             assert_eq!(index, 0);
             assert!(probe.is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validated_latency_excludes_delayed_accounting() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        for (replica, streaming) in replicas.iter().zip([false, true]) {
+            let timeline = RequestTimeline::default();
+            let observation = begin_sized(&stats, replica, None, &timeline, 2);
+            timeline.start();
+            advance(Duration::from_millis(1)).await;
+            if streaming {
+                timeline.receive_headers(4);
+            }
+            advance(Duration::from_millis(3)).await;
+            let validated = success();
+            advance(Duration::from_millis(20)).await;
+            observation.complete(validated);
+
+            let model = stats.model(replica);
+            assert_eq!(model.request.tail(4), Some(Duration::from_millis(4)));
+            let first_byte_ms = if streaming { 1 } else { 4 };
+            assert_eq!(
+                model.first_byte.hedge_delay(4),
+                Some(Duration::from_millis(first_byte_ms))
+            );
+            assert_eq!(
+                model.body.hedge_delay(4),
+                streaming.then_some(Duration::from_millis(3))
+            );
         }
     }
 
@@ -1225,7 +1274,7 @@ mod tests {
             advance(Duration::from_millis(3)).await;
             if probe_succeeds {
                 timeline.receive_headers(4);
-                observation.complete(Outcome::Success { bytes: 4 });
+                observation.complete(success());
             } else {
                 observation.complete(Outcome::Failure);
             }

@@ -12,7 +12,7 @@ use self::{
     model::{Scenario, mix},
     report::{Copy, Health, Observations, Read, Report},
 };
-use super::{Backend, Downloader, S3RequestConfig};
+use super::{Backend, DownloadLimits, Downloader, S3RequestConfig};
 use crate::types::{ObjectKey, ReplicaList, ReplicaName};
 
 struct Controls {
@@ -126,7 +126,6 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn run<B: Backend>(
     backend: &SimulatedBackend,
     client: B,
@@ -159,35 +158,7 @@ async fn run<B: Backend>(
                     .map(|index| ReplicaName::new(format!("replica-{index}")).unwrap()),
             )
             .unwrap();
-            // Calibrate even replicas too slow for the campaign deadline.
-            let calibration = downloader
-                .clone()
-                .with_test_limits(super::DownloadLimits {
-                    download_timeout: Duration::from_secs(60),
-                    replica_timeout: Duration::from_secs(60),
-                    hedge_budget_percent: 0,
-                    ..scenario.limits()
-                })
-                .unwrap();
-            for (index, replica) in replicas.iter().enumerate() {
-                let singleton = ReplicaList::from(replica.clone());
-                for warm in 0..scenario.warmup_per_replica {
-                    let id = WARM_READ + index as u64 * 1_000_000 + u64::from(warm);
-                    let range = 0..scenario.read_request_bytes(seed, id);
-                    calibration
-                        .download(
-                            &singleton,
-                            ObjectKey::new(format!("read-{id}")).unwrap(),
-                            &range,
-                            None,
-                            config,
-                        )
-                        .await
-                        .expect("healthy calibration read");
-                }
-            }
-            backend.drain().await;
-            backend.reset();
+            calibrate(backend, &downloader, &replicas, config).await;
             let epoch = backend.state.lock().epoch;
             {
                 let mut state = controls.state.lock();
@@ -197,75 +168,7 @@ async fn run<B: Backend>(
                 state.peak_bytes = 0;
             }
             let reads = futures::future::join_all((0..scenario.reads()).map(|id| {
-                let downloader = &downloader;
-                let replicas = &replicas;
-                async move {
-                    let at_ms = scenario.arrival_ms(id as u64);
-                    sleep_until(epoch + Duration::from_millis(at_ms)).await;
-                    let object = ObjectKey::new(format!("read-{id}")).unwrap();
-                    let body_bytes = scenario.read_body_bytes(seed, id as u64);
-                    let range = 0..scenario.read_request_bytes(seed, id as u64);
-                    let operation = downloader.download(replicas, object, &range, None, config);
-                    tokio::pin!(operation);
-                    let result = if let Some(cancel_ms) = scenario.cancel_read_after_ms {
-                        tokio::select! {
-                            biased;
-                            () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
-                            result = &mut operation => Some(result),
-                        }
-                    } else {
-                        Some(operation.await)
-                    };
-                    let end_us = epoch.elapsed().as_micros() as u64;
-                    let completion_order = CONTROLS.with(|controls| {
-                        let mut state = controls.state.lock();
-                        let order = state.completed_reads;
-                        state.completed_reads += 1;
-                        order
-                    });
-                    let (error, primary, winner, hedged, hedge) = match result {
-                        Some(Ok(output)) => {
-                            assert_eq!(output.piece.data.len(), body_bytes);
-                            (
-                                None,
-                                Some(output.primary_replica_idx),
-                                Some(output.used_replica_idx),
-                                output.hedged,
-                                output.hedge.map(|hedge| hedge.labels().join("/")),
-                            )
-                        }
-                        Some(Err(error)) => (
-                            Some(report::error_name(&error).to_owned()),
-                            None,
-                            None,
-                            false,
-                            None,
-                        ),
-                        None => (Some("caller_cancelled".to_owned()), None, None, false, None),
-                    };
-                    let mut health = vec![];
-                    downloader.observe_replica_metrics(|replica, metrics| {
-                        health.push(Health {
-                            replica: replica.strip_prefix("replica-").unwrap().parse().unwrap(),
-                            deprioritized: metrics.deprioritized,
-                            recovery_successes: metrics.recovery_successes,
-                        });
-                    });
-                    health.sort_by_key(|health| health.replica);
-                    Read {
-                        id: id as u64,
-                        body_bytes,
-                        completion_order,
-                        arrival_us: at_ms * 1000,
-                        end_us,
-                        error,
-                        primary,
-                        winner,
-                        hedged,
-                        hedge,
-                        health,
-                    }
-                }
+                simulate_read(backend, &downloader, &replicas, config, epoch, id as u64)
             }))
             .await;
             let client_finished_us = epoch.elapsed().as_micros() as u64;
@@ -280,9 +183,13 @@ async fn run<B: Backend>(
                 );
             }
             let (copies, peak_copies, peak_bytes) = {
-                let state = controls.state.lock();
+                let mut state = controls.state.lock();
                 assert_eq!(state.active_copies, 0);
-                (state.copies.clone(), state.peak_copies, state.peak_bytes)
+                (
+                    std::mem::take(&mut state.copies),
+                    state.peak_copies,
+                    state.peak_bytes,
+                )
             };
             Report::new(
                 scenario.clone(),
@@ -301,6 +208,125 @@ async fn run<B: Backend>(
             )
         })
         .await
+}
+
+async fn calibrate<B: Backend>(
+    backend: &SimulatedBackend,
+    downloader: &Downloader<B>,
+    replicas: &ReplicaList,
+    config: &B::Config,
+) {
+    let scenario = &backend.scenario;
+    if scenario.warmup_per_replica == 0 {
+        return;
+    }
+
+    // Calibrate even replicas too slow for the campaign deadline.
+    let calibration = downloader
+        .clone()
+        .with_test_limits(DownloadLimits {
+            download_timeout: Duration::from_secs(60),
+            replica_timeout: Duration::from_secs(60),
+            hedge_budget_percent: 0,
+            ..scenario.limits()
+        })
+        .unwrap();
+    for (index, replica) in replicas.iter().enumerate() {
+        let singleton = ReplicaList::from(replica.clone());
+        for warm in 0..scenario.warmup_per_replica {
+            let id = WARM_READ + index as u64 * 1_000_000 + u64::from(warm);
+            let range = 0..scenario.read_request_bytes(backend.seed, id);
+            calibration
+                .download(
+                    &singleton,
+                    ObjectKey::new(format!("read-{id}")).unwrap(),
+                    &range,
+                    None,
+                    config,
+                )
+                .await
+                .expect("healthy calibration read");
+        }
+    }
+    backend.drain().await;
+    backend.reset();
+}
+
+async fn simulate_read<B: Backend>(
+    backend: &SimulatedBackend,
+    downloader: &Downloader<B>,
+    replicas: &ReplicaList,
+    config: &B::Config,
+    epoch: Instant,
+    id: u64,
+) -> Read {
+    let scenario = &backend.scenario;
+    let seed = backend.seed;
+    let at_ms = scenario.arrival_ms(id);
+    sleep_until(epoch + Duration::from_millis(at_ms)).await;
+    let object = ObjectKey::new(format!("read-{id}")).unwrap();
+    let body_bytes = scenario.read_body_bytes(seed, id);
+    let range = 0..scenario.read_request_bytes(seed, id);
+    let operation = downloader.download(replicas, object, &range, None, config);
+    tokio::pin!(operation);
+    let result = if let Some(cancel_ms) = scenario.cancel_read_after_ms {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
+            result = &mut operation => Some(result),
+        }
+    } else {
+        Some(operation.await)
+    };
+    let end_us = epoch.elapsed().as_micros() as u64;
+    let completion_order = CONTROLS.with(|controls| {
+        let mut state = controls.state.lock();
+        let order = state.completed_reads;
+        state.completed_reads += 1;
+        order
+    });
+    let (error, primary, winner, hedged, hedge) = match result {
+        Some(Ok(output)) => {
+            assert_eq!(output.piece.data.len(), body_bytes);
+            (
+                None,
+                Some(output.primary_replica_idx),
+                Some(output.used_replica_idx),
+                output.hedged,
+                output.hedge.map(|hedge| hedge.labels().join("/")),
+            )
+        }
+        Some(Err(error)) => (
+            Some(report::error_name(&error).to_owned()),
+            None,
+            None,
+            false,
+            None,
+        ),
+        None => (Some("caller_cancelled".to_owned()), None, None, false, None),
+    };
+    let mut health = vec![];
+    downloader.observe_replica_metrics(|replica, metrics| {
+        health.push(Health {
+            replica: replica.strip_prefix("replica-").unwrap().parse().unwrap(),
+            deprioritized: metrics.deprioritized,
+            recovery_successes: metrics.recovery_successes,
+        });
+    });
+    health.sort_by_key(|health| health.replica);
+    Read {
+        id,
+        body_bytes,
+        completion_order,
+        arrival_us: at_ms * 1000,
+        end_us,
+        error,
+        primary,
+        winner,
+        hedged,
+        hedge,
+        health,
+    }
 }
 
 fn scenario_named(name: &str) -> Scenario {
@@ -437,8 +463,12 @@ async fn assert_stalls_are_rescued(
         let late = |read: &Read| read.latency_us() > bound_ms(&scenario, read.body_bytes) * 1000;
         let report = simulate(scenario.clone(), seed, false, true).await;
         assert_eq!(report.completed, report.arrivals, "seed {seed}");
-        let (rescued, unhedged): (Vec<_>, Vec<_>) =
-            report.reads.iter().flatten().partition(|read| read.hedged);
+        let reads = report.reads.as_deref().unwrap();
+        assert!(
+            reads.iter().all(|read| read.latency_us() > 0),
+            "seed {seed}"
+        );
+        let (rescued, unhedged): (Vec<_>, Vec<_>) = reads.iter().partition(|read| read.hedged);
         assert!(
             rescued.len() >= min_rescued,
             "seed {seed}: {}",

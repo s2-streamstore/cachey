@@ -474,19 +474,17 @@ impl SimulatedBackend {
     ) {
         let transport = self.state.lock().transports[index].clone();
         let replica = &self.scenario.replicas[transport.replica];
-        let jitter = |millis: u64, domain| {
-            let percent = i128::from(self.scenario.jitter_percent);
-            let adjustment = i128::from(
-                draw(
-                    self.seed,
-                    transport.read,
-                    transport.replica,
-                    transport.invocation,
-                    transport.attempt,
-                    domain,
-                ) % 201,
-            ) - 100;
-            (i128::from(millis) * (10_000 + percent * adjustment) / 10_000) as u64
+        let jitter = |millis: f64, domain| {
+            let sample = draw(
+                self.seed,
+                transport.read,
+                transport.replica,
+                transport.invocation,
+                transport.attempt,
+                domain,
+            ) % 201;
+            let adjustment = (sample as f64 - 100.0) * f64::from(self.scenario.jitter_percent);
+            (millis * (10_000.0 + adjustment) / 10_000.0).round() as u64
         };
         let mut headers_ms = jitter(replica.headers_ms(body_bytes), 1000);
         let mut body_ms = jitter(replica.body_ms(body_bytes), 1001);
@@ -511,7 +509,9 @@ impl SimulatedBackend {
                 .lock()
                 .warm_at
                 .entry((transport.read, transport.replica))
-                .or_insert_with(|| headers_at + Duration::from_millis(jitter(cold_ms, 1002)));
+                .or_insert_with(|| {
+                    headers_at + Duration::from_millis(jitter(cold_ms as f64, 1002))
+                });
             headers_at = headers_at.max(warm_at);
         }
         let response = Response {

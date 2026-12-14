@@ -324,7 +324,7 @@ impl ReplicaOperation<'_> {
     async fn execute(
         mut self,
         admission: Option<DownloadPermit>,
-        fetch: impl AsyncFnOnce(Instant) -> Result<ObjectPiece, DownloadError>,
+        fetch: impl AsyncFnOnce(Instant) -> Result<(ObjectPiece, Instant), DownloadError>,
     ) -> Result<ObjectPiece, DownloadError> {
         let _admission = if let Some(permit) = admission {
             permit
@@ -378,20 +378,25 @@ impl ReplicaOperation<'_> {
                 }
             }
         };
+        let error = match result {
+            Ok((piece, completed_at)) => {
+                observation.complete(Outcome::Success {
+                    bytes: piece.data.len() as u64,
+                    completed_at,
+                });
+                return Ok(piece);
+            }
+            Err(error) => error,
+        };
         // The backend can observe the shared deadline before the expiry timer is polled.
-        let expired = matches!(result, Err(DownloadError::Timeout { .. }))
-            && Instant::now() >= replica_deadline;
-        let outcome = match &result {
-            Ok(piece) => Outcome::Success {
-                bytes: piece.data.len() as u64,
-            },
-            Err(error) => match error.health_outcome(self.timeout_allowance()) {
-                Outcome::Failure if expired && !self.deadline.report_expiry() => Outcome::Neutral,
-                outcome => outcome,
-            },
+        let expired =
+            matches!(error, DownloadError::Timeout { .. }) && Instant::now() >= replica_deadline;
+        let outcome = match error.health_outcome(self.timeout_allowance()) {
+            Outcome::Failure if expired && !self.deadline.report_expiry() => Outcome::Neutral,
+            outcome => outcome,
         };
         observation.complete(outcome);
-        result
+        Err(error)
     }
 }
 
@@ -540,7 +545,7 @@ impl DownloadScheduler {
         &self,
         read: &dyn PreparedRead,
         attempt: ReadAttempt<'_>,
-    ) -> Result<ObjectPiece, DownloadError> {
+    ) -> Result<(ObjectPiece, Instant), DownloadError> {
         let ReadAttempt {
             range, timeline, ..
         } = attempt;
@@ -566,8 +571,9 @@ impl DownloadScheduler {
                 "Replica announced {announced} bytes but returned {bytes}"
             )));
         }
+        let completed_at = Instant::now();
         self.shared.throughput.lock().record(piece.data.len());
-        Ok(piece)
+        Ok((piece, completed_at))
     }
 }
 
