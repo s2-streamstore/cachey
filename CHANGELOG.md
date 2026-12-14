@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/s2-streamstore/cachey/compare/0.13.8...0.14.0) - 2026-12-14
+
+### Added
+
+- [**breaking**] support named storage clients and replica selection ([#245](https://github.com/s2-streamstore/cachey/pull/245))
+
+### Fixed
+
+- *(server)* keep HTTP/2 connections alive across cancelled prefetch batches ([#243](https://github.com/s2-streamstore/cachey/pull/243))
+
+### Other
+
+- *(deps)* upgrade eligible Rust dependencies ([#246](https://github.com/s2-streamstore/cachey/pull/246))
+
 ## [0.13.8](https://github.com/s2-streamstore/cachey/compare/0.13.7...0.13.8) - 2026-12-05
 
 ### Fixed
