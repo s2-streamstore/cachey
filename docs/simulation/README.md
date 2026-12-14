@@ -1,7 +1,9 @@
 # Replica read simulation
 
-The harness tests the downloader and AWS SDK against a simulated backend using
-paused Tokio time.
+The harness runs the downloader against a simulated [backend](../backends.md)
+using paused Tokio time. Fixtures with `sdk_attempts > 1` route through the
+real S3 client so the SDK handles retries and backoff. Both paths share the
+same simulated replicas, queues, and faults.
 
 ## Running
 
@@ -31,13 +33,31 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 [Fixtures](../../tests/scenarios/replica_reads.json) inherit omitted fields from
 [model defaults](../../src/object_store/simulation/model.rs). Reports include the
 resolved configuration, seed, sampling mode, Git revision, and dirty-tree flag.
-`hedges` counts early hedges of successful reads by phase, target, and outcome, as
-`cachey_hedges_total` does.
+
+## Reading a report
+
+`overlapping_reads` counts reads that had multiple admitted copies in flight
+at once, including failed and cancelled reads. A queued copy or a sequential
+retry alone doesn't count. `hedges` follows `cachey_hedges_total` and counts
+early hedges of successful reads by phase, target, and outcome.
+
+`attempts_by_kind` accounts for each wire attempt once. The first attempt of
+each copy is a `primary`, `early_hedge`, `deadline_rescue`, `fallback` to another
+replica after an error, or `body_retry` on the same replica. Further attempts
+within that SDK call count as `sdk_retry`. A win goes to the attempt that
+returned the winning response. Attempts sum to `transport_attempts` and wins
+sum to `completed`. `sdk_invocations` is zero for direct reads.
+
+`service_us` measures time occupying a server slot, excluding queueing.
+`cancelled_service_us` counts all service time of cancelled attempts.
+`post_read_service_us` counts only work after the read ended. These two
+subsets can overlap. With tracing enabled, `transports[].copy` indexes
+`copies` so even concurrent requests to the same replica can be told apart.
 
 ## Model
 
-Replicas have limited service slots and queues. Queue overflow returns `SlowDown`;
-cancellation can leave work running for a configurable delay.
+Replicas have limited service slots and queues. Queue overflow signals overload
+(`SlowDown` on S3). Cancellation can leave work running for a configurable delay.
 
 A replica's `hot_cache` models S3 Standard's cache: an object is cold once its age in
 milliseconds times its size in MiB exceeds `hot_mib_ms`, and a cold read adds
@@ -49,22 +69,29 @@ Fixtures cover errors, missing objects, stalls, overload, cancellation, and reco
 Warmup reads establish latency history; zero warmup tests cold starts. Admission
 reservations are independent of response size.
 
-Seeds control faults, jitter, and recovery probes. SDK retries use deterministic
-backoff. By default, histograms keep every observation until it ages out.
+Seeds control faults, jitter, and recovery probes. Each phase includes its
+size-dependent cost and jitter before rounding to the nearest millisecond.
+SDK retries use deterministic backoff. By default, histograms keep every
+observation until it ages out.
 Production sampling is unseeded, so repeat runs when comparing small differences.
 
 ## Fixtures
 
-The S3 model streams bodies after headers. The buffered model reads the range
-before headers, then serves it from memory.
+With `delivery: "streaming"` (the default), the backend reports headers before
+transferring the body. With `delivery: "buffered"`, the downloader sees only
+the completed range. Both modes model processing and transfer time, including
+stalls and partial work on cancellation. The SDK path requires streaming.
 
-| Profile | Replicas | Before headers | After headers |
+| Profile | Replicas | Processing | Transfer |
 |---------|----------|----------------|---------------|
 | S3 Standard | one bucket in the region | 25 ms | 11 ms per MiB |
 | S3 Standard, cold objects | one bucket in the region, objects 1 s to 1 h old | 27 ms, plus 80 ms when cold | 6 ms per MiB |
 | S3 Standard, cross-region | the local bucket and replicas in two other regions | 25, 85, 165 ms | 11 ms per MiB |
 | S3 Express One Zone | a directory bucket per AZ, the first local | 3, 4, 5 ms | 4 ms per MiB |
-| Buffered reads | one replica per AZ, the first local, objects up to 4 MiB | 1, 2, 2 ms plus 1 ms per MiB | 1 ms per MiB |
+| Buffered reads | one replica per AZ, the first local, objects up to 4 MiB | 1, 2, 2 ms plus 0.5 ms per MiB | 0.25 ms per MiB |
+
+The synthetic buffered profile gives a local 4 MiB read 3 ms of processing
+and 1 ms of transfer before jitter. Cachey sees a single 4 ms read.
 
 Exact-range fixtures read sizes log-uniformly from 1 KiB to each profile's largest
 response, starting cold. A sparse Express fixture reads once per second. Admission

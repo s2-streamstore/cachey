@@ -209,7 +209,8 @@ impl<'a> ReadAttempt<'a> {
 
 impl<B: Backend + ?Sized> ReadRequest<'_, B> {
     /// Streaming backends report the validated response length before reading the body
-    /// so Cachey can time a body hedge. Buffered backends can omit this.
+    /// so Cachey can time a body hedge. Omit this for buffered reads so their full latency
+    /// trains the first-byte and request models only.
     pub fn received_headers(&self, body_bytes: u64) {
         self.timeline.receive_headers(body_bytes);
     }
@@ -320,11 +321,11 @@ impl ReplicaOperation<'_> {
         )
     }
 
-    async fn execute<T>(
+    async fn execute(
         mut self,
         admission: Option<DownloadPermit>,
-        fetch: impl AsyncFnOnce(Instant) -> Result<T, DownloadError>,
-    ) -> Result<T, DownloadError> {
+        fetch: impl AsyncFnOnce(Instant) -> Result<(ObjectPiece, Instant), DownloadError>,
+    ) -> Result<ObjectPiece, DownloadError> {
         let _admission = if let Some(permit) = admission {
             permit
         } else {
@@ -377,18 +378,25 @@ impl ReplicaOperation<'_> {
                 }
             }
         };
+        let error = match result {
+            Ok((piece, completed_at)) => {
+                observation.complete(Outcome::Success {
+                    bytes: piece.data.len() as u64,
+                    completed_at,
+                });
+                return Ok(piece);
+            }
+            Err(error) => error,
+        };
         // The backend can observe the shared deadline before the expiry timer is polled.
-        let expired = matches!(result, Err(DownloadError::Timeout { .. }))
-            && Instant::now() >= replica_deadline;
-        let outcome = match &result {
-            Ok(_) => Outcome::Success,
-            Err(error) => match error.health_outcome(self.timeout_allowance()) {
-                Outcome::Failure if expired && !self.deadline.report_expiry() => Outcome::Neutral,
-                outcome => outcome,
-            },
+        let expired =
+            matches!(error, DownloadError::Timeout { .. }) && Instant::now() >= replica_deadline;
+        let outcome = match error.health_outcome(self.timeout_allowance()) {
+            Outcome::Failure if expired && !self.deadline.report_expiry() => Outcome::Neutral,
+            outcome => outcome,
         };
         observation.complete(outcome);
-        result
+        Err(error)
     }
 }
 
@@ -537,7 +545,7 @@ impl DownloadScheduler {
         &self,
         read: &dyn PreparedRead,
         attempt: ReadAttempt<'_>,
-    ) -> Result<ObjectPiece, DownloadError> {
+    ) -> Result<(ObjectPiece, Instant), DownloadError> {
         let ReadAttempt {
             range, timeline, ..
         } = attempt;
@@ -556,17 +564,16 @@ impl DownloadScheduler {
                 "Replica returned an invalid range length".into(),
             ));
         }
-        if let Some(announced) = timeline.announced_body_bytes() {
-            if announced != bytes {
-                return Err(DownloadError::InvalidResponse(format!(
-                    "Replica announced {announced} bytes but returned {bytes}"
-                )));
-            }
-        } else {
-            timeline.receive_headers(bytes);
+        if let Some(announced) = timeline.announced_body_bytes()
+            && announced != bytes
+        {
+            return Err(DownloadError::InvalidResponse(format!(
+                "Replica announced {announced} bytes but returned {bytes}"
+            )));
         }
+        let completed_at = Instant::now();
         self.shared.throughput.lock().record(piece.data.len());
-        Ok(piece)
+        Ok((piece, completed_at))
     }
 }
 
@@ -1541,7 +1548,7 @@ mod tests {
                         requested_bytes: page,
                         first_byte: Duration::from_millis(first_byte_ms),
                         body_bytes,
-                        body: Duration::from_millis(body_ms),
+                        body: Some(Duration::from_millis(body_ms)),
                     },
                 );
             }
@@ -1619,7 +1626,7 @@ mod tests {
                 if headers {
                     timeline.receive_headers(16 * MIB);
                 }
-                std::future::pending::<Result<(), DownloadError>>().await
+                std::future::pending().await
             })
             .await;
             assert!(
@@ -2042,7 +2049,7 @@ mod tests {
                     requested_bytes: 4,
                     first_byte: Duration::from_millis(10),
                     body_bytes: 4,
-                    body: Duration::from_micros(body_tail_us),
+                    body: Some(Duration::from_micros(body_tail_us)),
                 },
             );
             let result =
@@ -2489,7 +2496,9 @@ mod tests {
             unmeasured: Duration::from_millis(5),
             probe: None,
         }
-        .execute(Some(permit), async |_| Ok(()))
+        .execute(Some(permit), async |_| {
+            unreachable!("expired before dispatch")
+        })
         .await;
         assert!(matches!(result, Err(DownloadError::Timeout { .. })));
         assert_eq!(script.requests.load(Ordering::SeqCst), 0);

@@ -968,59 +968,61 @@
   },
   {
     "name": "buffered_healthy",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
       "max_bytes": 4194304,
       "probability_ppm": 300000
     },
-    "jitter_percent": 10,
+    "jitter_percent": 20,
     "hedge_percent": 5,
     "request_bytes": 4194304,
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       }
     ]
   },
   {
     "name": "buffered_stalls",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
       "max_bytes": 4194304,
       "probability_ppm": 300000
     },
-    "jitter_percent": 10,
+    "jitter_percent": 20,
     "hedge_percent": 5,
     "request_bytes": 4194304,
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       }
     ],
     "faults": [
@@ -1048,13 +1050,14 @@
   },
   {
     "name": "buffered_zone_loss",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
       "max_bytes": 4194304,
       "probability_ppm": 300000
     },
-    "jitter_percent": 10,
+    "jitter_percent": 20,
     "hedge_percent": 5,
     "request_bytes": 4194304,
     "faults": [
@@ -1069,30 +1072,31 @@
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       }
     ]
   },
   {
     "name": "buffered_missing_chunks",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
       "max_bytes": 4194304,
       "probability_ppm": 300000
     },
-    "jitter_percent": 10,
+    "jitter_percent": 20,
     "hedge_percent": 5,
     "request_bytes": 4194304,
     "faults": [
@@ -1108,45 +1112,46 @@
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       }
     ]
   },
   {
     "name": "buffered_overload",
+    "delivery": "buffered",
     "interval_ms": 4,
     "download_timeout_ms": 500,
     "replica_timeout_ms": 500,
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 8
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 8
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 8
       }
@@ -1165,6 +1170,7 @@
   },
   {
     "name": "buffered_overload_delayed_cancel",
+    "delivery": "buffered",
     "interval_ms": 4,
     "download_timeout_ms": 500,
     "replica_timeout_ms": 500,
@@ -1172,22 +1178,22 @@
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 8
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 8
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 8
       }
@@ -1206,23 +1212,25 @@
   },
   {
     "name": "buffered_admission_bursts",
+    "delivery": "buffered",
     "interval_ms": 200,
     "burst": 128,
     "body_bytes": 4194304,
     "request_bytes": 4194304,
-    "jitter_percent": 10,
+    "jitter_percent": 20,
     "warmup_per_replica": 2,
     "max_inflight_bytes": 33554432,
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       }
     ]
   },
   {
     "name": "buffered_cancel_storm",
+    "delivery": "buffered",
     "duration_ms": 3000,
     "interval_ms": 5,
     "cancel_read_after_ms": 20,
@@ -1230,22 +1238,22 @@
     "replicas": [
       {
         "headers_ms": 41,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 4
       },
       {
         "headers_ms": 41,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 4
       },
       {
         "headers_ms": 41,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 4
       }
@@ -1253,6 +1261,7 @@
   },
   {
     "name": "buffered_cancel_immediate",
+    "delivery": "buffered",
     "duration_ms": 3000,
     "interval_ms": 5,
     "cancel_read_after_ms": 20,
@@ -1260,22 +1269,22 @@
     "replicas": [
       {
         "headers_ms": 41,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 4
       },
       {
         "headers_ms": 41,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 4
       },
       {
         "headers_ms": 41,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1,
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25,
         "slots": 1,
         "queue": 4
       }
@@ -1533,6 +1542,7 @@
   },
   {
     "name": "buffered_exact_ranges_healthy",
+    "delivery": "buffered",
     "duration_ms": 12000,
     "interval_ms": 20,
     "warmup_per_replica": 0,
@@ -1543,28 +1553,29 @@
       "log_uniform": true,
       "probability_ppm": 1000000
     },
-    "jitter_percent": 10,
+    "jitter_percent": 20,
     "hedge_percent": 5,
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       }
     ]
   },
   {
     "name": "buffered_exact_ranges_stalls",
+    "delivery": "buffered",
     "duration_ms": 12000,
     "interval_ms": 20,
     "warmup_per_replica": 0,
@@ -1575,23 +1586,23 @@
       "log_uniform": true,
       "probability_ppm": 1000000
     },
-    "jitter_percent": 10,
+    "jitter_percent": 20,
     "hedge_percent": 5,
     "replicas": [
       {
         "headers_ms": 1,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       },
       {
         "headers_ms": 2,
-        "headers_ms_per_mib": 1,
-        "body_ms_per_mib": 1
+        "headers_ms_per_mib": 0.5,
+        "body_ms_per_mib": 0.25
       }
     ],
     "faults": [

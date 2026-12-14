@@ -4,21 +4,17 @@ mod report;
 
 use std::{sync::Arc, time::Duration};
 
-use aws_sdk_s3::config::{Credentials, Region, retry::RetryConfig};
-use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
 use parking_lot::Mutex;
 use tokio::time::{Instant, sleep_until};
 
+pub(super) use self::report::AttemptKind;
 use self::{
-    backend::{Backend, WARM_READ},
+    backend::{SimulatedBackend, WARM_READ},
     model::{Scenario, mix},
     report::{Copy, Health, Observations, Read, Report},
 };
-use super::{Downloader, S3RequestConfig};
-use crate::{
-    service::SlidingThroughput,
-    types::{ObjectKey, ReplicaList, ReplicaName},
-};
+use super::{Backend, DownloadLimits, Downloader, S3RequestConfig};
+use crate::types::{ObjectKey, ReplicaList, ReplicaName};
 
 struct Controls {
     capacity: Option<usize>,
@@ -38,6 +34,7 @@ struct ControlState {
 }
 
 tokio::task_local! { static CONTROLS: Arc<Controls>; }
+tokio::task_local! { static COPY_INDEX: usize; }
 
 pub(super) fn histogram_capacity() -> Option<usize> {
     CONTROLS
@@ -56,10 +53,11 @@ pub(super) fn recovery_delay() -> Option<Duration> {
         .ok()
 }
 
-pub(super) struct CopyGuard {
+struct CopyGuard {
     controls: Arc<Controls>,
     index: usize,
     bytes: u64,
+    won: bool,
 }
 
 impl Drop for CopyGuard {
@@ -67,49 +65,96 @@ impl Drop for CopyGuard {
         let mut state = self.controls.state.lock();
         let now = state.epoch.elapsed().as_micros() as u64;
         state.copies[self.index].end_us = now;
+        state.copies[self.index].won = self.won;
         state.active_copies -= 1;
         state.active_bytes -= self.bytes;
     }
 }
 
-pub(super) fn record_copy(object: &ObjectKey, name: &ReplicaName, bytes: u64) -> Option<CopyGuard> {
-    CONTROLS
-        .try_with(|controls| {
-            let read = object
-                .strip_prefix("read-")
-                .expect("simulation object")
-                .parse()
-                .unwrap();
-            let replica = name
-                .strip_prefix("replica-")
-                .expect("simulation replica")
-                .parse()
-                .unwrap();
-            let mut state = controls.state.lock();
-            let index = state.copies.len();
-            let start_us = state.epoch.elapsed().as_micros() as u64;
-            state.active_copies += 1;
-            state.peak_copies = state.peak_copies.max(state.active_copies);
-            state.active_bytes += bytes;
-            state.peak_bytes = state.peak_bytes.max(state.active_bytes);
-            state.copies.push(Copy {
-                read,
-                replica,
-                start_us,
-                end_us: 0,
-            });
-            CopyGuard {
-                controls: controls.clone(),
-                index,
-                bytes,
-            }
-        })
-        .ok()
+pub(super) async fn record_copy<T, E>(
+    object: &ObjectKey,
+    name: &ReplicaName,
+    bytes: u64,
+    kind: AttemptKind,
+    overlaps: bool,
+    fetch: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let Ok(mut guard) = CONTROLS.try_with(|controls| {
+        let read = object
+            .strip_prefix("read-")
+            .expect("simulation object")
+            .parse()
+            .unwrap();
+        let replica = name
+            .strip_prefix("replica-")
+            .expect("simulation replica")
+            .parse()
+            .unwrap();
+        let mut state = controls.state.lock();
+        let index = state.copies.len();
+        let start_us = state.epoch.elapsed().as_micros() as u64;
+        state.active_copies += 1;
+        state.peak_copies = state.peak_copies.max(state.active_copies);
+        state.active_bytes += bytes;
+        state.peak_bytes = state.peak_bytes.max(state.active_bytes);
+        state.copies.push(Copy {
+            read,
+            replica,
+            kind,
+            overlaps,
+            won: false,
+            attempts: 0,
+            start_us,
+            end_us: 0,
+        });
+        CopyGuard {
+            controls: controls.clone(),
+            index,
+            bytes,
+            won: false,
+        }
+    }) else {
+        return fetch.await;
+    };
+    // Retries and simultaneous copies on the same replica must remain distinguishable.
+    let result = COPY_INDEX.scope(guard.index, fetch).await;
+    guard.won = result.is_ok();
+    result
 }
 
-#[allow(clippy::too_many_lines)]
 async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: bool) -> Report {
     scenario.validate().expect("valid scenario");
+    let backend = SimulatedBackend::new(Arc::new(scenario), seed);
+    if backend.scenario.sdk_attempts > 1 {
+        run(
+            &backend,
+            backend.s3_client(),
+            &S3RequestConfig::default(),
+            native_reservoir,
+            trace,
+        )
+        .await
+    } else {
+        run(
+            &backend,
+            backend.clone(),
+            &backend.scenario.delivery,
+            native_reservoir,
+            trace,
+        )
+        .await
+    }
+}
+
+async fn run<B: Backend>(
+    backend: &SimulatedBackend,
+    client: B,
+    config: &B::Config,
+    native_reservoir: bool,
+    trace: bool,
+) -> Report {
+    let scenario = backend.scenario.as_ref();
+    let seed = backend.seed;
     let controls = Arc::new(Controls {
         capacity: (!native_reservoir)
             .then_some(scenario.reads() * 2 + scenario.warmup_per_replica as usize + 16),
@@ -127,70 +172,13 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
     });
     CONTROLS
         .scope(controls.clone(), async {
-            let scenario = Arc::new(scenario);
-            let backend = Backend::new(scenario.clone(), seed);
-            let connector = SharedHttpConnector::new(backend.clone());
-            let retry = RetryConfig::standard()
-                .with_max_attempts(scenario.sdk_attempts)
-                .with_initial_backoff(Duration::from_millis(scenario.sdk_backoff_ms))
-                .with_max_backoff(Duration::from_millis(scenario.sdk_backoff_ms))
-                .with_use_static_exponential_base(true);
-            let config = aws_sdk_s3::Config::builder()
-                .behavior_version(aws_config::BehaviorVersion::latest())
-                .credentials_provider(Credentials::new(
-                    "simulation",
-                    "simulation",
-                    None,
-                    None,
-                    "simulation",
-                ))
-                .region(Region::new("us-east-1"))
-                .endpoint_url("http://simulation.invalid")
-                .force_path_style(true)
-                .retry_config(retry)
-                .retry_partition(crate::object_store::isolated_retry_partition())
-                .http_client(http_client_fn(move |_, _| connector.clone()))
-                .build();
-            let downloader = Downloader::new(
-                aws_sdk_s3::Client::from_conf(config),
-                scenario.limits(),
-                Arc::new(Mutex::new(SlidingThroughput::default())),
-            )
-            .unwrap();
+            let downloader = Downloader::new(client, scenario.limits(), Arc::default()).unwrap();
             let replicas = ReplicaList::new(
                 (0..scenario.replicas.len())
                     .map(|index| ReplicaName::new(format!("replica-{index}")).unwrap()),
             )
             .unwrap();
-            for (index, replica) in replicas.iter().enumerate() {
-                let singleton = ReplicaList::from(replica.clone());
-                for warm in 0..scenario.warmup_per_replica {
-                    let id = WARM_READ + index as u64 * 1_000_000 + u64::from(warm);
-                    let range = 0..scenario.read_request_bytes(seed, id);
-                    // Calibrate even replicas too slow for the campaign deadline.
-                    let calibration = downloader
-                        .clone()
-                        .with_test_limits(super::DownloadLimits {
-                            download_timeout: Duration::from_secs(60),
-                            replica_timeout: Duration::from_secs(60),
-                            hedge_budget_percent: 0,
-                            ..scenario.limits()
-                        })
-                        .unwrap();
-                    calibration
-                        .download(
-                            &singleton,
-                            ObjectKey::new(format!("read-{id}")).unwrap(),
-                            &range,
-                            None,
-                            &S3RequestConfig::default(),
-                        )
-                        .await
-                        .expect("healthy calibration read");
-                }
-            }
-            backend.drain().await;
-            backend.reset();
+            calibrate(backend, &downloader, &replicas, config).await;
             let epoch = backend.state.lock().epoch;
             {
                 let mut state = controls.state.lock();
@@ -200,77 +188,7 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
                 state.peak_bytes = 0;
             }
             let reads = futures::future::join_all((0..scenario.reads()).map(|id| {
-                let downloader = &downloader;
-                let replicas = &replicas;
-                let scenario = &scenario;
-                async move {
-                    let at_ms = scenario.arrival_ms(id as u64);
-                    sleep_until(epoch + Duration::from_millis(at_ms)).await;
-                    let object = ObjectKey::new(format!("read-{id}")).unwrap();
-                    let config = S3RequestConfig::default();
-                    let body_bytes = scenario.read_body_bytes(seed, id as u64);
-                    let range = 0..scenario.read_request_bytes(seed, id as u64);
-                    let operation = downloader.download(replicas, object, &range, None, &config);
-                    tokio::pin!(operation);
-                    let result = if let Some(cancel_ms) = scenario.cancel_read_after_ms {
-                        tokio::select! {
-                            biased;
-                            () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
-                            result = &mut operation => Some(result),
-                        }
-                    } else {
-                        Some(operation.await)
-                    };
-                    let end_us = epoch.elapsed().as_micros() as u64;
-                    let completion_order = CONTROLS.with(|controls| {
-                        let mut state = controls.state.lock();
-                        let order = state.completed_reads;
-                        state.completed_reads += 1;
-                        order
-                    });
-                    let (error, primary, winner, hedged, hedge) = match result {
-                        Some(Ok(output)) => {
-                            assert_eq!(output.piece.data.len(), body_bytes);
-                            (
-                                None,
-                                Some(output.primary_replica_idx),
-                                Some(output.used_replica_idx),
-                                output.hedged,
-                                output.hedge.map(|hedge| hedge.labels().join("/")),
-                            )
-                        }
-                        Some(Err(error)) => (
-                            Some(report::error_name(&error).to_owned()),
-                            None,
-                            None,
-                            false,
-                            None,
-                        ),
-                        None => (Some("caller_cancelled".to_owned()), None, None, false, None),
-                    };
-                    let mut health = vec![];
-                    downloader.observe_replica_metrics(|replica, metrics| {
-                        health.push(Health {
-                            replica: replica.strip_prefix("replica-").unwrap().parse().unwrap(),
-                            deprioritized: metrics.deprioritized,
-                            recovery_successes: metrics.recovery_successes,
-                        });
-                    });
-                    health.sort_by_key(|health| health.replica);
-                    Read {
-                        id: id as u64,
-                        body_bytes,
-                        completion_order,
-                        arrival_us: at_ms * 1000,
-                        end_us,
-                        error,
-                        primary,
-                        winner,
-                        hedged,
-                        hedge,
-                        health,
-                    }
-                }
+                simulate_read(backend, &downloader, &replicas, config, epoch, id as u64)
             }))
             .await;
             let client_finished_us = epoch.elapsed().as_micros() as u64;
@@ -285,12 +203,16 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
                 );
             }
             let (copies, peak_copies, peak_bytes) = {
-                let state = controls.state.lock();
+                let mut state = controls.state.lock();
                 assert_eq!(state.active_copies, 0);
-                (state.copies.clone(), state.peak_copies, state.peak_bytes)
+                (
+                    std::mem::take(&mut state.copies),
+                    state.peak_copies,
+                    state.peak_bytes,
+                )
             };
             Report::new(
-                (*scenario).clone(),
+                scenario.clone(),
                 seed,
                 native_reservoir,
                 trace,
@@ -308,11 +230,186 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
         .await
 }
 
+async fn calibrate<B: Backend>(
+    backend: &SimulatedBackend,
+    downloader: &Downloader<B>,
+    replicas: &ReplicaList,
+    config: &B::Config,
+) {
+    let scenario = &backend.scenario;
+    if scenario.warmup_per_replica == 0 {
+        return;
+    }
+
+    // Calibrate even replicas too slow for the campaign deadline.
+    let calibration = downloader
+        .clone()
+        .with_test_limits(DownloadLimits {
+            download_timeout: Duration::from_secs(60),
+            replica_timeout: Duration::from_secs(60),
+            hedge_budget_percent: 0,
+            ..scenario.limits()
+        })
+        .unwrap();
+    for (index, replica) in replicas.iter().enumerate() {
+        let singleton = ReplicaList::from(replica.clone());
+        for warm in 0..scenario.warmup_per_replica {
+            let id = WARM_READ + index as u64 * 1_000_000 + u64::from(warm);
+            let range = 0..scenario.read_request_bytes(backend.seed, id);
+            calibration
+                .download(
+                    &singleton,
+                    ObjectKey::new(format!("read-{id}")).unwrap(),
+                    &range,
+                    None,
+                    config,
+                )
+                .await
+                .expect("healthy calibration read");
+        }
+    }
+    backend.drain().await;
+    backend.reset();
+}
+
+async fn simulate_read<B: Backend>(
+    backend: &SimulatedBackend,
+    downloader: &Downloader<B>,
+    replicas: &ReplicaList,
+    config: &B::Config,
+    epoch: Instant,
+    id: u64,
+) -> Read {
+    let scenario = &backend.scenario;
+    let seed = backend.seed;
+    let at_ms = scenario.arrival_ms(id);
+    sleep_until(epoch + Duration::from_millis(at_ms)).await;
+    let object = ObjectKey::new(format!("read-{id}")).unwrap();
+    let body_bytes = scenario.read_body_bytes(seed, id);
+    let range = 0..scenario.read_request_bytes(seed, id);
+    let operation = downloader.download(replicas, object, &range, None, config);
+    tokio::pin!(operation);
+    let result = if let Some(cancel_ms) = scenario.cancel_read_after_ms {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
+            result = &mut operation => Some(result),
+        }
+    } else {
+        Some(operation.await)
+    };
+    let end_us = epoch.elapsed().as_micros() as u64;
+    let completion_order = CONTROLS.with(|controls| {
+        let mut state = controls.state.lock();
+        let order = state.completed_reads;
+        state.completed_reads += 1;
+        order
+    });
+    let (error, primary, winner, hedged, hedge) = match result {
+        Some(Ok(output)) => {
+            assert_eq!(output.piece.data.len(), body_bytes);
+            (
+                None,
+                Some(output.primary_replica_idx),
+                Some(output.used_replica_idx),
+                output.hedged,
+                output.hedge.map(|hedge| hedge.labels().join("/")),
+            )
+        }
+        Some(Err(error)) => (
+            Some(report::error_name(&error).to_owned()),
+            None,
+            None,
+            false,
+            None,
+        ),
+        None => (Some("caller_cancelled".to_owned()), None, None, false, None),
+    };
+    let mut health = vec![];
+    downloader.observe_replica_metrics(|replica, metrics| {
+        health.push(Health {
+            replica: replica.strip_prefix("replica-").unwrap().parse().unwrap(),
+            deprioritized: metrics.deprioritized,
+            recovery_successes: metrics.recovery_successes,
+        });
+    });
+    health.sort_by_key(|health| health.replica);
+    Read {
+        id,
+        body_bytes,
+        completion_order,
+        arrival_us: at_ms * 1000,
+        end_us,
+        error,
+        primary,
+        winner,
+        hedged,
+        hedge,
+        health,
+    }
+}
+
 fn scenario_named(name: &str) -> Scenario {
     model::scenarios()
         .into_iter()
         .find(|scenario| scenario.name == name)
         .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_reads_do_not_train_streaming_body_hedges() {
+    use model::{Delivery, Replica};
+
+    let scenario = Scenario {
+        name: "mixed".into(),
+        body_bytes: 4096,
+        replicas: vec![Replica {
+            headers_ms: 3,
+            body_ms: 40,
+            ..Replica::default()
+        }],
+        hedge_percent: 100,
+        ..Scenario::default()
+    };
+    let limits = scenario.limits();
+    let backend = SimulatedBackend::new(Arc::new(scenario), 7);
+    let downloader = Downloader::new(backend.clone(), limits, Arc::default()).unwrap();
+    let replicas = ReplicaList::from(ReplicaName::new("replica-0").unwrap());
+    let metrics = || {
+        let mut snapshot = None;
+        downloader.observe_replica_metrics(|_, metrics| snapshot = Some(metrics.clone()));
+        snapshot.expect("observed the replica")
+    };
+    let read = async |delivery| {
+        let result = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("read-0").unwrap(),
+                &(0..4096),
+                None,
+                &delivery,
+            )
+            .await
+            .unwrap();
+        assert!(!result.hedged, "{delivery:?}");
+    };
+
+    read(Delivery::Buffered).await;
+    read(Delivery::Buffered).await;
+    let buffered = metrics();
+    let latency = Duration::from_millis(43);
+    assert_eq!(buffered.request.unwrap().sizes[0].quantiles, [latency; 3]);
+    assert_eq!(buffered.first_byte_hedge_delays[0], Some(latency));
+    assert_eq!(buffered.body_hedge_delays[0], None);
+
+    read(Delivery::Streaming).await;
+    read(Delivery::Buffered).await;
+    read(Delivery::Streaming).await;
+    assert_eq!(
+        metrics().body_hedge_delays[0],
+        Some(Duration::from_millis(40))
+    );
+    backend.drain().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -348,7 +445,15 @@ async fn simulation_guarantees() {
         let report = simulate(scenario, 7, false, true).await;
         assert_eq!(report.completed, report.arrivals, "{name}: {report:?}");
         if name == "s3_standard_internal_errors" {
+            assert_eq!(report.sdk_invocations, report.arrivals);
             assert_eq!(report.transport_attempts, report.arrivals * 2);
+            assert_eq!(
+                report.attempts_by_kind[&AttemptKind::SdkRetry].wins,
+                report.arrivals
+            );
+            assert_eq!(report.overlapping_reads, 0);
+        } else {
+            assert_eq!(report.sdk_invocations, 0, "{name}");
         }
         if name == "s3_express_guarded_recovery" {
             assert!(
@@ -359,8 +464,71 @@ async fn simulation_guarantees() {
             );
         }
         if name == "s3_express_delayed_cancellation" {
-            assert!(report.post_read_service_us >= 40_000);
+            let primary = &report.attempts_by_kind[&AttemptKind::Primary];
+            assert_eq!(primary.cancelled_service_us, primary.service_us);
+            assert_eq!(primary.post_read_service_us, report.post_read_service_us);
+            assert!(primary.post_read_service_us >= 40_000);
+            assert_eq!(report.attempts_by_kind[&AttemptKind::EarlyHedge].wins, 1);
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_counts_overlap_even_when_no_copy_wins() {
+    let mut scenario = scenario_named("s3_standard_cross_region_deadline");
+    scenario.duration_ms = 1;
+    scenario.download_timeout_ms = 100;
+    scenario.faults[0].start_ms = 0;
+    for (cancel, error) in [(None, "timeout"), (Some(50), "caller_cancelled")] {
+        scenario.cancel_read_after_ms = cancel;
+        let report = simulate(scenario.clone(), 7, false, true).await;
+        let read = &report.reads.as_ref().unwrap()[0];
+        assert_eq!(read.error.as_deref(), Some(error));
+        assert_eq!(read.primary, Some(0));
+        assert!(read.hedged);
+        assert_eq!(report.overlapping_reads, 1);
+        assert!(report.hedges.is_empty());
+        let rescue = &report.attempts_by_kind[&AttemptKind::DeadlineRescue];
+        assert_eq!((rescue.attempts, rescue.cancelled, rescue.wins), (1, 1, 0));
+    }
+    scenario.max_inflight_requests = 1;
+    scenario.cancel_read_after_ms = Some(50);
+    let queued = simulate(scenario, 7, false, false).await;
+    assert_eq!(queued.transport_attempts, 1);
+    assert_eq!(queued.overlapping_reads, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_distinguishes_winning_copies_and_retries() {
+    use model::{Fault, FaultKind};
+
+    for (fault, replicas, hedge_percent, winner) in [
+        (FaultKind::HeaderStall, 1, 100, AttemptKind::EarlyHedge),
+        (FaultKind::BodyError, 1, 0, AttemptKind::BodyRetry),
+        (FaultKind::Missing, 2, 0, AttemptKind::Fallback),
+    ] {
+        let mut scenario = Scenario {
+            name: "first_copy_fault".into(),
+            duration_ms: 1,
+            hedge_percent,
+            faults: vec![Fault {
+                kind: fault,
+                start_ms: 0,
+                end_ms: 1,
+                clock_at_arrival: false,
+                duration_ms: 20,
+                ..Fault::default()
+            }],
+            ..Scenario::default()
+        };
+        scenario.replicas.truncate(replicas);
+        let report = simulate(scenario, 7, false, false).await;
+        assert_eq!(report.transport_attempts, 2, "{fault:?}");
+        assert_eq!(report.attempts_by_kind[&winner].wins, 1);
+        assert_eq!(
+            report.overlapping_reads,
+            usize::from(winner == AttemptKind::EarlyHedge)
+        );
     }
 }
 
@@ -383,8 +551,12 @@ async fn assert_stalls_are_rescued(
         let late = |read: &Read| read.latency_us() > bound_ms(&scenario, read.body_bytes) * 1000;
         let report = simulate(scenario.clone(), seed, false, true).await;
         assert_eq!(report.completed, report.arrivals, "seed {seed}");
-        let (rescued, unhedged): (Vec<_>, Vec<_>) =
-            report.reads.iter().flatten().partition(|read| read.hedged);
+        let reads = report.reads.as_deref().unwrap();
+        assert!(
+            reads.iter().all(|read| read.latency_us() > 0),
+            "seed {seed}"
+        );
+        let (rescued, unhedged): (Vec<_>, Vec<_>) = reads.iter().partition(|read| read.hedged);
         assert!(
             rescued.len() >= min_rescued,
             "seed {seed}: {}",
@@ -444,13 +616,21 @@ async fn simulation_s3_shaped_stalls_are_hedged_at_size_aware_tails() {
     assert_stalls_are_rescued(scenario_named("s3_standard_stalls"), 10, hedged_read_ms).await;
 }
 
-/// Buffering before headers requires a full-chunk latency bound even for small reads.
+/// Buffering the range requires a full-chunk latency bound even for small reads.
 /// Startup uncertainty must not cause lasting preference for another zone.
 #[tokio::test(start_paused = true)]
 async fn simulation_stalled_buffered_reads_are_hedged_to_another_zone() {
     let mut scenario = scenario_named("buffered_stalls");
     let bound_ms = |scenario: &Scenario, _| scenario.replicas[0].read_ms(scenario.body_bytes) * 3;
-    assert_stalls_are_rescued(scenario.clone(), 5, bound_ms).await;
+    for report in assert_stalls_are_rescued(scenario.clone(), 5, bound_ms).await {
+        assert!(!report.hedges.is_empty());
+        assert!(
+            report
+                .hedges
+                .keys()
+                .all(|key| key.starts_with("first_byte/"))
+        );
+    }
     scenario.duration_ms = 120_000;
     for fault in &mut scenario.faults {
         fault.end_ms = scenario.duration_ms;
@@ -621,7 +801,7 @@ async fn campaign() {
         .output()
         .expect("git status");
     let envelope = serde_json::json!({ "schema": 1, "git_revision": String::from_utf8(revision.stdout).unwrap().trim(),
-        "working_tree_dirty": !dirty.stdout.is_empty(), "sdk_backoff": "static exponential base, configured cap; actual SDK retries",
+        "working_tree_dirty": !dirty.stdout.is_empty(), "sdk_backoff": "real S3 client with static exponential backoff for sdk_attempts > 1",
         "clock": "paused Tokio, millisecond timers, current-thread scheduler", "reports": reports });
     std::fs::write(output, serde_json::to_vec_pretty(&envelope).unwrap())
         .expect("write campaign report");

@@ -13,9 +13,9 @@ const PPM: u32 = 1_000_000;
 pub struct Replica {
     pub headers_ms: u64,
     /// Models a server buffering the response before headers.
-    pub headers_ms_per_mib: u64,
+    pub headers_ms_per_mib: f64,
     pub body_ms: u64,
-    pub body_ms_per_mib: u64,
+    pub body_ms_per_mib: f64,
     pub slots: u32,
     pub queue: u32,
     /// Without it, objects never cool.
@@ -37,9 +37,9 @@ impl Default for Replica {
     fn default() -> Self {
         Self {
             headers_ms: 3,
-            headers_ms_per_mib: 0,
+            headers_ms_per_mib: 0.0,
             body_ms: 0,
-            body_ms_per_mib: 0,
+            body_ms_per_mib: 0.0,
             slots: 1024,
             queue: 1024,
             hot_cache: None,
@@ -55,16 +55,16 @@ impl Replica {
             .then_some(cache.cold_headers_ms)
     }
 
-    pub fn headers_ms(&self, body_bytes: usize) -> u64 {
-        self.headers_ms + self.headers_ms_per_mib * body_bytes as u64 / MIB
+    pub fn headers_ms(&self, body_bytes: usize) -> f64 {
+        self.headers_ms as f64 + self.headers_ms_per_mib * body_bytes as f64 / MIB as f64
     }
 
-    pub fn body_ms(&self, body_bytes: usize) -> u64 {
-        self.body_ms + self.body_ms_per_mib * body_bytes as u64 / MIB
+    pub fn body_ms(&self, body_bytes: usize) -> f64 {
+        self.body_ms as f64 + self.body_ms_per_mib * body_bytes as f64 / MIB as f64
     }
 
     pub fn read_ms(&self, body_bytes: usize) -> u64 {
-        self.headers_ms(body_bytes) + self.body_ms(body_bytes)
+        self.headers_ms(body_bytes).round() as u64 + self.body_ms(body_bytes).round() as u64
     }
 }
 
@@ -131,10 +131,19 @@ impl Default for Fault {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    #[default]
+    Streaming,
+    Buffered,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
+    pub delivery: Delivery,
     pub duration_ms: u64,
     pub interval_ms: u64,
     /// Reads arriving together at each interval.
@@ -163,6 +172,7 @@ impl Default for Scenario {
     fn default() -> Self {
         Self {
             name: String::new(),
+            delivery: Delivery::Streaming,
             duration_ms: 12_000,
             interval_ms: 20,
             burst: 1,
@@ -223,6 +233,12 @@ impl Scenario {
             "invalid replica capacity"
         );
         eyre::ensure!(
+            self.replicas
+                .iter()
+                .all(|replica| replica.headers_ms_per_mib >= 0.0 && replica.body_ms_per_mib >= 0.0),
+            "negative replica latency"
+        );
+        eyre::ensure!(
             self.object_ages
                 .as_ref()
                 .is_none_or(|ages| ages.min_ms > 0 && ages.max_ms > ages.min_ms),
@@ -239,6 +255,10 @@ impl Scenario {
         eyre::ensure!(
             self.sdk_attempts > 0 && self.jitter_percent <= 100,
             "invalid SDK or latency configuration"
+        );
+        eyre::ensure!(
+            self.sdk_attempts == 1 || self.delivery == Delivery::Streaming,
+            "SDK retries require a streaming S3 response"
         );
         for fault in &self.faults {
             eyre::ensure!(

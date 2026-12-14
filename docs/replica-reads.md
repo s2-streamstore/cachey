@@ -42,11 +42,11 @@ Each replica tracks the following size-aware latency models.
 
 | Model | Measured interval | Keyed by |
 |---|---|---|
-| **First byte** | Request start through validated headers (including SDK retries) | Requested bytes |
+| **First byte** | Request start through validated headers or buffered completion (including SDK retries) | Requested bytes |
 | **Body** | Validated headers through end of body | Announced response bytes |
 | **Request** | Request start through validated body (including SDK retries) | Requested bytes |
 
-Some backends buffer a range before returning it, so first-byte latency can grow with the requested size. When a backend returns a complete response without reporting headers, Cachey records header arrival at completion. Page reads request a full page, while exact reads (`C0-Exact`) request only their range. When `C0-Object-Size` is provided, admission and the models count a read at the bytes the object holds within the range (what it will actually receive). Without it, page-read models reflect whatever response sizes pages return.
+Some backends buffer a range before returning it, so first-byte latency can grow with the requested size. Page reads request a full page, while exact reads (`C0-Exact`) request only their range. When `C0-Object-Size` is provided, admission and the models count a read at the bytes the object holds within the range (what it will actually receive). Without it, page-read models reflect whatever response sizes pages return.
 
 ### Fitting and interpolation
 
@@ -61,7 +61,7 @@ Band quantiles are used instead of a single line because real object stores are 
 
 - **Decay** has a 15-second half-life in model time. Model time advances by at most 150 ms per observation, so a half-life spans at least 100 observations under light traffic and idle replicas retain their history.
 - **Retention** is capped at 1,024 samples per model. Unbiased priority sampling splits capacity evenly across active size bands. Samples expire when their weight drops below 0.4% of a new observation.
-- **Training** uses validated responses for all three models. Unfinished copies that received headers train only the first-byte model. Other unfinished copies train none of the models, keeping canceled stalls from inflating the p99 used to detect them.
+- **Training** uses the full latency of a validated buffered read for both the first-byte and request models. Only validated reads with reported headers train the body model. Unfinished copies that received headers train only the first-byte model. Other unfinished copies train none of the models, keeping canceled stalls from inflating the p99 used to detect them.
 - **Refits** run at most once per second, or sooner when observation counts double. Each routing decision refits at most one replica on the 1-second cadence, choosing the one that has waited longest. Fitting 1,024 samples takes tens of microseconds under the replica's lock.
 
 ### Sparse-size behavior

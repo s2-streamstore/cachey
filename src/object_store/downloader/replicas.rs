@@ -20,6 +20,8 @@ use super::{
     DownloadError, DownloadOutput, DownloadScheduler, Hedge, HedgePhase, HedgeTimer, ObjectPiece,
     PreparedRead, ReadAttempt, ReplicaDeadline, ReplicaOperation, RequestTimeline,
 };
+#[cfg(test)]
+use crate::object_store::simulation::{self, AttemptKind};
 use crate::{
     object_store::{
         admission::DownloadPermit,
@@ -185,6 +187,8 @@ struct CopyAttempt {
     index: usize,
     model: LatencyModel,
     is_primary: bool,
+    #[cfg(test)]
+    kind: AttemptKind,
     probe: Option<ProbePermit>,
     permits: Option<AttemptPermits>,
 }
@@ -228,6 +232,8 @@ impl ReplicaRequest<'_> {
             index,
             model,
             is_primary,
+            #[cfg(test)]
+            kind,
             probe,
             permits,
         } = copy;
@@ -265,27 +271,27 @@ impl ReplicaRequest<'_> {
                 }
                 None => None,
             };
-            if self.copies_in_flight.fetch_add(1, Ordering::Relaxed) > 0 {
+            let overlaps = self.copies_in_flight.fetch_add(1, Ordering::Relaxed) > 0;
+            if overlaps {
                 self.hedged.store(true, Ordering::Relaxed);
             }
             let _in_flight = InFlightCopy(&self.copies_in_flight);
+            let fetch = self.scheduler.fetch_piece(
+                self.read,
+                ReadAttempt {
+                    index,
+                    replica_name: replica,
+                    object: self.object,
+                    range: self.range,
+                    deadline,
+                    is_hedge,
+                    timeline,
+                },
+            );
             #[cfg(test)]
-            let _simulation_copy =
-                crate::object_store::simulation::record_copy(self.object, replica, self.bytes);
-            self.scheduler
-                .fetch_piece(
-                    self.read,
-                    ReadAttempt {
-                        index,
-                        replica_name: replica,
-                        object: self.object,
-                        range: self.range,
-                        deadline,
-                        is_hedge,
-                        timeline,
-                    },
-                )
-                .await
+            let fetch =
+                simulation::record_copy(self.object, replica, self.bytes, kind, overlaps, fetch);
+            fetch.await
         })
         .await;
         if let Some(bytes) = timeline.announced_body_bytes() {
@@ -465,6 +471,13 @@ impl Followups<'_> {
             index,
             model: routing.model(index).clone(),
             is_primary: false,
+            #[cfg(test)]
+            kind: match trigger {
+                Trigger::Hedge(_) => AttemptKind::EarlyHedge,
+                Trigger::Rescue(_) => AttemptKind::DeadlineRescue,
+                Trigger::Fallback if retrying => AttemptKind::BodyRetry,
+                Trigger::Fallback => AttemptKind::Fallback,
+            },
             probe: None,
             permits,
         })
@@ -602,6 +615,8 @@ impl DownloadScheduler {
             index,
             model: routing.model(index).clone(),
             is_primary: true,
+            #[cfg(test)]
+            kind: AttemptKind::Primary,
             probe,
             permits: admission.map(|admission| AttemptPermits {
                 admission,
