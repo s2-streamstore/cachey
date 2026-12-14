@@ -49,7 +49,8 @@ To add another storage system, implement `Backend` on your client or a local wra
 - Set `Backend::Config` to `()` for a store without overrides. Otherwise, implement `parse_config`. Cachey parses an explicit `C0-Config` once before lookup or uses the registration's default settings when absent. All pages, retries and hedges borrow the same settings.
 - In `read`, fetch `request.range` (start inclusive, end exclusive) from the selected replica. Return verified bytes clipped at EOF, the full object size and the modification time in Unix seconds. Respect `request.deadline` and cancel work when Cachey drops the future. `request.is_hedge` marks early hedges, which S3 limits to one SDK attempt.
 - Cachey charges the length of `ObjectPiece::data` against its memory budget. If a small slice would retain a much larger allocation, copy just the requested bytes with `Bytes::copy_from_slice`.
-- For streaming reads, call `request.received_headers(body_bytes)` with the validated response length before reading the body. This lets Cachey hedge a slow body transfer. Cachey rejects a length mismatch and can try another replica. Buffered backends can omit the call.
+- For streaming reads, call `request.received_headers(body_bytes)` with the validated response length before reading the body. This lets Cachey hedge a slow body transfer. Cachey rejects a length mismatch and can try another replica.
+- For buffered reads, omit the call. Cachey uses the full read latency for first-byte and request estimates, leaving the streaming body estimate unchanged.
 - Return `DownloadError::NoSuchKey` for a missing copy to allow fallback. The first verified response wins. A `DownloadError::Conflict` observed before then ends the read and produces HTTP 409 if the response has not started.
 
 Direct callers of `Downloader::download` also get one resolution per distinct name. If any name is unknown, the call returns `DownloadError::UnknownReplica` before starting a read.

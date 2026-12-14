@@ -103,7 +103,7 @@ pub struct Report {
     all_arrival_latency: Latency,
     copy_operations: usize,
     pub transport_attempts: usize,
-    sdk_invocations: usize,
+    pub sdk_invocations: usize,
     peak_copy_operations: usize,
     peak_copy_bytes: u64,
     peak_transport_concurrency: usize,
@@ -121,7 +121,7 @@ pub struct Report {
     useful_bytes: u64,
     pub overlapping_reads: usize,
     /// Early hedges of successful reads by phase, target, and outcome.
-    hedges: BTreeMap<String, usize>,
+    pub hedges: BTreeMap<String, usize>,
     wins_by_replica: Vec<usize>,
     pub recoveries: Vec<Recovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,11 +267,7 @@ impl Report {
             all_arrival_latency: Latency::new(reads.iter().map(Read::latency_us).collect()),
             copy_operations: copies.len(),
             transport_attempts: state.transports.len(),
-            sdk_invocations: state
-                .transports
-                .iter()
-                .filter(|transport| transport.attempt == 1)
-                .count(),
+            sdk_invocations: state.sdk_invocations.len(),
             peak_copy_operations: peak_copies,
             peak_copy_bytes: peak_bytes,
             peak_transport_concurrency: state.peak_client,

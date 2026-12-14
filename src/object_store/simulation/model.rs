@@ -131,10 +131,19 @@ impl Default for Fault {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    #[default]
+    Streaming,
+    Buffered,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
+    pub delivery: Delivery,
     pub duration_ms: u64,
     pub interval_ms: u64,
     /// Reads arriving together at each interval.
@@ -163,6 +172,7 @@ impl Default for Scenario {
     fn default() -> Self {
         Self {
             name: String::new(),
+            delivery: Delivery::Streaming,
             duration_ms: 12_000,
             interval_ms: 20,
             burst: 1,
@@ -239,6 +249,10 @@ impl Scenario {
         eyre::ensure!(
             self.sdk_attempts > 0 && self.jitter_percent <= 100,
             "invalid SDK or latency configuration"
+        );
+        eyre::ensure!(
+            self.sdk_attempts == 1 || self.delivery == Delivery::Streaming,
+            "SDK retries require a streaming S3 response"
         );
         for fault in &self.faults {
             eyre::ensure!(

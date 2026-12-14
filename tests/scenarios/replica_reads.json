@@ -968,6 +968,7 @@
   },
   {
     "name": "buffered_healthy",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -997,6 +998,7 @@
   },
   {
     "name": "buffered_stalls",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -1048,6 +1050,7 @@
   },
   {
     "name": "buffered_zone_loss",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -1086,6 +1089,7 @@
   },
   {
     "name": "buffered_missing_chunks",
+    "delivery": "buffered",
     "body_bytes": 4194304,
     "short_body": {
       "bytes": 65536,
@@ -1125,6 +1129,7 @@
   },
   {
     "name": "buffered_overload",
+    "delivery": "buffered",
     "interval_ms": 4,
     "download_timeout_ms": 500,
     "replica_timeout_ms": 500,
@@ -1165,6 +1170,7 @@
   },
   {
     "name": "buffered_overload_delayed_cancel",
+    "delivery": "buffered",
     "interval_ms": 4,
     "download_timeout_ms": 500,
     "replica_timeout_ms": 500,
@@ -1206,6 +1212,7 @@
   },
   {
     "name": "buffered_admission_bursts",
+    "delivery": "buffered",
     "interval_ms": 200,
     "burst": 128,
     "body_bytes": 4194304,
@@ -1223,6 +1230,7 @@
   },
   {
     "name": "buffered_cancel_storm",
+    "delivery": "buffered",
     "duration_ms": 3000,
     "interval_ms": 5,
     "cancel_read_after_ms": 20,
@@ -1253,6 +1261,7 @@
   },
   {
     "name": "buffered_cancel_immediate",
+    "delivery": "buffered",
     "duration_ms": 3000,
     "interval_ms": 5,
     "cancel_read_after_ms": 20,
@@ -1533,6 +1542,7 @@
   },
   {
     "name": "buffered_exact_ranges_healthy",
+    "delivery": "buffered",
     "duration_ms": 12000,
     "interval_ms": 20,
     "warmup_per_replica": 0,
@@ -1565,6 +1575,7 @@
   },
   {
     "name": "buffered_exact_ranges_stalls",
+    "delivery": "buffered",
     "duration_ms": 12000,
     "interval_ms": 20,
     "warmup_per_replica": 0,

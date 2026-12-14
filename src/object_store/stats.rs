@@ -112,13 +112,14 @@ impl RequestTimeline {
         )
     }
 
-    fn sample(&self, requested_bytes: u64) -> Option<Sample> {
-        let headers = self.headers()?;
+    fn sample(&self, now: Instant, requested_bytes: u64, body_bytes: u64) -> Option<Sample> {
+        let headers = self.headers();
+        let first_byte_at = headers.map_or(now, |headers| headers.at);
         Some(Sample {
-            requested_bytes,
-            first_byte: self.first_byte()?,
-            body_bytes: headers.body_bytes,
-            body: Instant::now().saturating_duration_since(headers.at),
+            requested_bytes: requested_bytes.max(body_bytes),
+            first_byte: first_byte_at.saturating_duration_since(self.started()?),
+            body_bytes,
+            body: headers.map(|headers| now.saturating_duration_since(headers.at)),
         })
     }
 }
@@ -129,8 +130,8 @@ pub(super) struct Sample {
     pub requested_bytes: u64,
     pub first_byte: Duration,
     pub body_bytes: u64,
-    /// Time from response headers to the end of the body.
-    pub body: Duration,
+    /// Time from validated headers to completion. Buffered reads have no separate body phase.
+    pub body: Option<Duration>,
 }
 
 impl Sample {
@@ -141,14 +142,14 @@ impl Sample {
             requested_bytes: body_bytes,
             first_byte: Duration::from_millis(first_byte_ms),
             body_bytes,
-            body: Duration::from_millis(body_ms),
+            body: Some(Duration::from_millis(body_ms)),
         }
     }
 
     /// At least the timer resolution, as the models observe it.
     fn latency(&self) -> Duration {
         self.first_byte
-            .saturating_add(self.body)
+            .saturating_add(self.body.unwrap_or_default())
             .max(TIMER_RESOLUTION)
     }
 }
@@ -215,7 +216,9 @@ impl LatencyEstimates {
     fn record(&mut self, now: Instant, sample: &Sample) {
         self.first_byte
             .update(now, sample.requested_bytes, sample.first_byte);
-        self.body.update(now, sample.body_bytes, sample.body);
+        if let Some(duration) = sample.body {
+            self.body.update(now, sample.body_bytes, duration);
+        }
         self.request
             .update(now, sample.requested_bytes, sample.latency());
     }
@@ -466,8 +469,10 @@ fn refit(stats: &mut ReplicaHistory, now: Instant, interval: bool) {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Outcome {
-    /// A validated response.
-    Success,
+    /// A validated response, including its actual size even if the backend omitted headers.
+    Success {
+        bytes: u64,
+    },
     Failure,
     Overload,
     Neutral,
@@ -527,29 +532,26 @@ impl Drop for ReplicaObservation<'_> {
             .requested_bytes
             .max(self.timeline.announced_body_bytes().unwrap_or(0));
         match self.outcome {
-            Some(Outcome::Success) => {
-                if let Some(sample) = self.timeline.sample(requested_bytes) {
+            Some(Outcome::Success { bytes }) => {
+                if let Some(sample) = self.timeline.sample(now, self.requested_bytes, bytes) {
                     stats.record(now, &sample, probe);
                 }
                 stats.succeed(now, self.generation, probe);
+                return;
             }
-            // An unvalidated copy still measures any headers it received.
-            _ => {
-                if let Some(first_byte) = self.timeline.first_byte() {
-                    stats
-                        .estimates
-                        .first_byte
-                        .update(now, requested_bytes, first_byte);
-                }
-            }
-        }
-        match self.outcome {
             None => {
                 stats.raise_routing_latency(now, now.duration_since(self.started), requested_bytes);
             }
             Some(Outcome::Failure) => stats.fail(now, false),
             Some(Outcome::Overload) => stats.fail(now, true),
-            Some(Outcome::Success | Outcome::Neutral) => {}
+            Some(Outcome::Neutral) => {}
+        }
+        // An unvalidated copy still measures any headers it received.
+        if let Some(first_byte) = self.timeline.first_byte() {
+            stats
+                .estimates
+                .first_byte
+                .update(now, requested_bytes, first_byte);
         }
     }
 }
@@ -1093,7 +1095,7 @@ mod tests {
             .collect::<Vec<_>>();
         begin(&stats, replica, None, &timeline).complete(Outcome::Failure);
         for observation in old {
-            observation.complete(Outcome::Success);
+            observation.complete(Outcome::Success { bytes: 4 });
         }
         advance(Duration::from_secs(300)).await;
         assert!(stats.entry(replica).lock().deprioritized);
@@ -1132,7 +1134,7 @@ mod tests {
             let observation = begin(&stats, &replicas[0], probe, &timeline);
             advance(Duration::from_millis(3)).await;
             timeline.receive_headers(4);
-            observation.complete(Outcome::Success);
+            observation.complete(Outcome::Success { bytes: 4 });
             assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
             let (index, probe) = snapshot(&stats, &replicas).primary(Duration::from_secs(1));
             assert_eq!(index, 0);
@@ -1223,7 +1225,7 @@ mod tests {
             advance(Duration::from_millis(3)).await;
             if probe_succeeds {
                 timeline.receive_headers(4);
-                observation.complete(Outcome::Success);
+                observation.complete(Outcome::Success { bytes: 4 });
             } else {
                 observation.complete(Outcome::Failure);
             }
@@ -1482,7 +1484,7 @@ mod tests {
                 requested_bytes: page,
                 first_byte: Duration::from_millis(20),
                 body_bytes: 4096,
-                body: Duration::from_millis(1),
+                body: Some(Duration::from_millis(1)),
             },
         );
         let model = stats.model(&replica);
@@ -1510,7 +1512,7 @@ mod tests {
                     requested_bytes: page,
                     first_byte: Duration::from_millis(20),
                     body_bytes: 4 * MIB,
-                    body: Duration::from_millis(251),
+                    body: Some(Duration::from_millis(251)),
                 },
             );
         }
@@ -1570,7 +1572,7 @@ mod tests {
                     requested_bytes: page,
                     first_byte: Duration::from_millis(20),
                     body_bytes: 4096,
-                    body: Duration::from_millis(1),
+                    body: Some(Duration::from_millis(1)),
                 },
             );
         }
@@ -1848,7 +1850,7 @@ mod tests {
             requested_bytes: bytes,
             first_byte: latency,
             body_bytes: bytes,
-            body: Duration::ZERO,
+            body: Some(Duration::ZERO),
         };
         stats.record(now, &sample, probe);
         stats.succeed(now, generation, probe);

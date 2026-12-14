@@ -1,7 +1,9 @@
 # Replica read simulation
 
-The harness tests the downloader and AWS SDK against a simulated backend using
-paused Tokio time.
+The harness runs the downloader against a simulated [backend](../backends.md)
+using paused Tokio time. Fixtures with `sdk_attempts > 1` route through the
+real S3 client so the SDK handles retries and backoff. Both paths share the
+same simulated replicas, queues, and faults.
 
 ## Running
 
@@ -32,12 +34,13 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 [model defaults](../../src/object_store/simulation/model.rs). Reports include the
 resolved configuration, seed, sampling mode, Git revision, and dirty-tree flag.
 `hedges` counts early hedges of successful reads by phase, target, and outcome, as
-`cachey_hedges_total` does.
+`cachey_hedges_total` does. `transport_attempts` counts every attempt on either
+path. `sdk_invocations` counts calls into the SDK and is zero for direct reads.
 
 ## Model
 
-Replicas have limited service slots and queues. Queue overflow returns `SlowDown`;
-cancellation can leave work running for a configurable delay.
+Replicas have limited service slots and queues. Queue overflow signals overload
+(`SlowDown` on S3). Cancellation can leave work running for a configurable delay.
 
 A replica's `hot_cache` models S3 Standard's cache: an object is cold once its age in
 milliseconds times its size in MiB exceeds `hot_mib_ms`, and a cold read adds
@@ -55,10 +58,12 @@ Production sampling is unseeded, so repeat runs when comparing small differences
 
 ## Fixtures
 
-The S3 model streams bodies after headers. The buffered model reads the range
-before headers, then serves it from memory.
+With `delivery: "streaming"` (the default), the backend reports headers before
+transferring the body. With `delivery: "buffered"`, the downloader sees only
+the completed range. Both modes model processing and transfer time, including
+stalls and partial work on cancellation. The SDK path requires streaming.
 
-| Profile | Replicas | Before headers | After headers |
+| Profile | Replicas | Processing | Transfer |
 |---------|----------|----------------|---------------|
 | S3 Standard | one bucket in the region | 25 ms | 11 ms per MiB |
 | S3 Standard, cold objects | one bucket in the region, objects 1 s to 1 h old | 27 ms, plus 80 ms when cold | 6 ms per MiB |

@@ -1,13 +1,8 @@
+mod s3;
+
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
-use aws_sdk_s3::primitives::SdkBody;
-use aws_smithy_runtime_api::client::{
-    http::{HttpConnector, HttpConnectorFuture},
-    orchestrator::{HttpRequest, HttpResponse},
-};
 use bytes::Bytes;
-use http_body::Frame;
-use http_body_util::StreamBody;
 use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::{
@@ -15,7 +10,11 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 
-use super::model::{FaultKind, Scenario, draw, occurs};
+use super::model::{Delivery, FaultKind, Scenario, draw, occurs};
+use crate::{
+    object_store::{Backend, DownloadError, ObjectPiece, ReadRequest},
+    types::ReplicaName,
+};
 
 pub const WARM_READ: u64 = 1 << 60;
 
@@ -40,7 +39,7 @@ pub struct Transport {
 pub struct State {
     pub epoch: Instant,
     pub transports: Vec<Transport>,
-    invocations: HashMap<(u64, usize, String), (u32, u32)>,
+    pub(super) sdk_invocations: HashMap<String, (u32, u32)>,
     invocation_counts: HashMap<(u64, usize), u32>,
     /// When each cold object a replica is fetching turns warm.
     warm_at: HashMap<(u64, usize), Instant>,
@@ -59,7 +58,7 @@ impl State {
         Self {
             epoch: Instant::now(),
             transports: vec![],
-            invocations: HashMap::new(),
+            sdk_invocations: HashMap::new(),
             invocation_counts: HashMap::new(),
             warm_at: HashMap::new(),
             outstanding: vec![0; replicas],
@@ -73,23 +72,40 @@ impl State {
         }
     }
 
+    fn next_attempt(&mut self, read: u64, replica: usize, sdk_id: Option<&str>) -> (u32, u32) {
+        if let Some((invocation, attempt)) = sdk_id.and_then(|id| self.sdk_invocations.get_mut(id))
+        {
+            *attempt += 1;
+            return (*invocation, *attempt);
+        }
+        let invocation = self.invocation_counts.entry((read, replica)).or_default();
+        *invocation += 1;
+        let first = (*invocation, 1);
+        if let Some(id) = sdk_id {
+            self.sdk_invocations.insert(id.to_owned(), first);
+        }
+        first
+    }
+
     fn now_us(&self) -> u64 {
         self.epoch.elapsed().as_micros() as u64
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct Backend {
+pub struct SimulatedBackend {
     pub scenario: Arc<Scenario>,
     pub seed: u64,
     pub state: Arc<Mutex<State>>,
     slots: Arc<Vec<Arc<Semaphore>>>,
+    payload: Bytes,
 }
 
-impl Backend {
+impl SimulatedBackend {
     pub fn new(scenario: Arc<Scenario>, seed: u64) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::new(scenario.replicas.len()))),
+            payload: Bytes::from(vec![0x5a; scenario.body_bytes]),
             seed,
             slots: Arc::new(
                 scenario
@@ -179,8 +195,16 @@ impl ClientGuard {
     fn finish(&mut self) {
         self.complete = true;
     }
-    fn delivered(&self, bytes: usize) {
+
+    async fn chunk(&mut self, response: &Response, chunk: u32) -> io::Result<usize> {
+        sleep_until(response.chunk_at(chunk)).await;
+        if response.fails_at(chunk) {
+            self.finish();
+            return Err(io::Error::other("simulated body failure"));
+        }
+        let bytes = response.chunk_bytes(chunk);
         self.state.lock().transports[self.index].delivered_bytes += bytes as u64;
+        Ok(bytes)
     }
 }
 
@@ -236,6 +260,13 @@ impl Drop for ServerGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Rejection {
+    Overloaded,
+    Missing,
+    ServiceError,
+}
+
 /// The response a server commits to when it starts serving a request. The server and the reading
 /// client each follow it on their own timers, so the downloader wakes for every response event in
 /// its own task. Were events sent from the server task instead, the order in which tasks woken on
@@ -244,7 +275,7 @@ impl Drop for ServerGuard {
 #[derive(Debug, Clone, Copy)]
 struct Response {
     headers_at: Instant,
-    error: Option<(u16, &'static str)>,
+    error: Option<Rejection>,
     body_ms: u64,
     body_bytes: usize,
     chunks: u32,
@@ -267,38 +298,80 @@ impl Response {
     }
 }
 
-impl HttpConnector for Backend {
-    #[allow(clippy::too_many_lines)]
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let uri = request.uri();
-        let replica = uri
-            .split("/replica-")
-            .nth(1)
-            .and_then(|value| value.split('/').next())
-            .and_then(|value| value.parse::<usize>().ok())
-            .expect("simulation replica URI");
-        let read = uri
-            .split("/read-")
-            .nth(1)
-            .and_then(|value| value.split('?').next())
-            .and_then(|value| value.parse::<u64>().ok())
-            .expect("simulation read URI");
-        let invocation_id = request
-            .headers()
-            .get("amz-sdk-invocation-id")
-            .expect("SDK invocation ID")
-            .to_owned();
-        let mut state = self.state.lock();
-        let key = (read, replica, invocation_id);
-        if !state.invocations.contains_key(&key) {
-            let ordinal = state.invocation_counts.entry((read, replica)).or_default();
-            *ordinal += 1;
-            let ordinal = *ordinal;
-            state.invocations.insert(key.clone(), (ordinal, 0));
+impl Backend for SimulatedBackend {
+    type Config = Delivery;
+    type Replica = usize;
+
+    fn resolve_replica(&self, name: &ReplicaName) -> Option<usize> {
+        let index = name.strip_prefix("replica-")?.parse().ok()?;
+        (index < self.scenario.replicas.len()).then_some(index)
+    }
+
+    async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+        let read = request
+            .object
+            .strip_prefix("read-")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (mut client, response) =
+            self.send(read, *request.replica, None)
+                .await
+                .map_err(|error| match error {
+                    Rejection::Missing => DownloadError::NoSuchKey,
+                    Rejection::Overloaded => DownloadError::Overloaded("simulated overload".into()),
+                    Rejection::ServiceError => {
+                        DownloadError::Unknown("simulated service error".into())
+                    }
+                })?;
+        let object_size = response.body_bytes as u64;
+        assert_eq!(request.range.start, 0);
+        assert!(request.range.end >= object_size);
+        if *request.config == Delivery::Streaming {
+            request.received_headers(object_size);
         }
-        let (invocation, attempt) = state.invocations.get_mut(&key).unwrap();
-        *attempt += 1;
-        let (invocation, attempt) = (*invocation, *attempt);
+        for chunk in 0..response.chunks {
+            client
+                .chunk(&response, chunk)
+                .await
+                .map_err(|err| DownloadError::BodyStreaming(err.to_string()))?;
+        }
+        client.finish();
+        Ok(ObjectPiece {
+            data: self.payload.slice(..response.body_bytes),
+            object_size,
+            mtime: 0,
+        })
+    }
+}
+
+impl SimulatedBackend {
+    async fn send(
+        &self,
+        read: u64,
+        replica: usize,
+        sdk_id: Option<&str>,
+    ) -> Result<(ClientGuard, Response), Rejection> {
+        let (mut client, response) = self.enqueue(read, replica, sdk_id);
+        let response = response
+            .await
+            .expect("server responds while client is alive");
+        sleep_until(response.headers_at).await;
+        if let Some(error) = response.error {
+            client.finish();
+            return Err(error);
+        }
+        Ok((client, response))
+    }
+
+    fn enqueue(
+        &self,
+        read: u64,
+        replica: usize,
+        sdk_id: Option<&str>,
+    ) -> (ClientGuard, oneshot::Receiver<Response>) {
+        let mut state = self.state.lock();
+        let (invocation, attempt) = state.next_attempt(read, replica, sdk_id);
         let now_us = state.now_us();
         let capacity = &self.scenario.replicas[replica];
         let rejected =
@@ -337,7 +410,7 @@ impl HttpConnector for Backend {
         drop(state);
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let (response_tx, response_rx) = oneshot::channel();
-        let mut client = ClientGuard {
+        let client = ClientGuard {
             state: self.state.clone(),
             index,
             cancel: Some(cancel_tx),
@@ -357,7 +430,7 @@ impl HttpConnector for Backend {
                 if rejected {
                     let response = Response {
                         headers_at: Instant::now() + Duration::from_millis(1),
-                        error: Some((503, "SlowDown")),
+                        error: Some(Rejection::Overloaded),
                         body_ms: 0,
                         body_bytes,
                         chunks: backend.scenario.chunks,
@@ -389,50 +462,9 @@ impl HttpConnector for Backend {
                 }
             }
         });
-        HttpConnectorFuture::new(async move {
-            let response = response_rx
-                .await
-                .expect("server responds while client is alive");
-            sleep_until(response.headers_at).await;
-            let (status, body) = if let Some((status, code)) = response.error {
-                client.finish();
-                (
-                    status,
-                    SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
-                )
-            } else {
-                let stream = async_stream::stream! {
-                    for chunk in 0..response.chunks {
-                        sleep_until(response.chunk_at(chunk)).await;
-                        if response.fails_at(chunk) {
-                            client.finish();
-                            yield Err(io::Error::other("simulated body failure"));
-                            break;
-                        }
-                        let bytes = response.chunk_bytes(chunk);
-                        client.delivered(bytes);
-                        yield Ok(Frame::data(Bytes::from(vec![0x5a; bytes])));
-                    }
-                    client.finish();
-                };
-                (206, SdkBody::from_body_1_x(StreamBody::new(stream)))
-            };
-            let mut http_response = HttpResponse::new(status.try_into().unwrap(), body);
-            if response.error.is_none() {
-                http_response.headers_mut().insert(
-                    "content-range",
-                    format!("bytes 0-{}/{body_bytes}", body_bytes - 1),
-                );
-                http_response
-                    .headers_mut()
-                    .insert("content-length", body_bytes.to_string());
-            }
-            Ok(http_response)
-        })
+        (client, response_rx)
     }
-}
 
-impl Backend {
     async fn serve(
         &self,
         index: usize,
@@ -485,9 +517,9 @@ impl Backend {
         let response = Response {
             headers_at,
             error: match fault.map(|value| value.0) {
-                Some(FaultKind::ServiceError) => Some((500, "InternalError")),
-                Some(FaultKind::Missing) => Some((404, "NoSuchKey")),
-                Some(FaultKind::Overload) => Some((503, "SlowDown")),
+                Some(FaultKind::ServiceError) => Some(Rejection::ServiceError),
+                Some(FaultKind::Missing) => Some(Rejection::Missing),
+                Some(FaultKind::Overload) => Some(Rejection::Overloaded),
                 _ => None,
             },
             body_ms,
