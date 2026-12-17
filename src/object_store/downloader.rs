@@ -3232,14 +3232,21 @@ mod tests {
     }
 
     /// Behind a standing queue, a read far from its deadline waits only as long as it is
-    /// expected to take, or long enough not to shed short reads. Another replica's copy
-    /// would wait in the same queue, so it does not fall back.
+    /// expected to take (capped at `replica_timeout`), or long enough not to shed short
+    /// reads. Another replica's copy would wait in the same queue, so it does not fall back.
     #[tokio::test(start_paused = true)]
     async fn a_read_behind_a_standing_queue_gives_up_long_before_a_distant_deadline() {
-        for (latency, waited) in [(5, MIN_WAIT), (150, Duration::from_millis(150))] {
+        let replica_timeout = Duration::from_secs(5);
+        for (latency, waited) in [
+            (5, MIN_WAIT),
+            (150, Duration::from_millis(150)),
+            (12_000, replica_timeout),
+        ] {
             let (downloader, _) = scripted_downloader([]);
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
+                    replica_timeout,
+                    download_timeout: Duration::from_secs(30),
                     max_inflight_requests: 1,
                     ..DownloadLimits::default()
                 })
@@ -3277,7 +3284,7 @@ mod tests {
         let replica_timeout = Duration::from_secs(5);
         let download_timeout = Duration::from_secs(10);
         for tail_ms in [8_000, 12_000] {
-            let (downloader, script) = scripted_downloader([("bucket", 10, 0, false)]);
+            let (downloader, script) = scripted_downloader([("bucket", 4_900, 0, false)]);
             let downloader = downloader
                 .with_test_limits(DownloadLimits {
                     replica_timeout,
@@ -3289,29 +3296,6 @@ mod tests {
                 .unwrap();
             seed_latency(&downloader, "bucket", tail_ms);
             let held = downloader.admission().try_acquire(4).unwrap();
-            let (output, ()) = tokio::join!(fetch(&downloader, &["bucket"]), async move {
-                sleep(Duration::from_secs(4)).await;
-                drop(held);
-            });
-            assert_eq!(
-                output.latency,
-                Duration::from_millis(4_010),
-                "tail={tail_ms}ms"
-            );
-            assert_eq!(script.requests.load(Ordering::SeqCst), 1);
-
-            let (downloader, _) = scripted_downloader([]);
-            let downloader = downloader
-                .with_test_limits(DownloadLimits {
-                    replica_timeout,
-                    download_timeout,
-                    max_inflight_requests: 1,
-                    hedge_budget_percent: 0,
-                    ..DownloadLimits::default()
-                })
-                .unwrap();
-            seed_latency(&downloader, "bucket", tail_ms);
-            let _held = downloader.admission().try_acquire(4).unwrap();
             let start = tokio::time::Instant::now();
             let result =
                 fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
@@ -3324,41 +3308,18 @@ mod tests {
                 download_timeout.saturating_sub(replica_timeout),
                 "tail={tail_ms}ms"
             );
-        }
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn standing_queue_patience_is_capped_at_replica_timeout() {
-        let replica_timeout = Duration::from_secs(5);
-        let download_timeout = Duration::from_secs(30);
-        let (downloader, _) = scripted_downloader([]);
-        let downloader = downloader
-            .with_test_limits(DownloadLimits {
-                replica_timeout,
-                download_timeout,
-                max_inflight_requests: 1,
-                ..DownloadLimits::default()
-            })
-            .unwrap();
-        seed_latency(&downloader, "bucket", 12_000);
-        let _held = downloader.admission().try_acquire(4).unwrap();
-        let far = tokio::time::Instant::now() + Duration::from_secs(60);
-        let read = async {
-            sleep(Duration::from_millis(100)).await;
-            let start = tokio::time::Instant::now();
-            let result =
-                fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
-            (result, start.elapsed())
-        };
-        let (result, elapsed) = tokio::select! {
-            biased;
-            read = read => read,
-            _ = downloader.admission().acquire(4, far, Duration::from_secs(60)) => {
-                unreachable!("the only slot stays held")
-            }
-        };
-        assert!(matches!(result, Err(DownloadError::AdmissionTimeout)));
-        assert_eq!(elapsed, replica_timeout);
+            let (output, ()) = tokio::join!(fetch(&downloader, &["bucket"]), async move {
+                sleep(Duration::from_secs(4)).await;
+                drop(held);
+            });
+            assert_eq!(
+                output.latency,
+                Duration::from_millis(8_900),
+                "tail={tail_ms}ms"
+            );
+            assert_eq!(script.requests.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]
