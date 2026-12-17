@@ -115,9 +115,9 @@ Each active copy reserves its expected bytes—16 MiB for a page read, or an exa
 ### Queueing policy
 
 - **Immediate admission** is required for early hedges, body retries, and copies launched while all replicas are overloaded. They need a free permit or a recovery probe's reserved backup permit. Dropping a copy before it starts refunds its budget credit.
-- **Other copies** can wait until `download_deadline - timeout_allowance`.
+- **Other copies** can wait until `download_deadline - min(timeout_allowance, replica_timeout)` (since admission caps a copy's budget at `replica_timeout`).
   - A queue younger than **100 ms** is treated as absorbing a burst and waits up to that deadline.
-  - Once a queue has stood for **100 ms** or longer, waiting only adds latency without improving throughput, so newly arriving copies wait at most `max(timeout_allowance, 100 ms)`.
+  - Once a queue has stood for **100 ms** or longer, waiting only adds latency without improving throughput, so newly arriving copies wait at most `max(min(timeout_allowance, replica_timeout), 100 ms)`.
   - A copy fails immediately with `AdmissionTimeout` if its predicted wait—the moving average departure interval since the queue last emptied, multiplied by `(waiting + 1)` minus time since the last departure—reaches its latest start time.
 - **Admission failures** end the attempt because all replicas share the same queue. If an untried fallback during widespread overload cannot get immediate admission, Cachey records `AdmissionTimeout` on that replica so an earlier `404` from another replica cannot produce a false miss.
 
