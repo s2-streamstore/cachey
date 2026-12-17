@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2](https://github.com/s2-streamstore/cachey/compare/0.14.1...0.14.2) - 2026-12-17
+
+### Added
+
+- support per-backend download timeout and hedge budget overrides ([#249](https://github.com/s2-streamstore/cachey/pull/249))
+
+### Fixed
+
+- *(object_store)* cap admission queueing allowance at replica timeout ([#253](https://github.com/s2-streamstore/cachey/pull/253))
+
 ## [0.14.1](https://github.com/s2-streamstore/cachey/compare/0.14.0...0.14.1) - 2026-12-14
 
 ### Fixed
