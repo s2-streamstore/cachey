@@ -14,7 +14,7 @@ use tokio::{sync::SetOnce, time::Instant};
 pub use self::model::{LatencyEstimate, Predictions, QUANTILES, REPORTED_SIZES, SizeLatency};
 use self::model::{Median, SizeHistogram, SizeModel, TIMER_RESOLUTION};
 use crate::{
-    object_store::DownloadLimits,
+    object_store::DownloadPolicy,
     types::{ReplicaList, ReplicaName},
 };
 
@@ -609,7 +609,7 @@ pub(super) struct ScheduledRescue {
 /// Replica state for routing one request size.
 pub(super) struct RoutingSnapshot {
     replicas: Vec<ReplicaSnapshot>,
-    limits: DownloadLimits,
+    policy: DownloadPolicy,
 }
 
 impl RoutingSnapshot {
@@ -631,7 +631,7 @@ impl RoutingSnapshot {
     /// A replica is feasible if its predicted tail fits both deadlines or it has no estimate.
     pub fn feasible(&self, index: usize, remaining: Duration) -> bool {
         self.tail(index)
-            .is_none_or(|tail| tail < remaining.min(self.limits.replica_timeout))
+            .is_none_or(|tail| tail < remaining.min(self.policy.replica_timeout))
     }
 
     pub fn best(&self, eligible: impl Fn(usize) -> bool, remaining: Duration) -> Option<usize> {
@@ -641,9 +641,9 @@ impl RoutingSnapshot {
     }
 
     pub fn rescue_schedule(&self, primary: usize, probing: bool) -> VecDeque<ScheduledRescue> {
-        let limits = self.limits;
-        let download_budget = limits.download_timeout;
-        let unknown_latency = limits.replica_share(self.replicas.len());
+        let policy = self.policy;
+        let download_budget = policy.download_timeout;
+        let unknown_latency = policy.replica_share(self.replicas.len());
         let reserve_budget = download_budget / 3 * 2;
         let mut planned_reserves = Vec::with_capacity(self.replicas.len());
         planned_reserves.extend((0..self.replicas.len()).filter_map(|index| {
@@ -658,7 +658,7 @@ impl RoutingSnapshot {
                         .max(tail.saturating_add(Duration::from_millis(1)))
                 })
                 .max(Duration::from_millis(20))
-                .min(limits.replica_timeout)
+                .min(policy.replica_timeout)
                 .min(download_budget);
             Some((reserve, index))
         }));
@@ -697,7 +697,7 @@ impl RoutingSnapshot {
         let primary_tail = self
             .tail(primary)
             .unwrap_or_default()
-            .min(limits.replica_timeout)
+            .min(policy.replica_timeout)
             .min(download_budget);
         let mut remaining = total.mul_f64(scale);
         let mut schedule = Vec::with_capacity(planned_reserves.len() + usize::from(probing));
@@ -826,7 +826,7 @@ impl ReplicaStats {
         &self,
         replicas: &ReplicaList,
         requested_bytes: u64,
-        limits: DownloadLimits,
+        policy: DownloadPolicy,
     ) -> RoutingSnapshot {
         let now = Instant::now();
         let states: Vec<_> = replicas.iter().map(|replica| self.entry(replica)).collect();
@@ -868,7 +868,7 @@ impl ReplicaStats {
                     }
                 })
                 .collect(),
-            limits,
+            policy,
         }
     }
 
@@ -967,7 +967,7 @@ mod tests {
         RequestTimeline, RoutingSnapshot, Sample,
     };
     use crate::{
-        object_store::DownloadLimits,
+        object_store::DownloadPolicy,
         types::{ReplicaList, ReplicaName},
     };
 
@@ -1007,7 +1007,7 @@ mod tests {
     }
 
     fn snapshot(stats: &ReplicaStats, replicas: &ReplicaList) -> RoutingSnapshot {
-        stats.snapshot(replicas, 4, DownloadLimits::default())
+        stats.snapshot(replicas, 4, DownloadPolicy::default())
     }
 
     fn best(stats: &ReplicaStats, replicas: &ReplicaList, remaining: Duration) -> Option<usize> {
@@ -1016,7 +1016,7 @@ mod tests {
 
     fn best_at(stats: &ReplicaStats, replicas: &ReplicaList, bytes: u64) -> Option<usize> {
         stats
-            .snapshot(replicas, bytes, DownloadLimits::default())
+            .snapshot(replicas, bytes, DownloadPolicy::default())
             .best(|_| true, Duration::from_secs(10))
     }
 
@@ -1062,7 +1062,7 @@ mod tests {
         }
         let remaining = Duration::from_millis(150);
         for (bytes, tail, feasible) in [(4096, 21, true), (16 * MIB, 200, false)] {
-            let routing = stats.snapshot(&replicas, bytes, DownloadLimits::default());
+            let routing = stats.snapshot(&replicas, bytes, DownloadPolicy::default());
             let predicted = routing.tail(0).unwrap();
             assert!(
                 predicted.abs_diff(Duration::from_millis(tail)) < Duration::from_millis(1),
@@ -1390,7 +1390,7 @@ mod tests {
             }
             stats.seed(&replicas[0], Sample::from_millis(5, 4096, 0));
             advance(LATENCY_SNAPSHOT_INTERVAL).await;
-            let routing = stats.snapshot(&replicas, 4096, DownloadLimits::default());
+            let routing = stats.snapshot(&replicas, 4096, DownloadPolicy::default());
             assert!(
                 routing.replicas[0].latency < Duration::from_millis(20),
                 "{slow_large_reads}: {:?}",
@@ -1794,7 +1794,7 @@ mod tests {
         let timeline = RequestTimeline::default();
         begin(&stats, &replicas[0], None, &timeline).complete(Outcome::Overload);
         let routing = snapshot(&stats, &replicas);
-        let budget = DownloadLimits::default().download_timeout;
+        let budget = DownloadPolicy::default().download_timeout;
         for rescue in routing.rescue_schedule(0, false) {
             assert!(rescue.after + routing.tail(rescue.index).unwrap() < budget);
         }
@@ -1886,7 +1886,7 @@ mod tests {
     /// Routes a read as a download does, which is when models refit.
     fn route(stats: &ReplicaStats, replicas: &ReplicaList, size: usize) -> Duration {
         stats
-            .snapshot(replicas, ROUTED_SIZES[size], DownloadLimits::default())
+            .snapshot(replicas, ROUTED_SIZES[size], DownloadPolicy::default())
             .replicas[0]
             .latency
     }

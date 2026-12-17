@@ -30,22 +30,25 @@ impl Default for DownloadLimits {
     }
 }
 
-impl DownloadLimits {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DownloadPolicy {
+    pub replica_timeout: Duration,
+    pub download_timeout: Duration,
+    pub hedge_budget_percent: u8,
+}
+
+impl Default for DownloadPolicy {
+    fn default() -> Self {
+        DownloadLimits::default().policy()
+    }
+}
+
+impl DownloadPolicy {
     pub(super) fn replica_share(self, replicas: usize) -> Duration {
         self.download_timeout / u32::try_from(replicas).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn validate(self) -> eyre::Result<()> {
-        eyre::ensure!(
-            self.max_inflight_requests > 0
-                && self.max_inflight_requests as usize <= tokio::sync::Semaphore::MAX_PERMITS,
-            "max_inflight_requests must fit a positive semaphore capacity"
-        );
-        eyre::ensure!(
-            self.max_inflight_bytes > 0
-                && self.max_inflight_bytes <= tokio::sync::Semaphore::MAX_PERMITS as u64,
-            "max_inflight_bytes must fit a positive semaphore capacity"
-        );
         eyre::ensure!(
             !self.replica_timeout.is_zero(),
             "replica timeout must be positive"
@@ -65,6 +68,49 @@ impl DownloadLimits {
             "download timeout exceeds the clock's supported range"
         );
         Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DownloadPolicyOverrides {
+    pub replica_timeout: Option<Duration>,
+    pub download_timeout: Option<Duration>,
+    pub hedge_budget_percent: Option<u8>,
+}
+
+impl DownloadPolicyOverrides {
+    pub(crate) fn apply(self, base: DownloadPolicy) -> DownloadPolicy {
+        DownloadPolicy {
+            replica_timeout: self.replica_timeout.unwrap_or(base.replica_timeout),
+            download_timeout: self.download_timeout.unwrap_or(base.download_timeout),
+            hedge_budget_percent: self
+                .hedge_budget_percent
+                .unwrap_or(base.hedge_budget_percent),
+        }
+    }
+}
+
+impl DownloadLimits {
+    pub(crate) fn policy(self) -> DownloadPolicy {
+        DownloadPolicy {
+            replica_timeout: self.replica_timeout,
+            download_timeout: self.download_timeout,
+            hedge_budget_percent: self.hedge_budget_percent,
+        }
+    }
+
+    pub(crate) fn validate(self) -> eyre::Result<()> {
+        eyre::ensure!(
+            self.max_inflight_requests > 0
+                && self.max_inflight_requests as usize <= tokio::sync::Semaphore::MAX_PERMITS,
+            "max_inflight_requests must fit a positive semaphore capacity"
+        );
+        eyre::ensure!(
+            self.max_inflight_bytes > 0
+                && self.max_inflight_bytes <= tokio::sync::Semaphore::MAX_PERMITS as u64,
+            "max_inflight_bytes must fit a positive semaphore capacity"
+        );
+        self.policy().validate()
     }
 }
 

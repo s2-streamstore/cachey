@@ -1,11 +1,15 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use futures::future::BoxFuture;
 
 use super::ServiceError;
 use crate::{
     object_store::{
-        Backend, DownloadError, ObjectPiece, PreparedRead, ReadAttempt, resolve_replicas,
+        Backend, DownloadError, DownloadPolicyOverrides, ObjectPiece, PreparedRead, ReadAttempt,
+        resolve_replicas,
     },
     types::ReplicaList,
 };
@@ -17,6 +21,7 @@ use crate::{
 pub struct RegisteredBackend {
     pub(crate) name: String,
     pub(super) backend: Arc<dyn ErasedBackend>,
+    pub(super) download_policy: DownloadPolicyOverrides,
     pub(super) metrics: OnceLock<prometheus::Registry>,
 }
 
@@ -28,8 +33,36 @@ impl RegisteredBackend {
                 backend,
                 default: Default::default(),
             }),
+            download_policy: DownloadPolicyOverrides::default(),
             metrics: OnceLock::new(),
         }
+    }
+
+    /// Override [`DownloadLimits::replica_timeout`](crate::object_store::DownloadLimits::replica_timeout)
+    /// for this backend. Unset overrides inherit [`ServiceConfig::download_limits`](super::ServiceConfig::download_limits),
+    /// while admission capacity and throughput remain shared across backends.
+    #[must_use]
+    pub fn with_replica_timeout(mut self, timeout: Duration) -> Self {
+        self.download_policy.replica_timeout = Some(timeout);
+        self
+    }
+
+    /// Override [`DownloadLimits::download_timeout`](crate::object_store::DownloadLimits::download_timeout)
+    /// for this backend. Unset overrides inherit [`ServiceConfig::download_limits`](super::ServiceConfig::download_limits),
+    /// while admission capacity and throughput remain shared across backends.
+    #[must_use]
+    pub fn with_download_timeout(mut self, timeout: Duration) -> Self {
+        self.download_policy.download_timeout = Some(timeout);
+        self
+    }
+
+    /// Override [`DownloadLimits::hedge_budget_percent`](crate::object_store::DownloadLimits::hedge_budget_percent)
+    /// for this backend. Unset overrides inherit [`ServiceConfig::download_limits`](super::ServiceConfig::download_limits),
+    /// while active hedge caps and retry credits remain shared across backends.
+    #[must_use]
+    pub fn with_hedge_budget_percent(mut self, percent: u8) -> Self {
+        self.download_policy.hedge_budget_percent = Some(percent);
+        self
     }
 
     /// Register metrics under `cachey_backend_<name>_`. Each scrape gathers this registry

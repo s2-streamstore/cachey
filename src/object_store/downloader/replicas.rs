@@ -203,10 +203,10 @@ impl ReplicaRequest<'_> {
     /// Allow each unmeasured phase half of a replica's share of the download timeout, within
     /// its own timeout.
     fn unmeasured(&self) -> Duration {
-        let limits = self.scheduler.shared.limits;
-        limits
+        let policy = self.scheduler.policy;
+        policy
             .replica_share(self.replicas.len())
-            .min(limits.replica_timeout)
+            .min(policy.replica_timeout)
             / 2
     }
 
@@ -429,7 +429,7 @@ impl Followups<'_> {
         let routing =
             scheduler
                 .stats
-                .snapshot(self.request.replicas, self.request.bytes, shared.limits);
+                .snapshot(self.request.replicas, self.request.bytes, scheduler.policy);
         let index = self.select_replica(&routing, trigger, idle, now, remaining)?;
         let overloaded = routing.all_overloaded();
         let retrying = !early && self.states.replicas[index].tried;
@@ -449,12 +449,12 @@ impl Followups<'_> {
         let credit = if let Trigger::Hedge(phase) = trigger {
             Some(AttemptCredit::Hedge(
                 phase,
-                shared
+                scheduler
                     .attempt_budget
                     .try_hedge(&self.request.replicas[index])?,
             ))
         } else if overloaded || retrying {
-            let Some(permit) = shared.attempt_budget.try_retry() else {
+            let Some(permit) = scheduler.attempt_budget.try_retry() else {
                 self.retry_budget_exhausted |= overloaded;
                 return None;
             };
@@ -497,13 +497,13 @@ impl DownloadScheduler {
     ) -> Result<DownloadOutput, DownloadError> {
         let start = Instant::now();
         let deadline = start
-            .checked_add(self.shared.limits.download_timeout)
+            .checked_add(self.policy.download_timeout)
             .ok_or_else(|| {
                 DownloadError::Unknown(
                     "Download timeout exceeds the clock's supported range".to_owned(),
                 )
             })?;
-        let routing = self.stats.snapshot(replicas, bytes, self.shared.limits);
+        let routing = self.stats.snapshot(replicas, bytes, self.policy);
         let (primary_copy, backup_admission) = self.prepare_primary(
             bytes,
             deadline.saturating_duration_since(Instant::now()),
@@ -542,7 +542,7 @@ impl DownloadScheduler {
             primary_copy.model.clone(),
             &request.primary_timeline,
             bytes,
-            self.shared.limits.hedge_budget_percent > 0 && !probing,
+            self.policy.hedge_budget_percent > 0 && !probing,
         );
         let mut active = Vec::with_capacity(MAX_CONCURRENT_COPIES);
         active.push((primary, Box::pin(request.attempt(primary_copy))));
