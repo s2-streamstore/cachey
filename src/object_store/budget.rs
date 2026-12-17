@@ -36,6 +36,13 @@ impl AttemptBudget {
         }
     }
 
+    pub fn with_hedge_budget(&self, hedge_credit: u8) -> Self {
+        Self {
+            state: self.state.clone(),
+            hedge_credit,
+        }
+    }
+
     pub fn observe_success(&self) {
         let mut state = self.state.lock();
         state.hedge_credits = (state.hedge_credits + u32::from(self.hedge_credit)).min(MAX_CREDITS);
@@ -221,5 +228,35 @@ mod tests {
         assert_eq!(state.retry_credits, super::MAX_CREDITS);
         assert_eq!(state.active_hedges, 0);
         assert!(state.active_by_replica.is_empty());
+    }
+
+    #[test]
+    fn hedge_budget_override_shares_caps_and_uses_its_own_earn_rate() {
+        let replica = ReplicaName::new("bucket").unwrap();
+        let disabled = AttemptBudget::new(0);
+        let enabled = disabled.with_hedge_budget(100);
+
+        assert!(disabled.try_hedge(&replica).is_none());
+        let first = enabled.try_hedge(&replica).unwrap().start();
+        enabled.observe_success();
+        let second = enabled.try_hedge(&replica).unwrap().start();
+        enabled.observe_success();
+        assert!(
+            enabled.try_hedge(&replica).is_none(),
+            "per-replica active hedge cap must remain shared"
+        );
+        drop((first, second));
+
+        // Draining the stored credit leaves disabled unable to replenish it.
+        drop(enabled.try_hedge(&replica).unwrap().start());
+        assert!(enabled.try_hedge(&replica).is_none());
+        for _ in 0..10 {
+            disabled.observe_success();
+        }
+        assert!(enabled.try_hedge(&replica).is_none());
+        // Retry credits are still shared across both views.
+        disabled.try_retry().unwrap().start();
+        enabled.try_retry().unwrap().start();
+        assert!(disabled.try_retry().is_none());
     }
 }

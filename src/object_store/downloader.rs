@@ -13,7 +13,7 @@ use crate::{
         ReplicaMetrics,
         admission::{DownloadAdmission, DownloadPermit},
         budget::AttemptBudget,
-        config::DownloadLimits,
+        config::{DownloadLimits, DownloadPolicy, DownloadPolicyOverrides},
         stats::{LatencyModel, Outcome, ProbePermit, ReplicaStats, RequestTimeline},
     },
     service::{MAX_OBJECT_SIZE, SlidingThroughput},
@@ -125,13 +125,17 @@ impl DownloadError {
         matches!(self, Self::BodyStreaming(_))
     }
 
-    fn health_outcome(&self, expected: Duration) -> Outcome {
+    fn health_outcome(&self, expected: Duration, expired_budget: Option<Duration>) -> Outcome {
         match self {
             Self::Overloaded(_) => Outcome::Overload,
             Self::InvalidResponse(_) | Self::BodyStreaming(_) | Self::Unknown(_) => {
                 Outcome::Failure
             }
-            Self::Timeout { timeout, .. } if *timeout >= expected => Outcome::Failure,
+            Self::Timeout { timeout, .. }
+                if expired_budget.map_or(*timeout, |budget| (*timeout).max(budget)) >= expected =>
+            {
+                Outcome::Failure
+            }
             _ => Outcome::Neutral,
         }
     }
@@ -343,7 +347,7 @@ impl ReplicaOperation<'_> {
         let now = Instant::now();
         let replica_deadline = self
             .deadline
-            .admit(now, self.scheduler.shared.limits.replica_timeout);
+            .admit(now, self.scheduler.policy.replica_timeout);
         let budget = replica_deadline.saturating_duration_since(now);
         if budget.is_zero() {
             return Err(DownloadError::Timeout {
@@ -388,13 +392,15 @@ impl ReplicaOperation<'_> {
             }
             Err(error) => error,
         };
-        // The backend can observe the shared deadline before the expiry timer is polled.
+        // The backend can observe the shared deadline before the expiry timer is polled,
+        // reporting an elapsed time slightly below `budget` because it started after admission.
         let expired =
             matches!(error, DownloadError::Timeout { .. }) && Instant::now() >= replica_deadline;
-        let outcome = match error.health_outcome(self.timeout_allowance()) {
-            Outcome::Failure if expired && !self.deadline.report_expiry() => Outcome::Neutral,
-            outcome => outcome,
-        };
+        let outcome =
+            match error.health_outcome(self.timeout_allowance(), expired.then_some(budget)) {
+                Outcome::Failure if expired && !self.deadline.report_expiry() => Outcome::Neutral,
+                outcome => outcome,
+            };
         observation.complete(outcome);
         Err(error)
     }
@@ -458,8 +464,10 @@ impl<B: Backend> Downloader<B> {
 
     #[cfg(test)]
     pub(super) fn with_test_limits(mut self, limits: DownloadLimits) -> eyre::Result<Self> {
-        self.scheduler.shared =
-            DownloadResources::new(limits, self.scheduler.shared.throughput.clone())?;
+        let resources = DownloadResources::new(limits, self.scheduler.shared.throughput.clone())?;
+        self.scheduler.policy = resources.default_policy;
+        self.scheduler.attempt_budget = resources.attempt_budget.clone();
+        self.scheduler.shared = resources;
         Ok(self)
     }
 
@@ -471,7 +479,7 @@ impl<B: Backend> Downloader<B> {
 
 #[derive(Debug)]
 pub(crate) struct DownloadResources {
-    limits: DownloadLimits,
+    default_policy: DownloadPolicy,
     admission: DownloadAdmission,
     attempt_budget: AttemptBudget,
     throughput: Arc<Mutex<SlidingThroughput>>,
@@ -484,7 +492,7 @@ impl DownloadResources {
     ) -> eyre::Result<Arc<Self>> {
         limits.validate()?;
         Ok(Arc::new(Self {
-            limits,
+            default_policy: limits.policy(),
             admission: DownloadAdmission::new(limits),
             attempt_budget: AttemptBudget::new(limits.hedge_budget_percent),
             throughput,
@@ -495,14 +503,34 @@ impl DownloadResources {
     pub(crate) fn scheduler(self: &Arc<Self>) -> DownloadScheduler {
         DownloadScheduler {
             shared: self.clone(),
+            policy: self.default_policy,
+            attempt_budget: self.attempt_budget.clone(),
             stats: ReplicaStats::default(),
         }
+    }
+
+    pub(crate) fn scheduler_with_overrides(
+        self: &Arc<Self>,
+        overrides: DownloadPolicyOverrides,
+    ) -> eyre::Result<DownloadScheduler> {
+        let policy = overrides.apply(self.default_policy);
+        policy.validate()?;
+        Ok(DownloadScheduler {
+            shared: self.clone(),
+            policy,
+            attempt_budget: self
+                .attempt_budget
+                .with_hedge_budget(policy.hedge_budget_percent),
+            stats: ReplicaStats::default(),
+        })
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct DownloadScheduler {
     shared: Arc<DownloadResources>,
+    policy: DownloadPolicy,
+    attempt_budget: AttemptBudget,
     stats: ReplicaStats,
 }
 
@@ -537,7 +565,7 @@ impl DownloadScheduler {
         let output = self
             .download_replicas(replicas, object, byterange, end - byterange.start, read)
             .await?;
-        self.shared.attempt_budget.observe_success();
+        self.attempt_budget.observe_success();
         Ok(output)
     }
 
@@ -633,7 +661,7 @@ mod tests {
         }
 
         fn budget(&self) -> &super::AttemptBudget {
-            &self.scheduler.shared.attempt_budget
+            &self.scheduler.attempt_budget
         }
     }
 
@@ -1472,6 +1500,312 @@ mod tests {
                 metrics(&downloader, "bucket").await.consecutive_failures,
                 failures
             );
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum StallMode {
+        HangForever,
+        ObserveDeadline {
+            announce_headers: bool,
+            start_lag: Duration,
+        },
+    }
+
+    #[derive(Debug)]
+    struct DelayedTestBackend {
+        delays: HashMap<&'static str, Option<Duration>>,
+        calls: Arc<Mutex<HashMap<String, usize>>>,
+        stall_mode: StallMode,
+        fail_local_after: Option<Duration>,
+    }
+
+    impl Backend for DelayedTestBackend {
+        type Config = ();
+        type Replica = Option<Duration>;
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+            self.delays.get(name.as_ref()).copied()
+        }
+
+        async fn read(
+            &self,
+            request: super::ReadRequest<'_, Self>,
+        ) -> Result<super::ObjectPiece, DownloadError> {
+            *self
+                .calls
+                .lock()
+                .entry(request.replica_name.to_string())
+                .or_default() += 1;
+            if let Some(fail_after) = self.fail_local_after
+                && &**request.replica_name == "local"
+            {
+                sleep(fail_after).await;
+                return Err(DownloadError::BodyStreaming("reset".into()));
+            }
+            match *request.replica {
+                Some(delay) => {
+                    sleep(delay).await;
+                    Ok(super::ObjectPiece {
+                        mtime: 0,
+                        data: Bytes::from_static(b"data"),
+                        object_size: 4,
+                    })
+                }
+                None => match self.stall_mode {
+                    StallMode::HangForever => std::future::pending().await,
+                    StallMode::ObserveDeadline {
+                        announce_headers,
+                        start_lag,
+                    } => {
+                        sleep(start_lag).await;
+                        let started = tokio::time::Instant::now();
+                        if announce_headers {
+                            request.received_headers(4);
+                        }
+                        tokio::time::sleep_until(request.deadline).await;
+                        Err(DownloadError::Timeout {
+                            replica: request.replica_name.clone(),
+                            timeout: started.elapsed(),
+                        })
+                    }
+                },
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backend_deadline_timeout_just_below_budget_still_deprioritizes_cold_replica() {
+        let lag = Duration::from_micros(100);
+        // Streaming cold read after headers: expected = unmeasured * 2 = 250ms == budget,
+        // while started.elapsed() is 249.9ms due to the 100us lag after admission.
+        for announce_headers in [false, true] {
+            let downloader = Downloader::new(
+                DelayedTestBackend {
+                    delays: HashMap::from([("local", None)]),
+                    calls: Arc::default(),
+                    stall_mode: StallMode::ObserveDeadline {
+                        announce_headers,
+                        start_lag: lag,
+                    },
+                    fail_local_after: None,
+                },
+                DownloadLimits {
+                    replica_timeout: Duration::from_millis(250),
+                    download_timeout: Duration::from_secs(2),
+                    hedge_budget_percent: 0,
+                    ..DownloadLimits::default()
+                },
+                Arc::default(),
+            )
+            .unwrap();
+            let replicas = ReplicaList::from(ReplicaName::new("local").unwrap());
+            let result = downloader
+                .download(
+                    &replicas,
+                    ObjectKey::new("obj").unwrap(),
+                    &(0..4),
+                    None,
+                    &(),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(DownloadError::Timeout { timeout, .. }) if timeout < Duration::from_millis(250)),
+                "announce_headers={announce_headers}: {result:?}"
+            );
+            let observed = metrics(&downloader, "local").await;
+            assert!(
+                observed.deprioritized,
+                "announce_headers={announce_headers}: {observed:?}"
+            );
+            assert_eq!(observed.consecutive_failures, 1);
+        }
+
+        // A fallback with only 10ms remaining (< 300ms tail) must stay neutral even
+        // when its backend observes `request.deadline` expiring.
+        let downloader = Downloader::new(
+            DelayedTestBackend {
+                delays: HashMap::from([("local", None), ("peer", None)]),
+                calls: Arc::default(),
+                stall_mode: StallMode::ObserveDeadline {
+                    announce_headers: false,
+                    start_lag: lag,
+                },
+                fail_local_after: Some(Duration::from_millis(240)),
+            },
+            DownloadLimits {
+                replica_timeout: Duration::from_millis(250),
+                download_timeout: Duration::from_millis(250),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            Arc::default(),
+        )
+        .unwrap();
+        seed_latency(&downloader, "peer", 300);
+        let replicas =
+            ReplicaList::new(["local", "peer"].map(|name| ReplicaName::new(name).unwrap()))
+                .unwrap();
+        let result = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("obj").unwrap(),
+                &(0..4),
+                None,
+                &(),
+            )
+            .await;
+        assert!(matches!(result, Err(DownloadError::BodyStreaming(_))));
+        let peer = metrics(&downloader, "peer").await;
+        assert!(!peer.deprioritized, "{peer:?}");
+        assert_eq!(peer.consecutive_failures, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backend_deadline_timeout_deduplicates_same_replica_hedge_expiry() {
+        let downloader = Downloader::new(
+            DelayedTestBackend {
+                delays: HashMap::from([("local", None)]),
+                calls: Arc::default(),
+                stall_mode: StallMode::ObserveDeadline {
+                    announce_headers: false,
+                    start_lag: Duration::from_micros(100),
+                },
+                fail_local_after: None,
+            },
+            DownloadLimits {
+                replica_timeout: Duration::from_millis(250),
+                download_timeout: Duration::from_secs(2),
+                hedge_budget_percent: 100,
+                ..DownloadLimits::default()
+            },
+            Arc::default(),
+        )
+        .unwrap();
+        seed_latency(&downloader, "local", 10);
+        let replicas = ReplicaList::from(ReplicaName::new("local").unwrap());
+        let result = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("obj").unwrap(),
+                &(0..4),
+                None,
+                &(),
+            )
+            .await;
+        assert!(matches!(result, Err(DownloadError::Timeout { .. })));
+        let local = metrics(&downloader, "local").await;
+        assert!(local.deprioritized);
+        assert_eq!(local.consecutive_failures, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_resources_isolate_per_backend_timeouts_and_deprioritize_cold_replica() {
+        use super::{DownloadPolicyOverrides, DownloadResources};
+
+        async fn download_unit(
+            downloader: &Downloader<DelayedTestBackend>,
+            replicas: &[&str],
+            key: &str,
+        ) -> Result<DownloadOutput, DownloadError> {
+            let replicas =
+                ReplicaList::new(replicas.iter().map(|name| ReplicaName::new(*name).unwrap()))
+                    .unwrap();
+            let key = ObjectKey::new(key).unwrap();
+            downloader
+                .download(&replicas, key, &(0..4), Some(4), &())
+                .await
+        }
+
+        let lag = Duration::from_micros(100);
+
+        for (native_download_timeout, stall_mode) in [
+            (Some(Duration::from_secs(2)), StallMode::HangForever),
+            (None, StallMode::HangForever),
+            (
+                Some(Duration::from_secs(2)),
+                StallMode::ObserveDeadline {
+                    announce_headers: false,
+                    start_lag: lag,
+                },
+            ),
+            (
+                Some(Duration::from_secs(2)),
+                StallMode::ObserveDeadline {
+                    announce_headers: true,
+                    start_lag: lag,
+                },
+            ),
+        ] {
+            let resources = DownloadResources::new(
+                DownloadLimits::default(),
+                Arc::new(Mutex::new(SlidingThroughput::default())),
+            )
+            .unwrap();
+            let s3 = Downloader {
+                backend: Arc::new(DelayedTestBackend {
+                    delays: HashMap::from([
+                        ("slow", Some(Duration::from_secs(1))),
+                        ("stalled", None),
+                    ]),
+                    calls: Arc::default(),
+                    stall_mode: StallMode::HangForever,
+                    fail_local_after: None,
+                }),
+                scheduler: resources.scheduler(),
+            };
+            let native_calls = Arc::new(Mutex::new(HashMap::new()));
+            let native = Downloader {
+                backend: Arc::new(DelayedTestBackend {
+                    delays: HashMap::from([
+                        ("az_a", None),
+                        ("az_b", Some(Duration::from_millis(5))),
+                    ]),
+                    calls: Arc::clone(&native_calls),
+                    stall_mode,
+                    fail_local_after: None,
+                }),
+                scheduler: resources
+                    .scheduler_with_overrides(DownloadPolicyOverrides {
+                        replica_timeout: Some(Duration::from_millis(250)),
+                        download_timeout: native_download_timeout,
+                        hedge_budget_percent: None,
+                    })
+                    .unwrap(),
+            };
+
+            let first = download_unit(&native, &["az_a", "az_b"], "k1")
+                .await
+                .expect("fallback succeeds on cold pod");
+            assert_eq!((first.primary_replica_idx, first.used_replica_idx), (0, 1));
+            assert_eq!(first.latency, Duration::from_millis(255));
+
+            let az_a = metrics(&native, "az_a").await;
+            assert!(
+                az_a.deprioritized && az_a.consecutive_failures == 1 && az_a.error_rate > 0.0,
+                "native_download_timeout={native_download_timeout:?}, stall_mode={stall_mode:?}: {az_a:?}"
+            );
+
+            let second = download_unit(&native, &["az_a", "az_b"], "k2")
+                .await
+                .expect("second read hits healthy peer directly");
+            assert_eq!(
+                (second.primary_replica_idx, second.used_replica_idx),
+                (1, 1)
+            );
+            assert_eq!(second.latency, Duration::from_millis(5));
+            assert_eq!(native_calls.lock().get("az_a").copied(), Some(1));
+            assert_eq!(native_calls.lock().get("az_b").copied(), Some(2));
+
+            let s3_ok = download_unit(&s3, &["slow"], "s1")
+                .await
+                .expect("s3 1s read succeeds");
+            assert_eq!(s3_ok.latency, Duration::from_secs(1));
+
+            let start = tokio::time::Instant::now();
+            let s3_err = download_unit(&s3, &["stalled"], "s2").await.unwrap_err();
+            assert!(matches!(s3_err, DownloadError::Timeout { .. }));
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
         }
     }
 

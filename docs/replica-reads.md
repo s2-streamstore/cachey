@@ -94,7 +94,7 @@ The timeout allowance determines when a timeout counts against replica health, w
 
 Hedges and retries use separate budgets shared across all registered clients and their `Downloader` clones.
 
-- **Hedges** start with one credit. Each successful download earns a fraction of a credit set by `--hedge-budget-percent`. The default 5% earns one hedge per 20 successes. Cachey stores up to 16 credits and allows at most 16 active hedges globally and two per replica name across backends. Setting `--hedge-budget-percent 0` disables early hedging while keeping fallback and deadline rescue active.
+- **Hedges** start with one credit. Each successful download earns a fraction of a credit set by `--hedge-budget-percent` (or `RegisteredBackend::with_hedge_budget_percent` for a specific client). The default 5% earns one hedge per 20 successes. Cachey stores up to 16 credits and allows at most 16 active hedges globally and two per replica name across backends. Setting `--hedge-budget-percent 0` (or overriding a backend to `0`) disables early hedging while keeping fallback and deadline rescue active.
 - **Retries** start with one credit and earn one per 10 successful downloads, up to 16 stored. Same-replica body retries and extra copies launched while all replicas are overloaded consume a credit.
 
 ## Limits and admission
@@ -106,7 +106,7 @@ Hedges and retries use separate budgets shared across all registered clients and
 | `--max-download-memory` | 1 GiB of reserved body bytes |
 | `--hedge-budget-percent` | 5% |
 
-Rust callers configure limits through `DownloadLimits`.
+Rust callers configure service defaults and shared admission limits through `DownloadLimits`, and can override `replica_timeout`, `download_timeout`, and `hedge_budget_percent` per backend via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, and `RegisteredBackend::with_hedge_budget_percent`.
 
 ### Capacity reservations
 

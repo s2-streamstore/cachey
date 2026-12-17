@@ -57,7 +57,24 @@ Direct callers of `Downloader::download` also get one resolution per distinct na
 
 ## Sharing health and metrics
 
-Each registered client tracks replica health, latency estimates and metrics across all kinds that use it. All registrations and downloader clones in a service share admission limits and the [hedge and retry budgets](replica-reads.md#attempt-budgets).
+Each registered client tracks replica health, latency estimates and metrics across all kinds that use it. All registrations and downloader clones in a service share admission limits, throughput accounting and the [hedge and retry budgets](replica-reads.md#attempt-budgets).
+
+To tighten timeouts or change hedging for a specific client without affecting `s3` or other clients, override `replica_timeout`, `download_timeout` or `hedge_budget_percent` on `RegisteredBackend` before starting the service:
+
+```rust
+use std::time::Duration;
+
+use cachey::{server, service::RegisteredBackend};
+
+async fn serve(local: impl cachey::object_store::Backend) -> eyre::Result<()> {
+    let backend = RegisteredBackend::new("local", local)
+        .with_replica_timeout(Duration::from_millis(250))
+        .with_download_timeout(Duration::from_secs(2));
+    server::run([backend]).await
+}
+```
+
+Unset overrides inherit `ServiceConfig::download_limits` (including CLI flags passed to `server::run`). Invalid overrides are rejected by `CacheyService::new`.
 
 Replica metrics include both `backend` and `replica` labels, so clients with identically named replicas report separate series. The limit of two active hedges per replica name applies across clients.
 

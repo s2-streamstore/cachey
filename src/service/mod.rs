@@ -310,17 +310,23 @@ impl CacheyService {
             let RegisteredBackend {
                 name,
                 backend,
+                download_policy,
                 metrics,
             } = registration;
             eyre::ensure!(
                 backends.get(&name).is_none(),
                 "Duplicate backend name '{name}'"
             );
+            let scheduler = resources
+                .scheduler_with_overrides(download_policy)
+                .map_err(|error| {
+                    eyre::eyre!("Invalid download limits for backend '{name}': {error}")
+                })?;
             backends.clients.push(Arc::new(BackendClient {
                 metrics: metrics::ReplicaCollectors::register(&name, &replica_registry)?,
                 name,
                 backend,
-                scheduler: resources.scheduler(),
+                scheduler,
             }));
             if let Some(registry) = metrics.into_inner() {
                 backends.metrics.push(registry);
@@ -1766,5 +1772,402 @@ mod tests {
         );
 
         s3.abort();
+    }
+
+    #[tokio::test]
+    async fn registration_validates_per_backend_download_limits() {
+        for (backend, expected) in [
+            (
+                RegisteredBackend::new("native", TestBackend::default())
+                    .with_replica_timeout(Duration::ZERO),
+                "replica timeout must be positive",
+            ),
+            (
+                RegisteredBackend::new("native", TestBackend::default())
+                    .with_download_timeout(Duration::ZERO),
+                "download timeout must be positive",
+            ),
+            (
+                RegisteredBackend::new("native", TestBackend::default())
+                    .with_download_timeout(Duration::MAX),
+                "download timeout exceeds the clock's supported range",
+            ),
+            (
+                RegisteredBackend::new("native", TestBackend::default())
+                    .with_hedge_budget_percent(101),
+                "hedge budget must be between 0 and 100 percent",
+            ),
+        ] {
+            let error = service_with_backends(ByteSize::mib(16), vec![backend])
+                .await
+                .err()
+                .expect("invalid backend limits must be rejected");
+            let message = error.to_string();
+            assert!(
+                message.contains("native") && message.contains(expected),
+                "unexpected error: {message}"
+            );
+        }
+
+        for backend in [
+            RegisteredBackend::new("tight", TestBackend::default())
+                .with_replica_timeout(Duration::from_millis(1))
+                .with_download_timeout(Duration::from_millis(1))
+                .with_hedge_budget_percent(0),
+            RegisteredBackend::new("full_hedge", TestBackend::default())
+                .with_hedge_budget_percent(100),
+        ] {
+            service_with_backends(ByteSize::mib(16), vec![backend])
+                .await
+                .expect("valid boundary limits");
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedServiceBackend {
+        delays: std::collections::HashMap<&'static str, Option<Duration>>,
+        calls: Arc<parking_lot::Mutex<std::collections::HashMap<String, usize>>>,
+        observe_deadline: bool,
+    }
+
+    impl Backend for DelayedServiceBackend {
+        type Config = ();
+        type Replica = Option<Duration>;
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+            self.delays.get(name.as_ref()).copied()
+        }
+
+        async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+            *self
+                .calls
+                .lock()
+                .entry(request.replica_name.to_string())
+                .or_default() += 1;
+            match *request.replica {
+                Some(delay) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(ObjectPiece {
+                        mtime: 0,
+                        data: Bytes::from_static(b"data"),
+                        object_size: 4,
+                    })
+                }
+                None if self.observe_deadline => {
+                    let started = tokio::time::Instant::now();
+                    request.received_headers(4);
+                    tokio::time::sleep_until(request.deadline).await;
+                    Err(DownloadError::Timeout {
+                        replica: request.replica_name.clone(),
+                        timeout: started.elapsed(),
+                    })
+                }
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedBackend {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Backend for GatedBackend {
+        type Config = ();
+        type Replica = ();
+
+        fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        async fn read(
+            &self,
+            _request: ReadRequest<'_, Self>,
+        ) -> Result<ObjectPiece, DownloadError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(ObjectPiece {
+                mtime: 0,
+                data: Bytes::from_static(b"data"),
+                object_size: 4,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedDelayBackend {
+        delays: parking_lot::Mutex<std::collections::VecDeque<Duration>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedDelayBackend {
+        fn new(delays: impl IntoIterator<Item = Duration>) -> (Self, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    delays: parking_lot::Mutex::new(delays.into_iter().collect()),
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl Backend for ScriptedDelayBackend {
+        type Config = ();
+        type Replica = ();
+
+        fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        async fn read(
+            &self,
+            _request: ReadRequest<'_, Self>,
+        ) -> Result<ObjectPiece, DownloadError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let delay = self.delays.lock().pop_front().unwrap_or(Duration::ZERO);
+            tokio::time::sleep(delay).await;
+            Ok(ObjectPiece {
+                mtime: 0,
+                data: Bytes::from_static(b"data"),
+                object_size: 4,
+            })
+        }
+    }
+
+    fn exact_fetch_request(
+        backend: Option<&str>,
+        kind: &str,
+        key: &str,
+        replicas: &[&str],
+    ) -> FetchRequest {
+        FetchRequest {
+            backend: backend.map(|name| name.parse().unwrap()),
+            kind: ObjectKind::new(kind).unwrap(),
+            object: ObjectKey::new(key).unwrap(),
+            replicas: ReplicaList::new(
+                replicas.iter().map(|name| ReplicaName::new(*name).unwrap()),
+            )
+            .unwrap(),
+            byterange: 0..4,
+            object_size: Some(4),
+            exact: true,
+            config: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn per_backend_timeouts_deprioritize_cold_replica_without_affecting_default_backend() {
+        use std::collections::HashMap;
+
+        for observe_deadline in [false, true] {
+            let native_calls = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let native = RegisteredBackend::new(
+                "native",
+                DelayedServiceBackend {
+                    delays: HashMap::from([("az_a", None), ("az_b", Some(Duration::ZERO))]),
+                    calls: Arc::clone(&native_calls),
+                    observe_deadline,
+                },
+            )
+            .with_replica_timeout(Duration::from_millis(50))
+            .with_download_timeout(Duration::from_secs(2));
+
+            let s3_calls = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let s3 = RegisteredBackend::new(
+                "s3",
+                DelayedServiceBackend {
+                    delays: HashMap::from([("slow", Some(Duration::from_millis(120)))]),
+                    calls: Arc::clone(&s3_calls),
+                    observe_deadline: false,
+                },
+            );
+
+            let service = service_with_backends(ByteSize::mib(16), vec![s3, native])
+                .await
+                .unwrap();
+
+            let first = service
+                .clone()
+                .get(
+                    exact_fetch_request(Some("native"), "isolation", "k1", &["az_a", "az_b"]),
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("fallback should succeed on cold pod");
+            assert_eq!(first[0].replica.as_ref(), "az_b");
+
+            let metrics = service.metrics_text().unwrap();
+            let text = std::str::from_utf8(&metrics).unwrap();
+            assert!(
+                text.lines().any(|line| {
+                    line == r#"cachey_replica_deprioritized{backend="native",replica="az_a"} 1"#
+                }),
+                "expected az_a deprioritized (observe_deadline={observe_deadline})"
+            );
+            assert!(
+                text.lines().any(|line| {
+                    line == r#"cachey_replica_consecutive_failures{backend="native",replica="az_a"} 1"#
+                }),
+                "expected az_a failure count (observe_deadline={observe_deadline})"
+            );
+
+            let second = service
+                .clone()
+                .get(
+                    exact_fetch_request(Some("native"), "isolation", "k2", &["az_a", "az_b"]),
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("second read should hit healthy peer directly");
+            assert_eq!(second[0].replica.as_ref(), "az_b");
+            assert_eq!(native_calls.lock().get("az_a").copied(), Some(1));
+            assert_eq!(native_calls.lock().get("az_b").copied(), Some(2));
+
+            let s3_slow = service
+                .clone()
+                .get(
+                    exact_fetch_request(None, "isolation", "s3-slow", &["slow"]),
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("s3 read beyond native replica_timeout succeeds");
+            assert_eq!(s3_slow[0].replica.as_ref(), "slow");
+            assert_eq!(s3_calls.lock().get("slow").copied(), Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn per_backend_overrides_share_global_admission() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let native_calls = Arc::new(AtomicUsize::new(0));
+        let service = CacheyService::new(
+            ServiceConfig {
+                backends: vec![
+                    RegisteredBackend::new(
+                        "s3",
+                        GatedBackend {
+                            entered: Arc::clone(&entered),
+                            release: Arc::clone(&release),
+                            calls: Arc::new(AtomicUsize::new(0)),
+                        },
+                    ),
+                    RegisteredBackend::new(
+                        "native",
+                        GatedBackend {
+                            entered: Arc::new(tokio::sync::Notify::new()),
+                            release: Arc::new(tokio::sync::Notify::new()),
+                            calls: Arc::clone(&native_calls),
+                        },
+                    )
+                    .with_replica_timeout(Duration::from_millis(40))
+                    .with_download_timeout(Duration::from_millis(40)),
+                ],
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(16),
+                    disk_cache: None,
+                    metrics_registry: None,
+                },
+                download_limits: DownloadLimits {
+                    max_inflight_requests: 1,
+                    ..DownloadLimits::default()
+                },
+            },
+            axum_server::Handle::new(),
+        )
+        .await
+        .unwrap();
+
+        let s3_task = tokio::spawn(
+            service
+                .clone()
+                .get(
+                    exact_fetch_request(Some("s3"), "shared-admission", "slow", &["r1"]),
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>(),
+        );
+        entered.notified().await;
+        let native_res = service
+            .clone()
+            .get(
+                exact_fetch_request(Some("native"), "shared-admission", "fast", &["r1"]),
+                NonZeroUsize::MIN,
+            )
+            .try_collect::<Vec<_>>()
+            .await;
+        assert!(matches!(
+            native_res,
+            Err(ServiceError::Download(DownloadError::AdmissionTimeout))
+        ));
+        assert_eq!(native_calls.load(Ordering::Relaxed), 0);
+        release.notify_one();
+        s3_task.await.unwrap().expect("s3 completes after release");
+    }
+
+    #[tokio::test]
+    async fn per_backend_hedge_budget_override_isolates_hedging() {
+        let (no_hedge_backend, no_hedge_calls) = ScriptedDelayBackend::new([
+            Duration::from_millis(1),
+            Duration::from_millis(250),
+            Duration::ZERO,
+        ]);
+        let (hedged_backend, hedged_calls) = ScriptedDelayBackend::new([
+            Duration::from_millis(1),
+            Duration::from_millis(250),
+            Duration::ZERO,
+        ]);
+        let service = CacheyService::new(
+            ServiceConfig {
+                backends: vec![
+                    RegisteredBackend::new("s3", no_hedge_backend).with_hedge_budget_percent(0),
+                    RegisteredBackend::new("native", hedged_backend)
+                        .with_replica_timeout(Duration::from_millis(500))
+                        .with_hedge_budget_percent(100),
+                ],
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(16),
+                    disk_cache: None,
+                    metrics_registry: None,
+                },
+                download_limits: DownloadLimits {
+                    hedge_budget_percent: 0,
+                    ..DownloadLimits::default()
+                },
+            },
+            axum_server::Handle::new(),
+        )
+        .await
+        .unwrap();
+
+        for (backend, calls, expected_calls) in
+            [("s3", no_hedge_calls, 2), ("native", hedged_calls, 3)]
+        {
+            for suffix in ["seed", "slow"] {
+                service
+                    .clone()
+                    .get(
+                        exact_fetch_request(
+                            Some(backend),
+                            "hedge-isolation",
+                            &format!("{backend}-{suffix}"),
+                            &["r1"],
+                        ),
+                        NonZeroUsize::MIN,
+                    )
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{backend}");
+        }
     }
 }
