@@ -119,6 +119,10 @@ fn on_chunk_error(
             | DownloadError::AdmissionExhausted { .. }
             | DownloadError::Overloaded(_),
         ) => (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
+        ServiceError::ResponseOverloaded => {
+            metrics::response_memory_rejected(kind);
+            (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+        }
         ServiceError::Download(DownloadError::Conflict) => (StatusCode::CONFLICT, "conflict"),
         ServiceError::ObjectSizeInconsistency { .. } => {
             (StatusCode::CONFLICT, "object_size_inconsistency")
@@ -334,10 +338,11 @@ pub async fn fetch(
         config,
     };
 
+    let reserve_response = method != axum::http::Method::HEAD;
     let multi = match FetchPlan::new(&service, request) {
         Err(err) => return error_response(&kind, &method, 0, &err),
         Ok(FetchPlan::Single(single)) => {
-            let chunk = match single.execute(service).await {
+            let chunk = match single.execute(service, reserve_response).await {
                 Ok(chunk) => chunk,
                 Err(err) => return error_response(&kind, &method, 0, &err),
             };
@@ -365,7 +370,10 @@ pub async fn fetch(
         const { NonZeroUsize::new(2).unwrap() }
     };
 
-    let mut chunks = Box::pin(multi.stream(service, concurrency));
+    let mut chunks = match multi.start(service, concurrency, reserve_response).await {
+        Ok(chunks) => Box::pin(chunks),
+        Err(err) => return error_response(&kind, &method, 0, &err),
+    };
 
     let Some(first_chunk) = chunks.next().await else {
         metrics::fetch_request_count(&kind, &method, "failed:stream_empty");
@@ -411,16 +419,16 @@ pub async fn fetch(
                     trailers.append("c0-status", c0_status(&chunk));
                     let is_last_chunk = chunk.range.end == byterange.end.min(chunk.object_size);
                     if is_last_chunk {
-                        metrics::fetch_request_count(&kind, &method, "success");
-                    }
-                    egress_throughput.lock().record(chunk.data.len());
-                    yield Ok(Frame::data(chunk.data));
-                    if is_last_chunk {
-                        // Stop waiting for pages beyond EOF; shared cache fills can continue.
+                        // Stop waiting for pages beyond EOF and release StreamBudget before yielding.
                         drop(chunks);
+                        metrics::fetch_request_count(&kind, &method, "success");
+                        egress_throughput.lock().record(chunk.data.len());
+                        yield Ok(Frame::data(chunk.data));
                         yield Ok(Frame::trailers(trailers));
                         break;
                     }
+                    egress_throughput.lock().record(chunk.data.len());
+                    yield Ok(Frame::data(chunk.data));
                 }
                 Err(err) => {
                     let _ = on_chunk_error(&kind, &method, chunk_idx, &err);
@@ -733,14 +741,14 @@ mod tests {
     #[test]
     fn download_admission_and_backend_overload_return_service_unavailable() {
         for error in [
-            DownloadError::AdmissionTimeout,
-            DownloadError::AdmissionExhausted {
+            ServiceError::Download(DownloadError::AdmissionTimeout),
+            ServiceError::Download(DownloadError::AdmissionExhausted {
                 requested_bytes: 8,
                 limit_bytes: 4,
-            },
-            DownloadError::Overloaded("SlowDown".to_owned()),
+            }),
+            ServiceError::Download(DownloadError::Overloaded("SlowDown".to_owned())),
+            ServiceError::ResponseOverloaded,
         ] {
-            let error = ServiceError::Download(error);
             let (status, _) = on_chunk_error(
                 &ObjectKind::new("overload-error").unwrap(),
                 &Method::GET,
@@ -750,9 +758,13 @@ mod tests {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         }
         let snapshot = metrics::gather(&[]).unwrap();
-        assert!(std::str::from_utf8(&snapshot).unwrap().contains(
-            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:overloaded\"} 3\n"
+        let snapshot = std::str::from_utf8(&snapshot).unwrap();
+        assert!(snapshot.contains(
+            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:overloaded\"} 4\n"
         ));
+        assert!(
+            snapshot.contains("cachey_response_memory_rejected_total{kind=\"overload-error\"} 1\n")
+        );
     }
 
     #[tokio::test]

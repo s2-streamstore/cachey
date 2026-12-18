@@ -348,6 +348,39 @@ pub fn set_connection_count(count: usize) {
     CONNECTION_COUNT.set(count as i64);
 }
 
+pub fn observe_response_memory(reserved_bytes: u64, waiting: usize) {
+    static RESERVED_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+        register_int_gauge!(
+            "cachey_response_memory_bytes",
+            "Current body bytes reserved by active HTTP responses"
+        )
+        .unwrap()
+    });
+    static WAITING: LazyLock<IntGauge> = LazyLock::new(|| {
+        register_int_gauge!(
+            "cachey_response_memory_waiting",
+            "Current number of requests waiting for response memory"
+        )
+        .unwrap()
+    });
+
+    RESERVED_BYTES.set(i64::try_from(reserved_bytes).unwrap_or(i64::MAX));
+    WAITING.set(i64::try_from(waiting).unwrap_or(i64::MAX));
+}
+
+pub fn response_memory_rejected(kind: &ObjectKind) {
+    static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        register_int_counter_vec!(
+            "cachey_response_memory_rejected_total",
+            "Fetch requests rejected because response memory was exhausted",
+            &["kind"]
+        )
+        .unwrap()
+    });
+
+    COUNTER.with_label_values(&[&**kind]).inc();
+}
+
 pub fn first_chunk_latency(kind: &ObjectKind, hit: bool, latency: Duration) {
     static HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
         register_histogram_vec!(

@@ -12,22 +12,32 @@ use std::{
 use bytes::Bytes;
 use eyre::Result;
 use foyer::Source;
-use futures::{Stream, StreamExt, future::Either};
+use futures::{
+    Stream, StreamExt,
+    future::{BoxFuture, Either},
+};
 use parking_lot::Mutex;
 
 mod backend;
 use backend::ErasedBackend;
 pub use backend::RegisteredBackend;
 mod metrics;
+mod response_memory;
 mod throughput;
 pub use metrics::EntryRequestType;
+pub use response_memory::ResponseLimits;
+use response_memory::{
+    ResponseAdmission, ResponsePermit, SharedLeaseSlot, StreamBudget, StreamChunkPermit,
+    wrap_guarded, wrap_shared_bytes,
+};
 pub use throughput::SlidingThroughput;
 mod routes;
 
 use crate::{
-    cache::{CacheConfig, CacheKey, CacheValue, build_cache},
+    cache::{CacheConfig, CacheKey, CacheValue, build_hybrid_cache},
     object_store::{
-        DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, PreparedRead,
+        DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, ObjectPiece,
+        PreparedRead, ReadAttempt,
     },
     types::{ObjectKey, ObjectKind, PageId, ReplicaList, ReplicaName},
 };
@@ -56,11 +66,113 @@ fn page_byterange(page_id: PageId) -> Range<u64> {
     start..start + PAGE_SIZE
 }
 
-fn slice_entry_data(
+/// Small sub-range slices copied away from a much larger page so slow responses do not pin
+/// evicted full-page buffers.
+const SMALL_SLICE_COPY_LIMIT: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct CachedEntry {
+    value: CacheValue,
+    egress_lease: SharedLeaseSlot,
+}
+
+impl CachedEntry {
+    fn new(value: CacheValue) -> Self {
+        Self {
+            value,
+            egress_lease: SharedLeaseSlot::default(),
+        }
+    }
+}
+
+impl foyer::Code for CachedEntry {
+    fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
+        self.value.encode(writer)
+    }
+
+    fn decode(reader: &mut impl std::io::Read) -> foyer::Result<Self>
+    where
+        Self: Sized,
+    {
+        CacheValue::decode(reader).map(Self::new)
+    }
+
+    fn estimated_size(&self) -> usize {
+        self.value.estimated_size()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EntryLookup<'a> {
+    key: &'a CacheKey,
+    byterange: &'a Range<u64>,
+    object_size: Option<u64>,
+}
+
+struct ValidatedSlice {
+    range: Range<u64>,
+    start_offset: usize,
+    end_offset: usize,
+}
+
+impl ValidatedSlice {
+    fn len(&self) -> usize {
+        self.end_offset - self.start_offset
+    }
+
+    fn slice_from(&self, data: &Bytes) -> Bytes {
+        data.slice(self.start_offset..self.end_offset)
+    }
+
+    fn copy_from(&self, data: &Bytes) -> Vec<u8> {
+        data[self.start_offset..self.end_offset].to_vec()
+    }
+}
+
+fn page_budget_bytes(
+    page_range: &Range<u64>,
+    byterange: &Range<u64>,
+    object_size: Option<u64>,
+) -> u64 {
+    let expected_entry = expected_entry_bytes(page_range, object_size);
+    let request_end = byterange.end.min(object_size.unwrap_or(u64::MAX));
+    let slice_start = byterange.start.max(page_range.start);
+    let slice_end = request_end.min(page_range.end);
+    let max_slice = slice_end.saturating_sub(slice_start);
+    if max_slice <= SMALL_SLICE_COPY_LIMIT as u64 {
+        expected_entry.min(max_slice.saturating_mul(2))
+    } else {
+        expected_entry
+    }
+}
+
+fn multi_page_budget_bytes(
+    pages: &RangeInclusive<PageId>,
+    byterange: &Range<u64>,
+    object_size: Option<u64>,
+) -> u64 {
+    if pages.len() >= 3 {
+        return PAGE_SIZE;
+    }
+    let first = page_budget_bytes(&page_byterange(*pages.start()), byterange, object_size);
+    let last = page_budget_bytes(&page_byterange(*pages.end()), byterange, object_size);
+    first.max(last)
+}
+
+fn expected_entry_bytes(entry_range: &Range<u64>, object_size: Option<u64>) -> u64 {
+    let end = entry_range.end.min(object_size.unwrap_or(u64::MAX));
+    end.saturating_sub(entry_range.start)
+}
+
+fn should_copy_slice(slice_len: usize, entry_len: usize) -> bool {
+    slice_len <= SMALL_SLICE_COPY_LIMIT && slice_len * 2 < entry_len
+}
+
+fn entry_slice_range(
     entry_start: u64,
     byterange: &Range<u64>,
     value: &CacheValue,
-) -> Result<(Bytes, Range<u64>), ServiceError> {
+) -> Result<Range<u64>, ServiceError> {
     let range =
         byterange.start.max(entry_start)..byterange.end.min(entry_start + value.data.len() as u64);
     if range.is_empty() {
@@ -69,16 +181,42 @@ fn slice_entry_data(
             object_size: Some(value.object_size),
         }));
     }
-    let start_offset = (range.start - entry_start) as usize;
-    let end_offset = (range.end - entry_start) as usize;
-    let data = value.data.slice(start_offset..end_offset);
-    Ok((data, range))
+    Ok(range)
+}
+
+fn check_object_size(expected_size: Option<u64>, actual_size: u64) -> Result<(), ServiceError> {
+    if let Some(prev) = expected_size
+        && actual_size != prev
+    {
+        return Err(ServiceError::ObjectSizeInconsistency {
+            prev,
+            new: actual_size,
+        });
+    }
+    Ok(())
+}
+
+fn validate_entry_slice(
+    lookup: EntryLookup<'_>,
+    value: &CacheValue,
+) -> Result<ValidatedSlice, ServiceError> {
+    // A range past the object's end is unsatisfiable whatever size was expected.
+    let range = entry_slice_range(lookup.key.range.start, lookup.byterange, value)?;
+    // Validate an explicit C0-Object-Size before attaching a shared lease so an understated
+    // hint can never attach an undersized permit to a larger entry.
+    check_object_size(lookup.object_size, value.object_size)?;
+    Ok(ValidatedSlice {
+        start_offset: (range.start - lookup.key.range.start) as usize,
+        end_offset: (range.end - lookup.key.range.start) as usize,
+        range,
+    })
 }
 
 #[derive(Debug)]
 pub struct ServiceConfig {
     pub cache: CacheConfig,
     pub download_limits: DownloadLimits,
+    pub response_limits: ResponseLimits,
     /// All storage clients. Without a client named `s3`, every request must specify `C0-Backend`.
     pub backends: Vec<RegisteredBackend>,
 }
@@ -105,6 +243,8 @@ pub enum ServiceError {
     Download(#[from] DownloadError),
     #[error("Object size {new} is inconsistent with {prev}")]
     ObjectSizeInconsistency { prev: u64, new: u64 },
+    #[error("Response memory admission overloaded")]
+    ResponseOverloaded,
 }
 
 /// A read of a byte range of one object.
@@ -156,8 +296,9 @@ impl Backends {
 
 #[derive(Clone)]
 pub struct CacheyService {
-    cache: foyer::HybridCache<CacheKey, CacheValue>,
+    cache: foyer::HybridCache<CacheKey, CachedEntry>,
     backends: Arc<Backends>,
+    response_admission: Arc<ResponseAdmission>,
     ingress_throughput: Arc<Mutex<SlidingThroughput>>,
     egress_throughput: Arc<Mutex<SlidingThroughput>>,
     server_handle: axum_server::Handle<SocketAddr>,
@@ -169,20 +310,27 @@ pub(crate) struct SingleEntryFetch {
 }
 
 impl SingleEntryFetch {
-    pub(crate) async fn execute(self, service: CacheyService) -> Result<Chunk, ServiceError> {
+    pub(crate) async fn execute(
+        self,
+        service: CacheyService,
+        reserve_response: bool,
+    ) -> Result<Chunk, ServiceError> {
         let Self {
             executor,
             entry_range,
         } = self;
-        let cache_key = executor.cache_key(entry_range.clone());
-        let byterange = executor.request.byterange.clone();
-        let mut expected_size = executor.request.object_size;
-        let (entry_start, value) =
-            fetch_cached_entry(&service.cache, cache_key, move || async move {
-                executor.download_entry(&entry_range).await
-            })
-            .await?;
-        chunk_from_entry(entry_start, &byterange, &mut expected_size, value)
+        let cache_key = executor.cache_key(entry_range);
+        let executor = Arc::new(executor);
+        if reserve_response {
+            fetch_single_reserved(&service, executor, cache_key).await
+        } else {
+            let lookup = EntryLookup {
+                key: &cache_key,
+                byterange: &executor.request.byterange,
+                object_size: executor.request.object_size,
+            };
+            fetch_unreserved(&service.cache, lookup, &executor).await
+        }
     }
 }
 
@@ -192,22 +340,52 @@ pub(crate) struct MultiPageFetch {
 }
 
 impl MultiPageFetch {
-    pub(crate) fn stream(
+    pub(crate) async fn start(
         self,
         service: CacheyService,
         concurrency: NonZeroUsize,
+        reserve_response: bool,
+    ) -> Result<impl Stream<Item = Result<Chunk, ServiceError>>, ServiceError> {
+        let stream_budget = if reserve_response {
+            let budget_bytes = multi_page_budget_bytes(
+                &self.pages,
+                &self.executor.request.byterange,
+                self.executor.request.object_size,
+            );
+            Some(
+                service
+                    .response_admission
+                    .acquire_stream_budget(budget_bytes)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        Ok(self.stream(service, concurrency, stream_budget))
+    }
+
+    fn stream(
+        self,
+        service: CacheyService,
+        concurrency: NonZeroUsize,
+        stream_budget: Option<Arc<StreamBudget>>,
     ) -> impl Stream<Item = Result<Chunk, ServiceError>> {
         let Self { executor, pages } = self;
-        let byterange = executor.request.byterange.clone();
         let mut expected_size = executor.request.object_size;
         let executor = Arc::new(executor);
 
         futures::stream::iter(pages.map(page_byterange))
-            .map(move |range| executor.clone().execute(range, service.cache.clone()))
+            .map(move |range| {
+                executor
+                    .clone()
+                    .execute(range, service.cache.clone(), stream_budget.clone())
+            })
             .buffered(concurrency.get())
             .map(move |result| {
-                let (entry_start, value) = result?;
-                chunk_from_entry(entry_start, &byterange, &mut expected_size, value)
+                let chunk = result?;
+                check_object_size(expected_size, chunk.object_size)?;
+                expected_size.get_or_insert(chunk.object_size);
+                Ok(chunk)
             })
     }
 }
@@ -293,6 +471,7 @@ impl CacheyService {
             config.download_limits.max_inflight_bytes >= PAGE_SIZE,
             "download memory must hold at least one cache page ({PAGE_SIZE} bytes)"
         );
+        config.response_limits.validate()?;
         eyre::ensure!(
             !config.backends.is_empty(),
             "At least one backend is required"
@@ -300,6 +479,7 @@ impl CacheyService {
         let ingress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let egress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let resources = DownloadResources::new(config.download_limits, ingress_throughput.clone())?;
+        let response_admission = ResponseAdmission::new(config.response_limits);
         let replica_registry = prometheus::Registry::new();
         let mut backends = Backends {
             clients: Vec::with_capacity(config.backends.len()),
@@ -332,10 +512,11 @@ impl CacheyService {
                 backends.metrics.push(registry);
             }
         }
-        let cache = build_cache(config.cache).await?;
+        let cache = build_hybrid_cache(config.cache).await?;
         Ok(Self {
             cache,
             backends: Arc::new(backends),
+            response_admission,
             ingress_throughput,
             egress_throughput,
             server_handle,
@@ -369,6 +550,10 @@ impl CacheyService {
         }
 
         metrics::set_connection_count(self.server_handle.connection_count());
+        metrics::observe_response_memory(
+            self.response_admission.reserved_bytes(),
+            self.response_admission.waiting(),
+        );
         metrics::gather(&self.backends.metrics)
     }
 
@@ -399,10 +584,10 @@ impl CacheyService {
             Err(err) => Either::Left(Either::Left(futures::stream::once(std::future::ready(
                 Err(err),
             )))),
-            Ok(FetchPlan::Single(single)) => {
-                Either::Left(Either::Right(futures::stream::once(single.execute(self))))
-            }
-            Ok(FetchPlan::Multi(multi)) => Either::Right(multi.stream(self, concurrency)),
+            Ok(FetchPlan::Single(single)) => Either::Left(Either::Right(futures::stream::once(
+                single.execute(self, false),
+            ))),
+            Ok(FetchPlan::Multi(multi)) => Either::Right(multi.stream(self, concurrency, None)),
         }
     }
 
@@ -426,29 +611,144 @@ impl CacheyService {
     }
 }
 
-fn chunk_from_entry(
-    entry_start: u64,
-    byterange: &Range<u64>,
-    expected_size: &mut Option<u64>,
-    value: CacheValue,
-) -> Result<Chunk, ServiceError> {
-    // A range past the object's end is unsatisfiable whatever size was expected.
-    let (data, range) = slice_entry_data(entry_start, byterange, &value)?;
-    let expected_size = *expected_size.get_or_insert(value.object_size);
-    if value.object_size != expected_size {
-        return Err(ServiceError::ObjectSizeInconsistency {
-            new: value.object_size,
-            prev: expected_size,
-        });
+fn record_entry_success(
+    kind: &ObjectKind,
+    source: Source,
+    coalesced: bool,
+    cached_at: u32,
+) -> Option<NonZeroU32> {
+    metrics::entry_request_count(kind, EntryRequestType::Success);
+    match source {
+        Source::Memory => {
+            metrics::entry_request_count(kind, EntryRequestType::CacheHit);
+            metrics::entry_request_count(kind, EntryRequestType::CacheHitMemory);
+            NonZeroU32::new(cached_at)
+        }
+        Source::Disk => {
+            metrics::entry_request_count(kind, EntryRequestType::CacheHit);
+            metrics::entry_request_count(kind, EntryRequestType::CacheHitDisk);
+            NonZeroU32::new(cached_at)
+        }
+        Source::Outer => {
+            if coalesced {
+                metrics::entry_request_count(kind, EntryRequestType::Coalesced);
+            }
+            None
+        }
     }
-    Ok(Chunk {
-        replica: value.replica,
+}
+
+fn record_memory_hit_metrics(kind: &ObjectKind, cached_at: u32) -> Option<NonZeroU32> {
+    metrics::entry_request_count(kind, EntryRequestType::Access);
+    record_entry_success(kind, Source::Memory, false, cached_at)
+}
+
+fn build_chunk(
+    value: &CacheValue,
+    data: Bytes,
+    range: Range<u64>,
+    cached_at: Option<NonZeroU32>,
+) -> Chunk {
+    Chunk {
+        replica: value.replica.clone(),
         mtime: value.mtime,
         data,
         range,
         object_size: value.object_size,
-        cached_at: NonZeroU32::new(value.cached_at),
-    })
+        cached_at,
+    }
+}
+
+fn bind_with_permit(
+    cached: &CachedEntry,
+    slice: &ValidatedSlice,
+    mut permit: ResponsePermit,
+) -> Bytes {
+    let entry_len = cached.value.data.len();
+    if should_copy_slice(slice.len(), entry_len) {
+        debug_assert!(
+            permit.num_permits() >= slice.len(),
+            "response permit ({}) smaller than copied slice ({})",
+            permit.num_permits(),
+            slice.len()
+        );
+        permit.shrink_to(slice.len());
+        return permit.wrap_bytes(slice.copy_from(&cached.value.data));
+    }
+    let lease = cached.egress_lease.attach(permit, entry_len);
+    wrap_shared_bytes(lease, slice.slice_from(&cached.value.data))
+}
+
+fn exact_needed_bytes(slice: &ValidatedSlice, entry_len: usize) -> u64 {
+    if should_copy_slice(slice.len(), entry_len) {
+        slice.len() as u64
+    } else {
+        entry_len as u64
+    }
+}
+
+fn try_bind_existing_lease(cached: &CachedEntry, slice: &ValidatedSlice) -> Option<Bytes> {
+    let lease = cached.egress_lease.existing()?;
+    Some(wrap_shared_bytes(
+        lease,
+        slice.slice_from(&cached.value.data),
+    ))
+}
+
+fn try_bind_immediate(
+    cached: &CachedEntry,
+    slice: &ValidatedSlice,
+    admission: &Arc<ResponseAdmission>,
+) -> Option<Bytes> {
+    let entry_len = cached.value.data.len();
+    let slice_len = slice.len();
+    if should_copy_slice(slice_len, entry_len) {
+        if let Some(permit) = admission.try_acquire(slice_len as u64) {
+            return Some(permit.wrap_bytes(slice.copy_from(&cached.value.data)));
+        }
+        return try_bind_existing_lease(cached, slice);
+    }
+    let lease = cached
+        .egress_lease
+        .get_or_try_acquire(admission, entry_len)?;
+    Some(wrap_shared_bytes(
+        lease,
+        slice.slice_from(&cached.value.data),
+    ))
+}
+
+struct ResponseGatedRead<'a> {
+    inner: &'a dyn PreparedRead,
+    admission: &'a ResponseAdmission,
+    kind: &'a ObjectKind,
+    needed_bytes: u64,
+    rejected: AtomicBool,
+    started_download: AtomicBool,
+}
+
+impl PreparedRead for ResponseGatedRead<'_> {
+    fn can_start_read(&self) -> bool {
+        // Gate only before the first backend copy starts so fallback, hedge, and retry copies
+        // are never suppressed once a download is committed.
+        if self.started_download.load(Ordering::Relaxed) {
+            return true;
+        }
+        if self.admission.is_saturated(self.needed_bytes) {
+            self.rejected.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if !self.started_download.swap(true, Ordering::Relaxed) {
+            metrics::entry_request_count(self.kind, EntryRequestType::Download);
+        }
+        true
+    }
+
+    fn read<'a>(
+        &'a self,
+        attempt: ReadAttempt<'a>,
+    ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
+        self.inner.read(attempt)
+    }
 }
 
 struct EntryGetExecutor {
@@ -458,24 +758,62 @@ struct EntryGetExecutor {
 }
 
 impl EntryGetExecutor {
-    async fn download_entry(&self, range: &Range<u64>) -> Result<CacheValue, ServiceError> {
+    async fn download_entry(
+        &self,
+        range: &Range<u64>,
+        response_gate: Option<(Arc<ResponseAdmission>, u64)>,
+    ) -> Result<CacheValue, ServiceError> {
         let Self {
             client,
             request,
             read,
         } = self;
-        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
 
-        let out = client
-            .scheduler
-            .download_prepared(
-                &request.replicas,
-                &request.object,
-                range,
-                request.object_size,
-                read.as_ref(),
-            )
-            .await?;
+        let out = if let Some((admission, needed_bytes)) = response_gate {
+            if admission.is_saturated(needed_bytes) {
+                return Err(ServiceError::ResponseOverloaded);
+            }
+            let gated_read = ResponseGatedRead {
+                inner: read.as_ref(),
+                admission: &admission,
+                kind: &request.kind,
+                needed_bytes,
+                rejected: AtomicBool::new(false),
+                started_download: AtomicBool::new(false),
+            };
+            match client
+                .scheduler
+                .download_prepared(
+                    &request.replicas,
+                    &request.object,
+                    range,
+                    request.object_size,
+                    &gated_read,
+                )
+                .await
+            {
+                Ok(out) => out,
+                Err(DownloadError::AdmissionTimeout)
+                    if gated_read.rejected.load(Ordering::Relaxed)
+                        && !gated_read.started_download.load(Ordering::Relaxed) =>
+                {
+                    return Err(ServiceError::ResponseOverloaded);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
+            client
+                .scheduler
+                .download_prepared(
+                    &request.replicas,
+                    &request.object,
+                    range,
+                    request.object_size,
+                    read.as_ref(),
+                )
+                .await?
+        };
         metrics::download_latency(&request.kind, out.latency);
         if out.hedged {
             metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Hedged);
@@ -513,66 +851,256 @@ impl EntryGetExecutor {
     async fn execute(
         self: Arc<Self>,
         range: Range<u64>,
-        cache: foyer::HybridCache<CacheKey, CacheValue>,
-    ) -> Result<(u64, CacheValue), ServiceError> {
-        let cache_key = self.cache_key(range.clone());
-        fetch_cached_entry(&cache, cache_key, move || async move {
-            self.download_entry(&range).await
-        })
-        .await
+        cache: foyer::HybridCache<CacheKey, CachedEntry>,
+        stream_budget: Option<Arc<StreamBudget>>,
+    ) -> Result<Chunk, ServiceError> {
+        let cache_key = self.cache_key(range);
+        let lookup = EntryLookup {
+            key: &cache_key,
+            byterange: &self.request.byterange,
+            object_size: self.request.object_size,
+        };
+        if let Some(budget) = stream_budget {
+            fetch_stream_page_reserved(&cache, lookup, &budget, &self).await
+        } else {
+            fetch_unreserved(&cache, lookup, &self).await
+        }
     }
 }
 
-async fn fetch_cached_entry<F, Fut>(
-    cache: &foyer::HybridCache<CacheKey, CacheValue>,
-    cache_key: CacheKey,
-    download: F,
-) -> Result<(u64, CacheValue), ServiceError>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<CacheValue, ServiceError>> + Send + 'static,
-{
-    metrics::entry_request_count(&cache_key.kind, metrics::EntryRequestType::Access);
+async fn fetch_via_cache(
+    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    cache_key: &CacheKey,
+    executor: &Arc<EntryGetExecutor>,
+    response_gate: Option<(Arc<ResponseAdmission>, u64)>,
+) -> Result<
+    (
+        foyer::HybridCacheEntry<CacheKey, CachedEntry>,
+        Option<NonZeroU32>,
+    ),
+    ServiceError,
+> {
+    metrics::entry_request_count(&cache_key.kind, EntryRequestType::Access);
 
-    let fetched_by_current_request = Arc::new(AtomicBool::new(false));
-    let entry = cache
-        .get_or_fetch(&cache_key, {
-            let fetched_by_current_request = Arc::clone(&fetched_by_current_request);
-            move || {
-                let fut = download();
-                async move {
+    loop {
+        let fetched_by_current_request = Arc::new(AtomicBool::new(false));
+        let result = cache
+            .get_or_fetch(cache_key, {
+                let fetched_by_current_request = Arc::clone(&fetched_by_current_request);
+                let executor = Arc::clone(executor);
+                let range = cache_key.range.clone();
+                let response_gate = response_gate.clone();
+                move || async move {
                     fetched_by_current_request.store(true, Ordering::Relaxed);
-                    fut.await
+                    executor
+                        .download_entry(&range, response_gate)
+                        .await
+                        .map(CachedEntry::new)
                 }
-            }
-        })
-        .await
-        .map_err(|err| {
-            err.downcast_ref::<ServiceError>()
-                .cloned()
-                .unwrap_or(ServiceError::Cache(err))
-        })?;
-    let key = entry.key();
-    metrics::entry_request_count(&key.kind, metrics::EntryRequestType::Success);
+            })
+            .await
+            .map_err(|err| {
+                err.downcast_ref::<ServiceError>()
+                    .cloned()
+                    .unwrap_or(ServiceError::Cache(err))
+            });
 
-    let mut value = entry.value().clone();
-    match entry.source() {
-        Source::Memory => {
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHit);
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHitMemory);
+        match result {
+            Ok(entry) => {
+                let cached_at = record_entry_success(
+                    &entry.key().kind,
+                    entry.source(),
+                    !fetched_by_current_request.load(Ordering::Relaxed),
+                    entry.value().value.cached_at,
+                );
+                return Ok((entry, cached_at));
+            }
+            // A coalesced follower (e.g. HEAD, multi-page stream, or a smaller slice) must not
+            // inherit a gated leader's response-memory rejection; retry under its own gate.
+            Err(ServiceError::ResponseOverloaded)
+                if !fetched_by_current_request.load(Ordering::Relaxed)
+                    && response_gate
+                        .as_ref()
+                        .is_none_or(|(admission, needed)| !admission.is_saturated(*needed)) => {}
+            Err(err) => return Err(err),
         }
-        Source::Disk => {
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHit);
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHitDisk);
+    }
+}
+
+async fn fetch_unreserved(
+    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    lookup: EntryLookup<'_>,
+    executor: &Arc<EntryGetExecutor>,
+) -> Result<Chunk, ServiceError> {
+    let (entry, cached_at) = fetch_via_cache(cache, lookup.key, executor, None).await?;
+    let cached = entry.value();
+    let slice = validate_entry_slice(lookup, &cached.value)?;
+    let data = slice.slice_from(&cached.value.data);
+    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
+}
+
+async fn fetch_stream_page_reserved(
+    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    lookup: EntryLookup<'_>,
+    stream_budget: &Arc<StreamBudget>,
+    executor: &Arc<EntryGetExecutor>,
+) -> Result<Chunk, ServiceError> {
+    let prefetch_bytes = page_budget_bytes(&lookup.key.range, lookup.byterange, lookup.object_size);
+    let chunk_permit = stream_budget.acquire_chunk(prefetch_bytes).await;
+    let (entry, cached_at) = fetch_via_cache(cache, lookup.key, executor, None).await?;
+    let cached = entry.value();
+    let slice = validate_entry_slice(lookup, &cached.value)?;
+    let data = match chunk_permit {
+        StreamChunkPermit::Global(permit) => bind_with_permit(cached, &slice, permit),
+        StreamChunkPermit::StreamSlot(slot) => {
+            if should_copy_slice(slice.len(), cached.value.data.len()) {
+                wrap_guarded(slice.copy_from(&cached.value.data), slot)
+            } else if let Some(data) = try_bind_existing_lease(cached, &slice) {
+                drop(slot);
+                data
+            } else {
+                wrap_guarded(slice.slice_from(&cached.value.data), slot)
+            }
         }
-        Source::Outer => {
-            value.cached_at = 0;
-            if !fetched_by_current_request.load(Ordering::Relaxed) {
-                metrics::entry_request_count(&key.kind, metrics::EntryRequestType::Coalesced);
+    };
+    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
+}
+
+#[derive(Clone, Copy)]
+enum EntryMetricState {
+    UnrecordedMemoryHit,
+    Recorded(Option<NonZeroU32>),
+}
+
+impl EntryMetricState {
+    fn resolve(self, kind: &ObjectKind, cached_at: u32) -> Option<NonZeroU32> {
+        match self {
+            Self::UnrecordedMemoryHit => record_memory_hit_metrics(kind, cached_at),
+            Self::Recorded(cached_at) => cached_at,
+        }
+    }
+}
+
+enum WaitForEntry {
+    Shared(Chunk),
+    Permit(ResponsePermit),
+}
+
+async fn wait_for_permit_or_lease(
+    service: &CacheyService,
+    lookup: EntryLookup<'_>,
+    mut entry: foyer::HybridCacheEntry<CacheKey, CachedEntry>,
+    mut slice: ValidatedSlice,
+    metric_state: EntryMetricState,
+) -> Result<WaitForEntry, ServiceError> {
+    let admission = &service.response_admission;
+    let deadline = admission.deadline()?;
+
+    loop {
+        let cached = entry.value();
+        let needed_bytes = exact_needed_bytes(&slice, cached.value.data.len());
+        let lease_notify = cached.egress_lease.waiter_notify();
+        let mut notified = std::pin::pin!(lease_notify.notified());
+        notified.as_mut().enable();
+        if let Some(data) = try_bind_existing_lease(cached, &slice) {
+            let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+            return Ok(WaitForEntry::Shared(build_chunk(
+                &cached.value,
+                data,
+                slice.range,
+                cached_at,
+            )));
+        }
+        // Drop the entry before awaiting so an un-leased buffer is never pinned while waiting.
+        drop(entry);
+
+        tokio::select! {
+            biased;
+            () = &mut notified => {
+                let Some(next_entry) = service.cache.memory().get(lookup.key) else {
+                    let permit = admission.acquire_until(needed_bytes, deadline).await?;
+                    return Ok(WaitForEntry::Permit(permit));
+                };
+                let cached = next_entry.value();
+                let next_slice = validate_entry_slice(lookup, &cached.value)?;
+                if let Some(data) = try_bind_existing_lease(cached, &next_slice) {
+                    let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+                    return Ok(WaitForEntry::Shared(build_chunk(
+                        &cached.value,
+                        data,
+                        next_slice.range,
+                        cached_at,
+                    )));
+                }
+                entry = next_entry;
+                slice = next_slice;
+            }
+            permit = admission.acquire_until(needed_bytes, deadline) => {
+                return Ok(WaitForEntry::Permit(permit?));
             }
         }
     }
-    Ok((cache_key.range.start, value))
+}
+
+async fn fetch_single_reserved(
+    service: &CacheyService,
+    executor: Arc<EntryGetExecutor>,
+    cache_key: CacheKey,
+) -> Result<Chunk, ServiceError> {
+    let admission = &service.response_admission;
+    let lookup = EntryLookup {
+        key: &cache_key,
+        byterange: &executor.request.byterange,
+        object_size: executor.request.object_size,
+    };
+    let gate_bytes = page_budget_bytes(&cache_key.range, lookup.byterange, lookup.object_size);
+
+    let (entry, metric_state) = if !admission.is_saturated(gate_bytes) {
+        let gate = Some((Arc::clone(admission), gate_bytes));
+        let (entry, cached_at) =
+            fetch_via_cache(&service.cache, &cache_key, &executor, gate).await?;
+        (entry, EntryMetricState::Recorded(cached_at))
+    } else if let Some(entry) = service.cache.memory().get(&cache_key) {
+        (entry, EntryMetricState::UnrecordedMemoryHit)
+    } else {
+        return Err(ServiceError::ResponseOverloaded);
+    };
+
+    let cached = entry.value();
+    let slice = match validate_entry_slice(lookup, &cached.value) {
+        Ok(slice) => slice,
+        Err(err) => {
+            let _ = metric_state.resolve(&cache_key.kind, cached.value.cached_at);
+            return Err(err);
+        }
+    };
+    if let Some(data) = try_bind_immediate(cached, &slice, admission) {
+        let cached_at = metric_state.resolve(&cache_key.kind, cached.value.cached_at);
+        return Ok(build_chunk(&cached.value, data, slice.range, cached_at));
+    }
+
+    let permit = match wait_for_permit_or_lease(service, lookup, entry, slice, metric_state).await?
+    {
+        WaitForEntry::Shared(chunk) => return Ok(chunk),
+        WaitForEntry::Permit(permit) => permit,
+    };
+
+    let (entry, cached_at) = if let Some(entry) = service.cache.memory().get(&cache_key) {
+        let cached_at = metric_state.resolve(&cache_key.kind, entry.value().value.cached_at);
+        (entry, cached_at)
+    } else {
+        // Re-fetch if evicted while waiting; we already hold the response permit so bypass the
+        // pre-download saturation gate.
+        fetch_via_cache(&service.cache, &cache_key, &executor, None).await?
+    };
+
+    let cached = entry.value();
+    let slice = validate_entry_slice(lookup, &cached.value)?;
+    if (permit.num_permits() as u64) < exact_needed_bytes(&slice, cached.value.data.len()) {
+        return Err(ServiceError::ResponseOverloaded);
+    }
+    let data = bind_with_permit(cached, &slice, permit);
+    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
 }
 
 fn now() -> u32 {
@@ -607,8 +1135,8 @@ mod tests {
     use futures::TryStreamExt;
 
     use super::{
-        CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, RegisteredBackend, ServiceConfig,
-        ServiceError, metrics, pagerange,
+        CachedEntry, CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, RegisteredBackend,
+        ResponseLimits, ServiceConfig, ServiceError, metrics, pagerange,
     };
     use crate::{
         cache::{CacheConfig, CacheKey, CacheValue},
@@ -711,6 +1239,7 @@ mod tests {
                     metrics_registry: None,
                 },
                 download_limits: DownloadLimits::default(),
+                response_limits: ResponseLimits::default(),
             },
             axum_server::Handle::new(),
         )
@@ -769,6 +1298,7 @@ mod tests {
                         max_inflight_bytes,
                         ..DownloadLimits::default()
                     },
+                    response_limits: ResponseLimits::default(),
                 },
                 axum_server::Handle::new(),
             )
@@ -839,13 +1369,13 @@ mod tests {
                 object: object.clone(),
                 range: PAGE_SIZE..2 * PAGE_SIZE,
             },
-            CacheValue {
+            CachedEntry::new(CacheValue {
                 replica,
                 mtime: 0,
                 data: data.slice(PAGE_SIZE as usize..),
                 object_size: 3 * PAGE_SIZE,
                 cached_at: 1,
-            },
+            }),
         );
         let read = |range| {
             service.clone().get(
@@ -997,7 +1527,7 @@ mod tests {
             .await
             .expect("cache")
             .expect("exact entry");
-        assert_eq!(cached.value().data, data.slice(100..200));
+        assert_eq!(cached.value().value.data, data.slice(100..200));
 
         let chunks = read(100..200, None, false).await.expect("page read");
         assert_eq!(chunks[0].data, data.slice(100..200));
@@ -2080,6 +2610,7 @@ mod tests {
                     max_inflight_requests: 1,
                     ..DownloadLimits::default()
                 },
+                response_limits: ResponseLimits::default(),
             },
             axum_server::Handle::new(),
         )
@@ -2142,6 +2673,7 @@ mod tests {
                     hedge_budget_percent: 0,
                     ..DownloadLimits::default()
                 },
+                response_limits: ResponseLimits::default(),
             },
             axum_server::Handle::new(),
         )
@@ -2169,5 +2701,2187 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{backend}");
         }
+    }
+
+    #[tokio::test]
+    async fn service_validates_response_limits() {
+        for (response_limits, expected) in [
+            (
+                ResponseLimits {
+                    max_inflight_bytes: PAGE_SIZE - 1,
+                    ..ResponseLimits::default()
+                },
+                "at least one cache page",
+            ),
+            (
+                ResponseLimits {
+                    admission_timeout: Duration::ZERO,
+                    ..ResponseLimits::default()
+                },
+                "must be positive",
+            ),
+            (
+                ResponseLimits {
+                    admission_timeout: Duration::MAX,
+                    ..ResponseLimits::default()
+                },
+                "exceeds the clock's supported range",
+            ),
+        ] {
+            let result = CacheyService::new(
+                ServiceConfig {
+                    backends: vec![RegisteredBackend::new("s3", TestBackend::default())],
+                    cache: CacheConfig {
+                        memory_size: ByteSize::mib(16),
+                        disk_cache: None,
+                        metrics_registry: None,
+                    },
+                    download_limits: DownloadLimits::default(),
+                    response_limits,
+                },
+                axum_server::Handle::new(),
+            )
+            .await;
+            assert!(
+                result.is_err_and(|error| error.to_string().contains(expected)),
+                "{response_limits:?}"
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct MapBackend {
+        objects: std::collections::HashMap<String, Bytes>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl MapBackend {
+        fn new(objects: impl IntoIterator<Item = (String, Bytes)>) -> (Self, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    objects: objects.into_iter().collect(),
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl Backend for MapBackend {
+        type Config = ();
+        type Replica = ();
+
+        fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        fn read(
+            &self,
+            request: ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let Some(object) = self.objects.get(&**request.object) else {
+                return ready(Err(DownloadError::NoSuchKey));
+            };
+            let object_size = object.len() as u64;
+            let end = request.range.end.min(object_size);
+            if request.range.start >= end {
+                return ready(Err(DownloadError::RangeNotSatisfied {
+                    requested: request.range.clone(),
+                    object_size: Some(object_size),
+                }));
+            }
+            ready(Ok(ObjectPiece {
+                mtime: 1_700_000_000,
+                data: object.slice(request.range.start as usize..end as usize),
+                object_size,
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedMapBackend {
+        objects: std::collections::HashMap<String, Bytes>,
+        gate_key: Option<String>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Backend for GatedMapBackend {
+        type Config = ();
+        type Replica = ();
+
+        fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let data = self.objects.get(&**request.object).unwrap().clone();
+            if self
+                .gate_key
+                .as_deref()
+                .is_none_or(|gate| &**request.object == gate)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let end = request.range.end.min(data.len() as u64);
+            Ok(ObjectPiece {
+                mtime: 1_700_000_000,
+                data: data.slice(request.range.start as usize..end as usize),
+                object_size: data.len() as u64,
+            })
+        }
+    }
+
+    async fn spawn_http2_service_with_config(
+        config: ServiceConfig,
+    ) -> (
+        CacheyService,
+        std::net::SocketAddr,
+        axum_server::Handle<std::net::SocketAddr>,
+    ) {
+        let server_handle = axum_server::Handle::<std::net::SocketAddr>::new();
+        let service = CacheyService::new(config, server_handle.clone())
+            .await
+            .unwrap();
+        let app = service.clone().into_router();
+        let serve_handle = server_handle.clone();
+        tokio::spawn(async move {
+            let mut server = axum_server::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .handle(serve_handle);
+            server
+                .http_builder()
+                .http2()
+                .max_concurrent_streams(1024)
+                .max_pending_accept_reset_streams(1024);
+            server.serve(app.into_make_service()).await.unwrap();
+        });
+        let addr = server_handle.listening().await.unwrap();
+        (service, addr, server_handle)
+    }
+
+    async fn spawn_http2_backend_service<B: Backend>(
+        backend: B,
+        memory_size: ByteSize,
+        response_limits: ResponseLimits,
+    ) -> (
+        CacheyService,
+        std::net::SocketAddr,
+        axum_server::Handle<std::net::SocketAddr>,
+    ) {
+        spawn_http2_service_with_config(ServiceConfig {
+            backends: vec![RegisteredBackend::new("s3", backend)],
+            cache: CacheConfig {
+                memory_size,
+                disk_cache: None,
+                metrics_registry: None,
+            },
+            download_limits: DownloadLimits {
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            response_limits,
+        })
+        .await
+    }
+
+    fn h2_req(
+        method: http::Method,
+        addr: std::net::SocketAddr,
+        kind: &str,
+        key: &str,
+        start: usize,
+        end_inclusive: usize,
+        object_size: Option<usize>,
+    ) -> http::Request<http_body_util::Empty<Bytes>> {
+        let mut builder = http::Request::builder()
+            .method(method)
+            .uri(format!("http://{addr}/fetch/{kind}/{key}"))
+            .version(http::Version::HTTP_2)
+            .header(
+                http::header::RANGE,
+                format!("bytes={start}-{end_inclusive}"),
+            )
+            .header("c0-replica", "bucket");
+        if let Some(size) = object_size {
+            builder = builder.header("c0-object-size", size.to_string());
+        }
+        builder.body(http_body_util::Empty::new()).unwrap()
+    }
+
+    fn h2_get_req(
+        addr: std::net::SocketAddr,
+        kind: &str,
+        key: &str,
+        start: usize,
+        end_inclusive: usize,
+        object_size: Option<usize>,
+    ) -> http::Request<http_body_util::Empty<Bytes>> {
+        h2_req(
+            http::Method::GET,
+            addr,
+            kind,
+            key,
+            start,
+            end_inclusive,
+            object_size,
+        )
+    }
+
+    async fn spawn_http2_map_service(
+        objects: impl IntoIterator<Item = (String, Bytes)>,
+        memory_size: ByteSize,
+        response_limits: ResponseLimits,
+    ) -> (
+        CacheyService,
+        std::net::SocketAddr,
+        axum_server::Handle<std::net::SocketAddr>,
+        Arc<AtomicUsize>,
+    ) {
+        let (backend, calls) = MapBackend::new(objects);
+        let (service, addr, server_handle) =
+            spawn_http2_backend_service(backend, memory_size, response_limits).await;
+        (service, addr, server_handle, calls)
+    }
+
+    async fn connect_http2_client(
+        addr: std::net::SocketAddr,
+        stream_window: u32,
+        conn_window: u32,
+    ) -> (
+        hyper::client::conn::http2::SendRequest<http_body_util::Empty<Bytes>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (sender, conn) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .adaptive_window(false)
+                .initial_stream_window_size(stream_window)
+                .initial_connection_window_size(conn_window)
+                .handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, driver)
+    }
+
+    async fn wait_for_reserved_bytes(service: &CacheyService, expected: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while service.response_admission.reserved_bytes() != expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for reserved_bytes == {expected}, got {}",
+                service.response_admission.reserved_bytes()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
+        use http_body_util::BodyExt as _;
+
+        let seg_size = 8 * 1024 * 1024usize;
+        let objects: Vec<(String, Bytes)> = (0u8..4)
+            .map(|idx| (format!("seg-{idx}"), Bytes::from(vec![idx + 1; seg_size])))
+            .collect();
+        let (service, addr, server_handle, calls) = spawn_http2_map_service(
+            objects.clone(),
+            ByteSize::mib(16),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let make_req = |method: http::Method, key: &str| {
+            h2_req(
+                method,
+                addr,
+                "h2-slow-bound",
+                key,
+                0,
+                seg_size - 1,
+                Some(seg_size),
+            )
+        };
+
+        // First two 8 MiB responses fill the 16 MiB response memory budget and stall on H2 flow
+        // control.
+        let r0 = client
+            .send_request(make_req(http::Method::GET, "seg-0"))
+            .await
+            .unwrap();
+        let r1 = client
+            .send_request(make_req(http::Method::GET, "seg-1"))
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Two more distinct 8 MiB GETs exceed response memory and fail cleanly with 503 without
+        // hitting the backend.
+        let (r2, r3) = tokio::join!(
+            client.send_request(make_req(http::Method::GET, "seg-2")),
+            client.send_request(make_req(http::Method::GET, "seg-3")),
+        );
+        assert_eq!(r2.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r3.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        let metrics_bytes = service.metrics_text().unwrap();
+        let metrics_text = std::str::from_utf8(&metrics_bytes).unwrap();
+        assert!(
+            metrics_text.contains(&format!("cachey_response_memory_bytes {PAGE_SIZE}\n")),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text
+                .contains("cachey_response_memory_rejected_total{kind=\"h2-slow-bound\"} 2\n"),
+            "{metrics_text}"
+        );
+
+        // HEAD requests do not reserve response body memory, even while the budget is full;
+        // fetching seg-2 here also forces eviction in the 16 MiB cache while r0/r1 stay unread.
+        let head = client
+            .send_request(make_req(http::Method::HEAD, "seg-2"))
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+
+        // Draining both slow responses releases their reservations back to zero.
+        let b0 = r0.into_body().collect().await.unwrap().to_bytes();
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b0, objects[0].1);
+        assert_eq!(b1, objects[1].1);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        // Previously rejected keys now succeed cleanly.
+        for idx in [2usize, 3] {
+            let resp = client
+                .send_request(make_req(http::Method::GET, &objects[idx].0))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                objects[idx].1
+            );
+        }
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_client_reset_releases_response_memory() {
+        use http_body_util::BodyExt as _;
+
+        let seg_size = 8 * 1024 * 1024usize;
+        let objects: Vec<(String, Bytes)> = (0u8..3)
+            .map(|idx| (format!("seg-{idx}"), Bytes::from(vec![idx + 1; seg_size])))
+            .collect();
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            objects.clone(),
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let make_req =
+            |key: &str| h2_get_req(addr, "h2-reset", key, 0, seg_size - 1, Some(seg_size));
+
+        let r0 = client.send_request(make_req("seg-0")).await.unwrap();
+        let r1 = client.send_request(make_req("seg-1")).await.unwrap();
+        assert_eq!(r0.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        // Dropping unread H2 responses triggers RST_STREAM and releases response memory.
+        drop((r0, r1));
+        wait_for_reserved_bytes(&service, 0).await;
+
+        let r2 = client.send_request(make_req("seg-2")).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r2.into_body().collect().await.unwrap().to_bytes(),
+            objects[2].1
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_shared_hot_entry_deduplicates_response_memory() {
+        use http_body_util::BodyExt as _;
+
+        let seg_size = 8 * 1024 * 1024usize;
+        let data0 = Bytes::from(vec![0x11; seg_size]);
+        let data1 = Bytes::from(vec![0x22; seg_size]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("hot".to_owned(), data0.clone()),
+                ("other".to_owned(), data1.clone()),
+            ],
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let make_req =
+            |key: &str| h2_get_req(addr, "h2-shared", key, 0, seg_size - 1, Some(seg_size));
+
+        // Saturate the 16 MiB budget with two distinct 8 MiB unread responses.
+        let hot_0 = client.send_request(make_req("hot")).await.unwrap();
+        let other = client.send_request(make_req("other")).await.unwrap();
+        assert_eq!(hot_0.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(other.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        // Additional concurrent readers of the already-leased hot entry succeed without taking
+        // more response memory, even while the budget is completely full.
+        let hot_1 = client.send_request(make_req("hot")).await.unwrap();
+        let hot_2 = client.send_request(make_req("hot")).await.unwrap();
+        assert_eq!(hot_1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(hot_2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+
+        // Even after evicting the cache, the shared lease remains charged until the final reader
+        // drains.
+        service.cache.memory().evict_all();
+        assert_eq!(hot_0.into_body().collect().await.unwrap().to_bytes(), data0);
+        assert_eq!(hot_1.into_body().collect().await.unwrap().to_bytes(), data0);
+        assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+
+        assert_eq!(hot_2.into_body().collect().await.unwrap().to_bytes(), data0);
+        wait_for_reserved_bytes(&service, seg_size as u64).await;
+
+        assert_eq!(other.into_body().collect().await.unwrap().to_bytes(), data1);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_small_slice_detaches_from_large_page_and_charges_slice_size() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0xaa; PAGE_SIZE as usize]);
+        let other_seg = Bytes::from(vec![0xbb; 8 * 1024 * 1024]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("big".to_owned(), full_page.clone()),
+                ("other".to_owned(), other_seg.clone()),
+            ],
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        // Tiny stream window keeps even a 4 KiB response stalled in h2 until read.
+        let (mut client, driver) = connect_http2_client(addr, 1024, 65_535).await;
+
+        let slice_resp = client
+            .send_request(h2_get_req(addr, "h2-slice", "big", 0, 4095, None))
+            .await
+            .unwrap();
+        assert_eq!(slice_resp.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, 4096).await;
+
+        // Because the 4 KiB slice detached from the 16 MiB page, an 8 MiB read fits immediately.
+        let other_resp = client
+            .send_request(h2_get_req(
+                addr,
+                "h2-slice",
+                "other",
+                0,
+                other_seg.len() - 1,
+                Some(other_seg.len()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(other_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            other_resp.into_body().collect().await.unwrap().to_bytes(),
+            other_seg
+        );
+        wait_for_reserved_bytes(&service, 4096).await;
+
+        assert_eq!(
+            slice_resp.into_body().collect().await.unwrap().to_bytes(),
+            full_page.slice(0..4096)
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_multi_page_stream_completes_within_single_page_response_budget() {
+        use http_body_util::BodyExt as _;
+
+        let total_size = 2 * PAGE_SIZE as usize + 1024;
+        let data = Bytes::from(
+            (0..total_size)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [("multi".to_owned(), data.clone())],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(60),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 65_535, 65_535).await;
+
+        let resp = client
+            .send_request(h2_get_req(
+                addr,
+                "h2-multi",
+                "multi",
+                0,
+                total_size - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+
+        // Hold page 0 unread past admission_timeout so page 1 exercises StreamBudget's local slot.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(service.response_admission.reserved_bytes() <= PAGE_SIZE);
+
+        let collected = resp.into_body().collect().await.unwrap();
+        let trailers = collected
+            .trailers()
+            .cloned()
+            .expect("multi-page HTTP/2 response includes trailers");
+        assert_eq!(collected.to_bytes(), data);
+        assert_eq!(trailers.get_all("c0-status").iter().count(), 2);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_coalesced_misses_deduplicate_response_memory() {
+        use http_body_util::BodyExt as _;
+
+        let seg_size = 8 * 1024 * 1024usize;
+        let data = Bytes::from(vec![0x33; seg_size]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (service, addr, server_handle) = spawn_http2_backend_service(
+            GatedMapBackend {
+                objects: [("shared-seg".to_owned(), data.clone())]
+                    .into_iter()
+                    .collect(),
+                gate_key: None,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                calls: Arc::clone(&calls),
+            },
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let make_req = || {
+            h2_get_req(
+                addr,
+                "h2-coalesced",
+                "shared-seg",
+                0,
+                seg_size - 1,
+                Some(seg_size),
+            )
+        };
+
+        // Send 4 concurrent cold requests for the same 8 MiB entry (32 MiB nominal > 16 MiB
+        // budget). foyer coalesces the download with zero response bytes held during S3 IO, then
+        // all 4 responses share one exact 8 MiB lease once fetched.
+        let f0 = client.send_request(make_req());
+        let f1 = client.send_request(make_req());
+        let f2 = client.send_request(make_req());
+        let f3 = client.send_request(make_req());
+
+        entered.notified().await;
+        wait_for_entry_access("h2-coalesced", 4).await;
+        assert_eq!(service.response_admission.reserved_bytes(), 0);
+        release.notify_one();
+
+        let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
+        let responses = [r0.unwrap(), r1.unwrap(), r2.unwrap(), r3.unwrap()];
+        for resp in &responses {
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        wait_for_reserved_bytes(&service, seg_size as u64).await;
+
+        for resp in responses {
+            assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), data);
+        }
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_multi_page_queued_request_does_not_enqueue_follow_up_page() {
+        let single_page = Bytes::from(vec![0x11; PAGE_SIZE as usize]);
+        let multi_page = Bytes::from(vec![0x22; 2 * PAGE_SIZE as usize]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("blocker".to_owned(), single_page),
+                ("multi".to_owned(), multi_page.clone()),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(250),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let blocker = client
+            .send_request(h2_get_req(
+                addr,
+                "h2-multi-gate",
+                "blocker",
+                0,
+                PAGE_SIZE as usize - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        let multi_fut = client.send_request(h2_get_req(
+            addr,
+            "h2-multi-gate",
+            "multi",
+            0,
+            multi_page.len() - 1,
+            None,
+        ));
+        let (multi_resp, observed_waiting) = tokio::join!(multi_fut, async {
+            let enter_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while service.response_admission.waiting() == 0 {
+                assert!(tokio::time::Instant::now() < enter_deadline);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let mut max_waiting = service.response_admission.waiting();
+            let sample_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+            while tokio::time::Instant::now() < sample_deadline {
+                max_waiting = max_waiting.max(service.response_admission.waiting());
+                if max_waiting > 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            max_waiting
+        });
+        assert_eq!(
+            multi_resp.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(observed_waiting, 1);
+        assert_eq!(service.response_admission.waiting(), 0);
+
+        drop(blocker);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[test]
+    fn should_copy_slice_respects_size_and_ratio_boundaries() {
+        use super::{SMALL_SLICE_COPY_LIMIT, should_copy_slice};
+
+        assert!(should_copy_slice(
+            SMALL_SLICE_COPY_LIMIT,
+            SMALL_SLICE_COPY_LIMIT * 2 + 1
+        ));
+        assert!(!should_copy_slice(
+            SMALL_SLICE_COPY_LIMIT,
+            SMALL_SLICE_COPY_LIMIT * 2
+        ));
+        assert!(!should_copy_slice(
+            SMALL_SLICE_COPY_LIMIT + 1,
+            PAGE_SIZE as usize
+        ));
+        assert!(!should_copy_slice(4096, 4096));
+        assert!(should_copy_slice(1, 3));
+        assert!(!should_copy_slice(1, 2));
+    }
+
+    #[tokio::test]
+    async fn http2_saturated_small_slice_falls_back_to_existing_entry_lease() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0x55; PAGE_SIZE as usize]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [("hot".to_owned(), full_page.clone())],
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let make_req =
+            |end_inclusive: usize| h2_get_req(addr, "h2-sat-slice", "hot", 0, end_inclusive, None);
+
+        let first = client
+            .send_request(make_req(PAGE_SIZE as usize - 1))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        // While the full-page entry is already leased and the budget is completely saturated,
+        // full-page, medium, and small sub-range reads all share the existing lease.
+        let full_dup = client
+            .send_request(make_req(PAGE_SIZE as usize - 1))
+            .await
+            .unwrap();
+        let med_slice = client
+            .send_request(make_req(1024 * 1024 - 1))
+            .await
+            .unwrap();
+        let small_slice = client.send_request(make_req(4095)).await.unwrap();
+        assert_eq!(full_dup.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(med_slice.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(small_slice.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+
+        assert_eq!(
+            small_slice.into_body().collect().await.unwrap().to_bytes(),
+            full_page.slice(0..4096)
+        );
+        assert_eq!(
+            med_slice.into_body().collect().await.unwrap().to_bytes(),
+            full_page.slice(0..1024 * 1024)
+        );
+        assert_eq!(
+            full_dup.into_body().collect().await.unwrap().to_bytes(),
+            full_page
+        );
+        assert_eq!(
+            first.into_body().collect().await.unwrap().to_bytes(),
+            full_page
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_coalesced_cold_misses_without_size_hint_share_single_reservation() {
+        use http_body_util::BodyExt as _;
+
+        #[derive(Debug)]
+        struct SlowBackend {
+            data: Bytes,
+            delay: Duration,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Backend for SlowBackend {
+            type Config = ();
+            type Replica = ();
+
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+                Some(())
+            }
+
+            async fn read(
+                &self,
+                request: ReadRequest<'_, Self>,
+            ) -> Result<ObjectPiece, DownloadError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.delay).await;
+                let end = request.range.end.min(self.data.len() as u64);
+                Ok(ObjectPiece {
+                    mtime: 1_700_000_000,
+                    data: self.data.slice(request.range.start as usize..end as usize),
+                    object_size: self.data.len() as u64,
+                })
+            }
+        }
+
+        let obj_size = 1024 * 1024usize;
+        let data = Bytes::from(vec![0x77; obj_size]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (service, addr, server_handle) = spawn_http2_backend_service(
+            SlowBackend {
+                data: data.clone(),
+                delay: Duration::from_millis(250),
+                calls: Arc::clone(&calls),
+            },
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                admission_timeout: Duration::from_millis(100),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let make_req = || h2_get_req(addr, "h2-cold-nosize", "obj", 0, obj_size - 1, None);
+
+        // Four concurrent cold reads without C0-Object-Size on a 2-page budget with a backend
+        // slower than admission_timeout: foyer coalesces the download with zero response bytes
+        // held during S3 IO, then all 4 share one exact 1 MiB lease once fetched.
+        let (r0, r1, r2, r3) = tokio::join!(
+            client.send_request(make_req()),
+            client.send_request(make_req()),
+            client.send_request(make_req()),
+            client.send_request(make_req()),
+        );
+        let responses = [r0.unwrap(), r1.unwrap(), r2.unwrap(), r3.unwrap()];
+        for resp in &responses {
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        wait_for_reserved_bytes(&service, obj_size as u64).await;
+
+        for resp in responses {
+            assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), data);
+        }
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_multi_page_stream_does_not_hang_behind_stalled_streams() {
+        use http_body_util::BodyExt as _;
+
+        let obj_len = PAGE_SIZE as usize + 1024 * 1024;
+        let obj_x = Bytes::from(vec![0x11; obj_len]);
+        let obj_y = Bytes::from(vec![0x22; obj_len]);
+
+        // Case 1: budget = 2 * PAGE_SIZE. Once stream B (page 0 of X) and stream Y (2-page)
+        // fill the budget, a new 2-page stream X returns 503 cleanly before sending headers.
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("x".to_owned(), obj_x.clone()),
+                ("y".to_owned(), obj_y.clone()),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 65_535, 1024 * 1024).await;
+
+        let req = |key: &str, end_inclusive: usize| {
+            h2_get_req(addr, "h2-liveness", key, 0, end_inclusive, None)
+        };
+
+        let stream_b = client
+            .send_request(req("x", PAGE_SIZE as usize - 1))
+            .await
+            .unwrap();
+        let stream_y = client.send_request(req("y", obj_len - 1)).await.unwrap();
+        assert_eq!(stream_b.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(stream_y.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
+        assert_eq!(service.response_admission.waiting(), 0);
+
+        let stream_x = client.send_request(req("x", obj_len - 1)).await.unwrap();
+        assert_eq!(stream_x.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        drop((stream_b, stream_y));
+        wait_for_reserved_bytes(&service, 0).await;
+        driver.abort();
+        server_handle.shutdown();
+
+        // Case 2: budget = 3 * PAGE_SIZE + 1 MiB. Stream B holds 16 MiB, stream Y holds 16 MiB
+        // (StreamBudget) + 1 MiB (prefetched page 1), and stream X takes the final 16 MiB
+        // (leaving 0 bytes free globally). Stream X still completes both pages immediately
+        // without blocking behind stalled stream Y.
+        let tail_len = 1024 * 1024u64;
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("x".to_owned(), obj_x.clone()),
+                ("y".to_owned(), obj_y.clone()),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: 3 * PAGE_SIZE + tail_len,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 65_535, 1024 * 1024).await;
+
+        let req = |key: &str, end_inclusive: usize| {
+            h2_get_req(addr, "h2-liveness-3p", key, 0, end_inclusive, None)
+        };
+
+        let stream_b = client
+            .send_request(req("x", PAGE_SIZE as usize - 1))
+            .await
+            .unwrap();
+        let stream_y = client.send_request(req("y", obj_len - 1)).await.unwrap();
+        assert_eq!(stream_b.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(stream_y.status(), StatusCode::PARTIAL_CONTENT);
+        // Wait for stream Y's pipelined page 1 to shrink to its 1 MiB tail before opening X.
+        wait_for_reserved_bytes(&service, 2 * PAGE_SIZE + tail_len).await;
+
+        let stream_x = client.send_request(req("x", obj_len - 1)).await.unwrap();
+        assert_eq!(stream_x.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, 3 * PAGE_SIZE + tail_len).await;
+
+        let x_body = tokio::time::timeout(Duration::from_secs(3), stream_x.into_body().collect())
+            .await
+            .expect("stream X must complete without stalling behind stream Y")
+            .unwrap()
+            .to_bytes();
+        assert_eq!(x_body, obj_x);
+
+        drop((stream_b, stream_y));
+        wait_for_reserved_bytes(&service, 0).await;
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_disk_cache_hit_reserves_and_releases_response_memory() {
+        use http_body_util::BodyExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seg_size = 4 * 1024 * 1024usize;
+        let seg_a = Bytes::from(vec![0xaa; seg_size]);
+        let (backend, calls) = MapBackend::new([("a".to_owned(), seg_a.clone())]);
+        let (service, addr, server_handle) = spawn_http2_service_with_config(ServiceConfig {
+            backends: vec![RegisteredBackend::new("s3", backend)],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(32),
+                disk_cache: Some(crate::cache::DiskCacheConfig {
+                    kind: crate::cache::DiskCacheKind::FileSystem,
+                    path: dir.path().to_path_buf(),
+                    capacity: Some(ByteSize::mib(256)),
+                    iouring: false,
+                }),
+                metrics_registry: None,
+            },
+            download_limits: DownloadLimits {
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(1),
+            },
+        })
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let make_req = || h2_get_req(addr, "h2-disk", "a", 0, seg_size - 1, None);
+
+        // Populate `a`, then evict it from memory so WriteOnEviction flushes it to disk.
+        let initial = client.send_request(make_req()).await.unwrap();
+        assert_eq!(initial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            initial.into_body().collect().await.unwrap().to_bytes(),
+            seg_a
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+        service.cache.memory().evict_all();
+        service.cache.storage().wait().await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Reading `a` now hits the disk cache without another backend call and reserves 4 MiB
+        // until the slow HTTP/2 stream drains.
+        let disk_resp = client.send_request(make_req()).await.unwrap();
+        assert_eq!(disk_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        wait_for_reserved_bytes(&service, seg_size as u64).await;
+
+        assert_eq!(
+            disk_resp.into_body().collect().await.unwrap().to_bytes(),
+            seg_a
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_error_responses_never_leak_response_memory() {
+        let seg_size = 8 * 1024 * 1024usize;
+        let data = Bytes::from(vec![0x42; seg_size]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("warm".to_owned(), data.clone()),
+                ("cold".to_owned(), data.clone()),
+                (
+                    "blocker".to_owned(),
+                    Bytes::from(vec![0x99; PAGE_SIZE as usize]),
+                ),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        // Cold miss with understated C0-Object-Size fails with 409 and leaks 0 reserved bytes.
+        assert_eq!(
+            client
+                .send_request(h2_get_req(addr, "h2-err", "cold", 0, 1023, Some(1024)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        // Warm `warm` in memory via HEAD, then saturate the budget with `blocker`.
+        assert_eq!(
+            client
+                .send_request(h2_req(
+                    http::Method::HEAD,
+                    addr,
+                    "h2-err",
+                    "warm",
+                    0,
+                    seg_size - 1,
+                    None,
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+
+        let blocker = client
+            .send_request(h2_get_req(
+                addr,
+                "h2-err",
+                "blocker",
+                0,
+                PAGE_SIZE as usize - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        // Saturated memory-hit 416 and 409 return immediately without leaking reservations.
+        assert_eq!(
+            client
+                .send_request(h2_get_req(
+                    addr,
+                    "h2-err",
+                    "warm",
+                    seg_size,
+                    seg_size + 1023,
+                    None,
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            client
+                .send_request(h2_get_req(addr, "h2-err", "warm", 0, 1023, Some(1024)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+
+        drop(blocker);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http1_and_exact_reads_reserve_and_release_response_memory() {
+        use http_body_util::BodyExt as _;
+
+        let data = Bytes::from(vec![0x66; 4 * 1024 * 1024]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [("obj".to_owned(), data.clone())],
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(1),
+            },
+        )
+        .await;
+
+        // C0-Exact over HTTP/2 reserves only the exact range length.
+        let (mut h2_client, h2_driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+        let exact_len = 128 * 1024usize;
+        let exact_req = http::Request::builder()
+            .uri(format!("http://{addr}/fetch/h2-exact/obj"))
+            .version(http::Version::HTTP_2)
+            .header(http::header::RANGE, format!("bytes=0-{}", exact_len - 1))
+            .header("c0-exact", "true")
+            .header("c0-replica", "bucket")
+            .body(http_body_util::Empty::new())
+            .unwrap();
+        let exact_resp = h2_client.send_request(exact_req).await.unwrap();
+        assert_eq!(exact_resp.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, exact_len as u64).await;
+        assert_eq!(
+            exact_resp.into_body().collect().await.unwrap().to_bytes(),
+            data.slice(0..exact_len)
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+        h2_driver.abort();
+
+        // HTTP/1.1 GET reserves and releases cleanly when drained.
+        let h1_client = reqwest::Client::builder().http1_only().build().unwrap();
+        let h1_resp = h1_client
+            .get(format!("http://{addr}/fetch/h1-exact/obj"))
+            .header(http::header::RANGE, format!("bytes=0-{}", data.len() - 1))
+            .header("c0-replica", "bucket")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h1_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(h1_resp.bytes().await.unwrap(), data);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_coalesced_full_page_readers_share_single_exact_lease_at_zero_headroom() {
+        use http_body_util::BodyExt as _;
+
+        let blocker_data = Bytes::from(vec![0x11; PAGE_SIZE as usize]);
+        let shared_page = Bytes::from(vec![0x22; PAGE_SIZE as usize]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (service, addr, server_handle) = spawn_http2_backend_service(
+            GatedMapBackend {
+                objects: [
+                    ("blocker".to_owned(), blocker_data),
+                    ("shared".to_owned(), shared_page.clone()),
+                ]
+                .into_iter()
+                .collect(),
+                gate_key: Some("shared".to_owned()),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                calls: Arc::clone(&calls),
+            },
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                admission_timeout: Duration::from_millis(120),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+
+        let full_end = PAGE_SIZE as usize - 1;
+        let blocker = client
+            .send_request(h2_get_req(addr, "h2-race", "blocker", 0, full_end, None))
+            .await
+            .unwrap();
+        assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        let mut f_client = client.clone();
+        let r0_fut = client.send_request(h2_get_req(addr, "h2-race", "shared", 0, full_end, None));
+        let (r0, (r1, r2, r3)) = tokio::join!(r0_fut, async {
+            entered.notified().await;
+            let f1 =
+                f_client.send_request(h2_get_req(addr, "h2-race", "shared", 0, full_end, None));
+            let f2 =
+                f_client.send_request(h2_get_req(addr, "h2-race", "shared", 0, full_end, None));
+            let f3 =
+                f_client.send_request(h2_get_req(addr, "h2-race", "shared", 0, full_end, None));
+            let (r1, r2, r3, ()) = tokio::join!(f1, f2, f3, async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                release.notify_one();
+            });
+            (r1, r2, r3)
+        });
+
+        let responses = [r0.unwrap(), r1.unwrap(), r2.unwrap(), r3.unwrap()];
+        for resp in &responses {
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
+
+        for resp in responses {
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                shared_page
+            );
+        }
+        drop(blocker);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_small_cross_page_read_reserves_bounded_slice() {
+        use http_body_util::BodyExt as _;
+
+        let total_len = 2 * PAGE_SIZE as usize;
+        let data = Bytes::from(
+            (0..total_len)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let cross_start = PAGE_SIZE as usize - 10;
+        let cross_end = PAGE_SIZE as usize + 10;
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                (
+                    "blocker".to_owned(),
+                    Bytes::from(vec![0xaa; PAGE_SIZE as usize]),
+                ),
+                ("obj".to_owned(), data.clone()),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE + 1024,
+                admission_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let blocker = client
+            .send_request(h2_get_req(
+                addr,
+                "h2-cross-page",
+                "blocker",
+                0,
+                PAGE_SIZE as usize - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        let cross = client
+            .send_request(h2_get_req(
+                addr,
+                "h2-cross-page",
+                "obj",
+                cross_start,
+                cross_end - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cross.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(service.response_admission.reserved_bytes() <= PAGE_SIZE + 40);
+        assert_eq!(
+            cross.into_body().collect().await.unwrap().to_bytes(),
+            data.slice(cross_start..cross_end)
+        );
+
+        drop(blocker);
+        wait_for_reserved_bytes(&service, 0).await;
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_cancelled_leader_hands_off_to_follower_without_leak() {
+        use http_body_util::BodyExt as _;
+
+        let seg_size = 4 * 1024 * 1024usize;
+        let data = Bytes::from(vec![0x88; seg_size]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (service, addr, server_handle) = spawn_http2_backend_service(
+            GatedMapBackend {
+                objects: [("obj".to_owned(), data.clone())].into_iter().collect(),
+                gate_key: None,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                calls: Arc::clone(&calls),
+            },
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client_leader, driver_leader) =
+            connect_http2_client(addr, 16 * 1024, 65_535).await;
+        let (mut client_follower, driver_follower) =
+            connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let leader_req = h2_get_req(addr, "h2-cancel", "obj", 0, seg_size - 1, Some(seg_size));
+        let leader_task = tokio::spawn(async move { client_leader.send_request(leader_req).await });
+        entered.notified().await;
+        assert_eq!(service.response_admission.reserved_bytes(), 0);
+
+        let follower_fut = client_follower.send_request(h2_get_req(
+            addr,
+            "h2-cancel",
+            "obj",
+            0,
+            seg_size - 1,
+            Some(seg_size),
+        ));
+        let (follower_resp, ()) = tokio::join!(follower_fut, async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            leader_task.abort();
+            driver_leader.abort();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            release.notify_one();
+        });
+
+        let follower_resp = follower_resp.unwrap();
+        assert_eq!(follower_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        wait_for_reserved_bytes(&service, seg_size as u64).await;
+        assert_eq!(
+            follower_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+            data
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver_follower.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_conflicting_object_size_between_leader_and_follower() {
+        use http_body_util::BodyExt as _;
+
+        let seg_size = 4 * 1024 * 1024usize;
+        let data = Bytes::from(vec![0x7a; seg_size]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (service, addr, server_handle) = spawn_http2_backend_service(
+            GatedMapBackend {
+                objects: [
+                    ("order-a".to_owned(), data.clone()),
+                    ("order-b".to_owned(), data.clone()),
+                ]
+                .into_iter()
+                .collect(),
+                gate_key: None,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                calls: Arc::clone(&calls),
+            },
+            ByteSize::mib(32),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+        let mut f_client = client.clone();
+
+        // Order A: leader sends understated C0-Object-Size (409), follower sends none (206).
+        let leader_bad = client.send_request(h2_get_req(
+            addr,
+            "h2-conflict",
+            "order-a",
+            0,
+            1023,
+            Some(1024),
+        ));
+        let (r_bad, r_good) = tokio::join!(leader_bad, async {
+            entered.notified().await;
+            let good_fut = f_client.send_request(h2_get_req(
+                addr,
+                "h2-conflict",
+                "order-a",
+                0,
+                seg_size - 1,
+                None,
+            ));
+            let (good_resp, ()) = tokio::join!(good_fut, async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                release.notify_one();
+            });
+            good_resp
+        });
+        assert_eq!(r_bad.unwrap().status(), StatusCode::CONFLICT);
+        let r_good = r_good.unwrap();
+        assert_eq!(r_good.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r_good.into_body().collect().await.unwrap().to_bytes(), data);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        // Order B: leader sends valid C0-Object-Size (206), follower sends wrong size (409).
+        let leader_good = client.send_request(h2_get_req(
+            addr,
+            "h2-conflict",
+            "order-b",
+            0,
+            seg_size - 1,
+            Some(seg_size),
+        ));
+        let (r_good, r_bad) = tokio::join!(leader_good, async {
+            entered.notified().await;
+            let bad_fut = f_client.send_request(h2_get_req(
+                addr,
+                "h2-conflict",
+                "order-b",
+                0,
+                1023,
+                Some(1024),
+            ));
+            let (bad_resp, ()) = tokio::join!(bad_fut, async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                release.notify_one();
+            });
+            bad_resp
+        });
+        assert_eq!(r_bad.unwrap().status(), StatusCode::CONFLICT);
+        let r_good = r_good.unwrap();
+        assert_eq!(r_good.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r_good.into_body().collect().await.unwrap().to_bytes(), data);
+        wait_for_reserved_bytes(&service, 0).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    fn entry_request_metric(kind: &str, typ: &str) -> u64 {
+        let snapshot = metrics::gather(&[]).unwrap();
+        let text = std::str::from_utf8(&snapshot).unwrap();
+        let prefix = format!("cachey_entry_requests_total{{kind=\"{kind}\",type=\"{typ}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or("0")
+            .parse()
+            .unwrap()
+    }
+
+    async fn wait_for_entry_access(kind: &str, expected: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while entry_request_metric(kind, "access") < expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for access >= {expected} on {kind}, got {}",
+                entry_request_metric(kind, "access")
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_pre_download_gate_rejects_after_download_admission_wait_when_saturated() {
+        let full_page = Bytes::from(vec![0x5a; PAGE_SIZE as usize]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = GatedMapBackend {
+            objects: [
+                ("resp-blocker".to_owned(), full_page.clone()),
+                ("dl-blocker".to_owned(), full_page.clone()),
+                ("queued-get".to_owned(), full_page.clone()),
+                ("head-ok".to_owned(), full_page),
+            ]
+            .into_iter()
+            .collect(),
+            gate_key: Some("dl-blocker".to_owned()),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        };
+        let (service, addr, server_handle) = spawn_http2_service_with_config(ServiceConfig {
+            backends: vec![RegisteredBackend::new("s3", backend)],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(64),
+                disk_cache: None,
+                metrics_registry: None,
+            },
+            download_limits: DownloadLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        })
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let end = PAGE_SIZE as usize - 1;
+        let head = |key| h2_req(http::Method::HEAD, addr, "h2-pregate", key, 0, end, None);
+        let get = |key| h2_get_req(addr, "h2-pregate", key, 0, end, None);
+
+        assert_eq!(
+            client
+                .send_request(head("resp-blocker"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let (mut c2, mut c3) = (client.clone(), client.clone());
+        let dl_blocker = client.send_request(head("dl-blocker"));
+        let (dl_resp, (queued_resp, resp_blocker)) = tokio::join!(dl_blocker, async {
+            entered.notified().await;
+            let queued = c2.send_request(get("queued-get"));
+            tokio::join!(queued, async {
+                wait_for_entry_access("h2-pregate", 3).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let rb = c3.send_request(get("resp-blocker")).await.unwrap();
+                assert_eq!(rb.status(), StatusCode::PARTIAL_CONTENT);
+                wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+                release.notify_one();
+                rb
+            })
+        });
+
+        assert_eq!(dl_resp.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            queued_resp.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            client.send_request(head("head-ok")).await.unwrap().status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(entry_request_metric("h2-pregate", "access"), 5);
+        assert_eq!(entry_request_metric("h2-pregate", "download"), 3);
+        let snapshot = metrics::gather(&[]).unwrap();
+        let text = std::str::from_utf8(&snapshot).unwrap();
+        assert!(text.contains("cachey_response_memory_rejected_total{kind=\"h2-pregate\"} 1\n"));
+
+        drop(resp_blocker);
+        wait_for_reserved_bytes(&service, 0).await;
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_coalesced_head_survives_gated_leader_response_overload() {
+        let full_page = Bytes::from(vec![0x6c; PAGE_SIZE as usize]);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = GatedMapBackend {
+            objects: [
+                ("resp-blocker".to_owned(), full_page.clone()),
+                ("dl-blocker".to_owned(), full_page.clone()),
+                ("shared".to_owned(), full_page),
+            ]
+            .into_iter()
+            .collect(),
+            gate_key: Some("dl-blocker".to_owned()),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        };
+        let (service, addr, server_handle) = spawn_http2_service_with_config(ServiceConfig {
+            backends: vec![RegisteredBackend::new("s3", backend)],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(64),
+                disk_cache: None,
+                metrics_registry: None,
+            },
+            download_limits: DownloadLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        })
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let kind = "h2-head-survives";
+        let end = PAGE_SIZE as usize - 1;
+        let head = |key| h2_req(http::Method::HEAD, addr, kind, key, 0, end, None);
+        let get = |key| h2_get_req(addr, kind, key, 0, end, None);
+
+        assert_eq!(
+            client
+                .send_request(head("resp-blocker"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+
+        let (mut c_get, mut c_head, mut c_block) = (client.clone(), client.clone(), client.clone());
+        let dl_blocker = client.send_request(head("dl-blocker"));
+        let (dl_resp, (get_resp, (head_resp, resp_blocker))) = tokio::join!(dl_blocker, async {
+            entered.notified().await;
+            let gated_get = c_get.send_request(get("shared"));
+            tokio::join!(gated_get, async {
+                wait_for_entry_access(kind, 3).await;
+                let coalesced_head = c_head.send_request(head("shared"));
+                tokio::join!(coalesced_head, async {
+                    wait_for_entry_access(kind, 4).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let rb = c_block.send_request(get("resp-blocker")).await.unwrap();
+                    assert_eq!(rb.status(), StatusCode::PARTIAL_CONTENT);
+                    wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+                    release.notify_one();
+                    rb
+                })
+            })
+        });
+
+        assert_eq!(dl_resp.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(get_resp.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(head_resp.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        drop(resp_blocker);
+        wait_for_reserved_bytes(&service, 0).await;
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_coalesced_multi_page_survives_gated_leader_response_overload() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0x3d; PAGE_SIZE as usize]);
+        let two_pages = Bytes::from(
+            (0..2 * PAGE_SIZE as usize)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = GatedMapBackend {
+            objects: [
+                ("dl-blocker".to_owned(), full_page),
+                ("multi".to_owned(), two_pages.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            gate_key: Some("dl-blocker".to_owned()),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        };
+        let (service, addr, server_handle) = spawn_http2_service_with_config(ServiceConfig {
+            backends: vec![RegisteredBackend::new("s3", backend)],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(64),
+                disk_cache: None,
+                metrics_registry: None,
+            },
+            download_limits: DownloadLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                admission_timeout: Duration::from_millis(80),
+            },
+        })
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+
+        let kind = "h2-multi-survives";
+        let p0_end = PAGE_SIZE as usize - 1;
+        let p1_start = PAGE_SIZE as usize;
+        let p1_end = 2 * PAGE_SIZE as usize - 1;
+
+        // Warm page 0 of `multi` so the multi-page stream emits 206 immediately and joins page 1.
+        assert_eq!(
+            client
+                .send_request(h2_req(
+                    http::Method::HEAD,
+                    addr,
+                    kind,
+                    "multi",
+                    0,
+                    p0_end,
+                    None
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+
+        let (mut c_single, mut c_multi) = (client.clone(), client.clone());
+        let dl_blocker = client.send_request(h2_req(
+            http::Method::HEAD,
+            addr,
+            kind,
+            "dl-blocker",
+            0,
+            p0_end,
+            None,
+        ));
+        let (dl_resp, (single_resp, multi_resp)) = tokio::join!(dl_blocker, async {
+            entered.notified().await;
+            let gated_p1 =
+                c_single.send_request(h2_get_req(addr, kind, "multi", p1_start, p1_end, None));
+            tokio::join!(gated_p1, async {
+                wait_for_entry_access(kind, 3).await;
+                // Multi-page stream reserves 1 page for StreamBudget and 1 page for page 1's
+                // prefetch, saturating the 2-page budget while page 1 coalesces behind gated_p1.
+                let multi = c_multi
+                    .send_request(h2_get_req(addr, kind, "multi", 0, p1_end, None))
+                    .await
+                    .unwrap();
+                assert_eq!(multi.status(), StatusCode::PARTIAL_CONTENT);
+                wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
+                wait_for_entry_access(kind, 5).await;
+                release.notify_one();
+                multi
+            })
+        });
+
+        assert_eq!(dl_resp.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            single_resp.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let collected = multi_resp.into_body().collect().await.unwrap();
+        assert!(collected.trailers().is_some());
+        assert_eq!(collected.to_bytes(), two_pages);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_evicted_while_waiting_refetches_and_releases_response_memory() {
+        use http_body_util::BodyExt as _;
+
+        let target_size = 8 * 1024 * 1024usize;
+        let target_data = Bytes::from(vec![0x4e; target_size]);
+        let (service, addr, server_handle, calls) = spawn_http2_map_service(
+            [
+                ("target".to_owned(), target_data.clone()),
+                (
+                    "blocker".to_owned(),
+                    Bytes::from(vec![0x91; PAGE_SIZE as usize]),
+                ),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let kind = "h2-evict-refetch";
+        assert_eq!(
+            client
+                .send_request(h2_req(
+                    http::Method::HEAD,
+                    addr,
+                    kind,
+                    "target",
+                    0,
+                    target_size - 1,
+                    None,
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let blocker = client
+            .send_request(h2_get_req(
+                addr,
+                kind,
+                "blocker",
+                0,
+                PAGE_SIZE as usize - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        let mut c2 = client.clone();
+        let waiting_get =
+            c2.send_request(h2_get_req(addr, kind, "target", 0, target_size - 1, None));
+        let (resp, ()) = tokio::join!(waiting_get, async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while service.response_admission.waiting() == 0 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            service.cache.memory().evict_all();
+            drop(blocker);
+        });
+
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            resp.into_body().collect().await.unwrap().to_bytes(),
+            target_data
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[derive(Debug)]
+    struct FallbackGateBackend {
+        data: Bytes,
+        entered_bad: Arc<tokio::sync::Notify>,
+        release_bad: Arc<tokio::sync::Notify>,
+        good_calls: Arc<AtomicUsize>,
+    }
+
+    impl Backend for FallbackGateBackend {
+        type Config = ();
+        type Replica = String;
+
+        fn resolve_replica(&self, replica: &ReplicaName) -> Option<String> {
+            Some(replica.to_string())
+        }
+
+        async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+            if &**request.object == "target" && request.replica == "bad" {
+                self.entered_bad.notify_one();
+                self.release_bad.notified().await;
+                return Err(DownloadError::Unknown("primary failed".to_owned()));
+            }
+            if &**request.object == "target" && request.replica == "good" {
+                self.good_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            let end = request.range.end.min(self.data.len() as u64);
+            Ok(ObjectPiece {
+                mtime: 1_700_000_000,
+                data: self.data.slice(request.range.start as usize..end as usize),
+                object_size: self.data.len() as u64,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_response_gate_does_not_suppress_fallback_after_primary_starts() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0x5c; PAGE_SIZE as usize]);
+        let entered_bad = Arc::new(tokio::sync::Notify::new());
+        let release_bad = Arc::new(tokio::sync::Notify::new());
+        let good_calls = Arc::new(AtomicUsize::new(0));
+        let (service, addr, server_handle) = spawn_http2_backend_service(
+            FallbackGateBackend {
+                data: full_page.clone(),
+                entered_bad: Arc::clone(&entered_bad),
+                release_bad: Arc::clone(&release_bad),
+                good_calls: Arc::clone(&good_calls),
+            },
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+
+        let kind = "h2-fallback-gate";
+        let end = PAGE_SIZE as usize - 1;
+        let target_req = |method: http::Method| {
+            http::Request::builder()
+                .method(method)
+                .uri(format!("http://{addr}/fetch/{kind}/target"))
+                .version(http::Version::HTTP_2)
+                .header(http::header::RANGE, format!("bytes=0-{end}"))
+                .header("c0-replica", "bad")
+                .header("c0-replica", "good")
+                .body(http_body_util::Empty::new())
+                .unwrap()
+        };
+
+        assert_eq!(
+            client
+                .send_request(h2_req(
+                    http::Method::HEAD,
+                    addr,
+                    kind,
+                    "blocker",
+                    0,
+                    end,
+                    None
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+
+        let (mut c_head, mut c_block) = (client.clone(), client.clone());
+        let get_fut = client.send_request(target_req(http::Method::GET));
+        let (get_resp, head_resp) = tokio::join!(get_fut, async {
+            entered_bad.notified().await;
+            let head_fut = c_head.send_request(target_req(http::Method::HEAD));
+            let (head_resp, blocker) = tokio::join!(head_fut, async {
+                wait_for_entry_access(kind, 3).await;
+                let blocker = c_block
+                    .send_request(h2_get_req(addr, kind, "blocker", 0, end, None))
+                    .await
+                    .unwrap();
+                assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+                wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+                release_bad.notify_one();
+                blocker
+            });
+            let head_resp = head_resp.unwrap();
+            assert_eq!(head_resp.status(), StatusCode::PARTIAL_CONTENT);
+            drop(blocker);
+            head_resp
+        });
+
+        assert_eq!(head_resp.status(), StatusCode::PARTIAL_CONTENT);
+        let get_resp = get_resp.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            get_resp.into_body().collect().await.unwrap().to_bytes(),
+            full_page
+        );
+        assert_eq!(good_calls.load(Ordering::Relaxed), 1);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_queued_waiters_wake_when_sibling_attaches_shared_lease() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0x6e; PAGE_SIZE as usize]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("b0".to_owned(), full_page.clone()),
+                ("b1".to_owned(), full_page.clone()),
+                ("hot".to_owned(), full_page.clone()),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+
+        let kind = "h2-wake-sibling";
+        let end = PAGE_SIZE as usize - 1;
+        assert_eq!(
+            client
+                .send_request(h2_req(http::Method::HEAD, addr, kind, "hot", 0, end, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+
+        let b0 = client
+            .send_request(h2_get_req(addr, kind, "b0", 0, end, None))
+            .await
+            .unwrap();
+        let b1 = client
+            .send_request(h2_get_req(addr, kind, "b1", 0, end, None))
+            .await
+            .unwrap();
+        assert_eq!(b0.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(b1.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
+
+        let (mut c1, mut c2) = (client.clone(), client.clone());
+        let h1_fut = c1.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let h2_fut = c2.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let (h1, h2, ()) = tokio::join!(h1_fut, h2_fut, async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while service.response_admission.waiting() < 2 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Freeing a single page admits one waiter, whose attached lease wakes the sibling
+            // immediately without waiting for `b1` to drain.
+            drop(b0);
+        });
+
+        let h1 = h1.unwrap();
+        let h2 = h2.unwrap();
+        assert_eq!(h1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(h2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(service.response_admission.waiting(), 0);
+        assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
+
+        assert_eq!(
+            h1.into_body().collect().await.unwrap().to_bytes(),
+            full_page
+        );
+        assert_eq!(
+            h2.into_body().collect().await.unwrap().to_bytes(),
+            full_page
+        );
+        drop(b1);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_small_cross_page_slice_copies_instead_of_pinning_existing_page_lease() {
+        use http_body_util::BodyExt as _;
+
+        let total_len = 2 * PAGE_SIZE as usize;
+        let data = Bytes::from(
+            (0..total_len)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let half = 1024usize;
+        let cross_start = PAGE_SIZE as usize - half;
+        let cross_end = PAGE_SIZE as usize + half;
+        let budget_extra = (half * 2) as u64;
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [("obj".to_owned(), data.clone())],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE + budget_extra,
+                admission_timeout: Duration::from_millis(200),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 512, 65_535).await;
+
+        let kind = "h2-cross-copy";
+        let full_p0 = client
+            .send_request(h2_get_req(
+                addr,
+                kind,
+                "obj",
+                0,
+                PAGE_SIZE as usize - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(full_p0.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        // With page 0 already leased (16 MiB), a 2 KiB cross-page read must copy its 1 KiB
+        // page-0 slice under its own 2 KiB StreamBudget instead of pinning page 0's 16 MiB lease.
+        let cross = client
+            .send_request(h2_get_req(
+                addr,
+                kind,
+                "obj",
+                cross_start,
+                cross_end - 1,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cross.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE + budget_extra).await;
+
+        drop(full_p0);
+        wait_for_reserved_bytes(&service, budget_extra).await;
+
+        assert_eq!(
+            cross.into_body().collect().await.unwrap().to_bytes(),
+            data.slice(cross_start..cross_end)
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
     }
 }

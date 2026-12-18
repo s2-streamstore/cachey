@@ -253,6 +253,7 @@ impl ReplicaRequest<'_> {
             scheduler: self.scheduler,
             replica,
             bytes: self.bytes,
+            read: Some(self.read),
             model,
             timeline,
             deadline: &self.deadlines[index],

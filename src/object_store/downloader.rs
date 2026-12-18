@@ -221,6 +221,10 @@ impl<B: Backend + ?Sized> ReadRequest<'_, B> {
 }
 
 pub(crate) trait PreparedRead: Send + Sync {
+    fn can_start_read(&self) -> bool {
+        true
+    }
+
     fn read<'a>(
         &'a self,
         attempt: ReadAttempt<'a>,
@@ -307,6 +311,7 @@ struct ReplicaOperation<'a> {
     scheduler: &'a DownloadScheduler,
     replica: &'a ReplicaName,
     bytes: u64,
+    read: Option<&'a dyn PreparedRead>,
     /// The replica's latency model when the copy was routed.
     model: LatencyModel,
     timeline: &'a RequestTimeline,
@@ -346,6 +351,9 @@ impl ReplicaOperation<'_> {
                 .acquire(self.bytes, latest_start, allowance)
                 .await?
         };
+        if self.read.is_some_and(|read| !read.can_start_read()) {
+            return Err(DownloadError::AdmissionTimeout);
+        }
         let now = Instant::now();
         let replica_deadline = self
             .deadline
@@ -1948,6 +1956,7 @@ mod tests {
                 scheduler: &downloader.scheduler,
                 replica: &replica,
                 bytes: 4,
+                read: None,
                 model: model(&downloader, "bucket"),
                 timeline: &timeline,
                 deadline: &ReplicaDeadline::new(
@@ -2826,6 +2835,7 @@ mod tests {
             scheduler: &downloader.scheduler,
             replica: &ReplicaName::new("local").unwrap(),
             bytes: 4,
+            read: None,
             model: model(&downloader, "local"),
             timeline: &RequestTimeline::default(),
             deadline: &ReplicaDeadline::new(tokio::time::Instant::now()),

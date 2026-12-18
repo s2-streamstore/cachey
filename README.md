@@ -147,6 +147,8 @@ Options:
           Hedge allowance per successful download, as a percentage (0 disables early hedging) [default: 5]
       --max-download-memory <MAX_DOWNLOAD_MEMORY>
           Body memory reserved by active downloads, separate from the cache [default: 1GiB]
+      --max-response-memory <MAX_RESPONSE_MEMORY>
+          Body memory reserved by active HTTP responses, separate from the cache [default: same as --max-download-memory]
       --tls-self
           Use a self-signed certificate for TLS
       --tls-cert <TLS_CERT>

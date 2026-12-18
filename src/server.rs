@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use crate::{
     cache::{CacheConfig, DiskCacheConfig, DiskCacheKind},
     object_store::DownloadLimits,
-    service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ServiceConfig},
+    service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ResponseLimits, ServiceConfig},
 };
 
 const MAX_CONCURRENT_STREAMS: u32 = 1024;
@@ -86,6 +86,11 @@ struct Args {
     #[arg(long, value_parser = parse_bytes, default_value = "1GiB")]
     max_download_memory: ByteSize,
 
+    /// Body memory reserved by active HTTP responses, separate from the cache
+    /// [default: same as --max-download-memory]
+    #[arg(long, value_parser = parse_bytes)]
+    max_response_memory: Option<ByteSize>,
+
     /// TLS configuration (defaults to plain HTTP if not specified).
     #[command(flatten)]
     tls: TlsConfig,
@@ -143,11 +148,19 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
             max_inflight_bytes: args.max_download_memory.as_u64(),
             ..DownloadLimits::default()
         },
+        response_limits: ResponseLimits {
+            max_inflight_bytes: args
+                .max_response_memory
+                .unwrap_or(args.max_download_memory)
+                .as_u64(),
+            ..ResponseLimits::default()
+        },
     };
 
     info!(
         cache = ?service_config.cache,
         limits = ?service_config.download_limits,
+        response_limits = ?service_config.response_limits,
         backends = ?service_config.backends.iter().map(|backend| &backend.name).collect::<Vec<_>>(),
         "server configuration"
     );
