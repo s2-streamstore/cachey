@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -41,10 +42,6 @@ impl ResponseLimits {
             "response memory must hold at least one cache page ({PAGE_SIZE} bytes)"
         );
         eyre::ensure!(
-            self.max_inflight_bytes <= Semaphore::MAX_PERMITS as u64,
-            "max_inflight_bytes exceeds maximum semaphore capacity"
-        );
-        eyre::ensure!(
             !self.admission_timeout.is_zero(),
             "response admission timeout must be positive"
         );
@@ -58,64 +55,107 @@ impl ResponseLimits {
     }
 }
 
-#[derive(Debug, Default)]
-struct WaitQueue {
-    waiting: usize,
-    waiting_bytes: u64,
+#[derive(Debug)]
+struct WaiterEntry {
+    id: u64,
+    bytes: u64,
+    notify: Arc<Notify>,
 }
 
-impl WaitQueue {
-    fn try_enter(&mut self, bytes: u64, max_bytes: u64) -> bool {
-        if self.waiting >= MAX_WAITING_REQUESTS
-            || self.waiting_bytes.saturating_add(bytes) > max_bytes
-        {
+#[derive(Debug, Default)]
+struct BudgetState {
+    reserved_bytes: u64,
+    waiting_bytes: u64,
+    next_waiter_id: u64,
+    waiters: VecDeque<WaiterEntry>,
+}
+
+impl BudgetState {
+    fn free_bytes(&self, max_bytes: u64) -> u64 {
+        max_bytes.saturating_sub(self.reserved_bytes)
+    }
+
+    fn try_reserve(&mut self, bytes: u64, max_bytes: u64) -> bool {
+        if bytes > self.free_bytes(max_bytes) {
             return false;
         }
-        self.waiting += 1;
-        self.waiting_bytes = self.waiting_bytes.saturating_add(bytes);
+        self.reserved_bytes += bytes;
         true
     }
 
-    fn depart(&mut self, bytes: u64) {
-        self.waiting -= 1;
-        self.waiting_bytes = self.waiting_bytes.saturating_sub(bytes);
+    fn remove_waiter(&mut self, id: u64, bytes: u64) {
+        if let Some(position) = self.waiters.iter().position(|entry| entry.id == id) {
+            self.waiters.remove(position);
+            self.waiting_bytes = self.waiting_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn collect_wakeups(&self, max_bytes: u64, exclude_id: Option<u64>) -> Vec<Arc<Notify>> {
+        if self.waiters.is_empty() {
+            return Vec::new();
+        }
+        let mut remaining = self.free_bytes(max_bytes);
+        let mut wakeups = Vec::new();
+        for waiter in &self.waiters {
+            if Some(waiter.id) == exclude_id {
+                continue;
+            }
+            if waiter.bytes <= remaining {
+                remaining -= waiter.bytes;
+                wakeups.push(Arc::clone(&waiter.notify));
+            }
+        }
+        wakeups
     }
 }
 
-struct WaitingGuard<'a> {
-    bytes: u64,
-    admission: &'a ResponseAdmission,
+fn wake_all(wakeups: Vec<Arc<Notify>>) {
+    for notify in wakeups {
+        notify.notify_one();
+    }
 }
 
-impl Drop for WaitingGuard<'_> {
+struct BudgetWaitGuard<'a> {
+    id: u64,
+    bytes: u64,
+    admission: &'a ResponseAdmission,
+    active: bool,
+}
+
+impl Drop for BudgetWaitGuard<'_> {
     fn drop(&mut self) {
-        let mut queue = self.admission.queue.lock();
-        queue.depart(self.bytes);
-        self.admission
-            .waiting_count
-            .store(queue.waiting, Ordering::Release);
+        if !self.active {
+            return;
+        }
+        let wakeups = {
+            let mut state = self.admission.state.lock();
+            state.remove_waiter(self.id, self.bytes);
+            self.admission
+                .waiting_count
+                .store(state.waiters.len(), Ordering::Release);
+            state.collect_wakeups(self.admission.max_bytes, None)
+        };
+        wake_all(wakeups);
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct ResponseAdmission {
-    bytes: Arc<Semaphore>,
     max_bytes: u64,
     admission_timeout: Duration,
     reserved_bytes: AtomicU64,
     waiting_count: AtomicUsize,
-    queue: Mutex<WaitQueue>,
+    state: Mutex<BudgetState>,
 }
 
 impl ResponseAdmission {
     pub(crate) fn new(limits: ResponseLimits) -> Arc<Self> {
         Arc::new(Self {
-            bytes: Arc::new(Semaphore::new(limits.max_inflight_bytes as usize)),
             max_bytes: limits.max_inflight_bytes,
             admission_timeout: limits.admission_timeout,
             reserved_bytes: AtomicU64::new(0),
             waiting_count: AtomicUsize::new(0),
-            queue: Mutex::new(WaitQueue::default()),
+            state: Mutex::new(BudgetState::default()),
         })
     }
 
@@ -124,41 +164,45 @@ impl ResponseAdmission {
     }
 
     pub(crate) fn waiting(&self) -> usize {
-        self.waiting_count.load(Ordering::Relaxed)
+        self.waiting_count.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_saturated(&self, bytes: u64) -> bool {
-        self.waiting_count.load(Ordering::Acquire) > 0
-            || (self.bytes.available_permits() as u64) < bytes
+        self.max_bytes
+            .saturating_sub(self.reserved_bytes.load(Ordering::Acquire))
+            < bytes
     }
 
-    fn byte_permits(&self, bytes: u64) -> Option<u32> {
-        u32::try_from(bytes)
-            .ok()
-            .filter(|_| bytes <= self.max_bytes)
-    }
-
-    fn wrap_permit(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> ResponsePermit {
-        let count = permit.num_permits() as u64;
-        if count > 0 {
-            self.reserved_bytes.fetch_add(count, Ordering::Relaxed);
-        }
+    fn new_permit(self: &Arc<Self>, bytes: u64) -> ResponsePermit {
         ResponsePermit {
-            counters: PermitCounters {
-                admission: Arc::clone(self),
-                count,
-            },
-            permit,
+            admission: Arc::clone(self),
+            bytes,
         }
+    }
+
+    fn release_bytes(&self, bytes: u64) {
+        let wakeups = {
+            let mut state = self.state.lock();
+            state.reserved_bytes -= bytes;
+            self.reserved_bytes
+                .store(state.reserved_bytes, Ordering::Release);
+            state.collect_wakeups(self.max_bytes, None)
+        };
+        wake_all(wakeups);
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, bytes: u64) -> Option<ResponsePermit> {
-        if self.waiting_count.load(Ordering::Acquire) > 0 {
+        if bytes > self.max_bytes {
             return None;
         }
-        let permits = self.byte_permits(bytes)?;
-        let permit = self.bytes.clone().try_acquire_many_owned(permits).ok()?;
-        Some(self.wrap_permit(permit))
+        let mut state = self.state.lock();
+        if !state.try_reserve(bytes, self.max_bytes) {
+            return None;
+        }
+        self.reserved_bytes
+            .store(state.reserved_bytes, Ordering::Release);
+        drop(state);
+        Some(self.new_permit(bytes))
     }
 
     pub(crate) fn deadline(&self) -> Result<Instant, ServiceError> {
@@ -179,37 +223,63 @@ impl ResponseAdmission {
         bytes: u64,
         deadline: Instant,
     ) -> Result<ResponsePermit, ServiceError> {
-        let permits = self
-            .byte_permits(bytes)
-            .ok_or(ServiceError::ResponseOverloaded)?;
-        if self.waiting_count.load(Ordering::Acquire) == 0
-            && let Ok(permit) = self.bytes.clone().try_acquire_many_owned(permits)
-        {
-            return Ok(self.wrap_permit(permit));
+        if bytes > self.max_bytes {
+            return Err(ServiceError::ResponseOverloaded);
         }
-
-        let _waiting = {
-            let mut queue = self.queue.lock();
-            if queue.waiting == 0
-                && let Ok(permit) = self.bytes.clone().try_acquire_many_owned(permits)
-            {
-                return Ok(self.wrap_permit(permit));
+        let (waiter_id, notify) = {
+            let mut state = self.state.lock();
+            if state.try_reserve(bytes, self.max_bytes) {
+                self.reserved_bytes
+                    .store(state.reserved_bytes, Ordering::Release);
+                return Ok(self.new_permit(bytes));
             }
-            if Instant::now() >= deadline || !queue.try_enter(bytes, self.max_bytes) {
+            if Instant::now() >= deadline
+                || state.waiters.len() >= MAX_WAITING_REQUESTS
+                || state.waiting_bytes.saturating_add(bytes) > self.max_bytes
+            {
                 return Err(ServiceError::ResponseOverloaded);
             }
-            self.waiting_count.store(queue.waiting, Ordering::Release);
-            WaitingGuard {
+            let id = state.next_waiter_id;
+            state.next_waiter_id += 1;
+            let notify = Arc::new(Notify::new());
+            state.waiting_bytes = state.waiting_bytes.saturating_add(bytes);
+            state.waiters.push_back(WaiterEntry {
+                id,
                 bytes,
-                admission: self,
-            }
+                notify: Arc::clone(&notify),
+            });
+            self.waiting_count
+                .store(state.waiters.len(), Ordering::Release);
+            (id, notify)
         };
 
-        let permit = timeout_at(deadline, self.bytes.clone().acquire_many_owned(permits))
-            .await
-            .map_err(|_| ServiceError::ResponseOverloaded)?
-            .map_err(|_| ServiceError::ResponseOverloaded)?;
-        Ok(self.wrap_permit(permit))
+        let mut guard = BudgetWaitGuard {
+            id: waiter_id,
+            bytes,
+            admission: self,
+            active: true,
+        };
+
+        loop {
+            timeout_at(deadline, notify.notified())
+                .await
+                .map_err(|_| ServiceError::ResponseOverloaded)?;
+
+            let wakeups = {
+                let mut state = self.state.lock();
+                if state.try_reserve(bytes, self.max_bytes) {
+                    state.remove_waiter(waiter_id, bytes);
+                    self.reserved_bytes
+                        .store(state.reserved_bytes, Ordering::Release);
+                    self.waiting_count
+                        .store(state.waiters.len(), Ordering::Release);
+                    guard.active = false;
+                    return Ok(self.new_permit(bytes));
+                }
+                state.collect_wakeups(self.max_bytes, Some(waiter_id))
+            };
+            wake_all(wakeups);
+        }
     }
 
     pub(crate) async fn acquire_stream_budget(
@@ -226,51 +296,30 @@ impl ResponseAdmission {
 }
 
 #[derive(Debug)]
-struct PermitCounters {
-    admission: Arc<ResponseAdmission>,
-    count: u64,
-}
-
-impl Drop for PermitCounters {
-    fn drop(&mut self) {
-        if self.count > 0 {
-            self.admission
-                .reserved_bytes
-                .fetch_sub(self.count, Ordering::Relaxed);
-        }
-    }
-}
-
-#[derive(Debug)]
 pub(crate) struct ResponsePermit {
-    // Dropped before `permit` so `reserved_bytes` decrements before semaphore waiters wake.
-    counters: PermitCounters,
-    permit: OwnedSemaphorePermit,
+    admission: Arc<ResponseAdmission>,
+    bytes: u64,
 }
 
 impl ResponsePermit {
-    pub(crate) fn num_permits(&self) -> usize {
-        self.permit.num_permits()
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.bytes
     }
 
-    fn split_excess(&mut self, target_bytes: usize) -> Option<OwnedSemaphorePermit> {
-        let current = self.permit.num_permits();
-        if target_bytes >= current {
-            return None;
+    fn take_excess(&mut self, target_bytes: u64) -> u64 {
+        if target_bytes >= self.bytes {
+            return 0;
         }
-        let released = current - target_bytes;
-        let excess = self.permit.split(released)?;
-        let released = released as u64;
-        self.counters.count -= released;
-        self.counters
-            .admission
-            .reserved_bytes
-            .fetch_sub(released, Ordering::Relaxed);
-        Some(excess)
+        let released = self.bytes - target_bytes;
+        self.bytes = target_bytes;
+        released
     }
 
-    pub(crate) fn shrink_to(&mut self, target_bytes: usize) {
-        drop(self.split_excess(target_bytes));
+    pub(crate) fn shrink_to(&mut self, target_bytes: u64) {
+        let released = self.take_excess(target_bytes);
+        if released > 0 {
+            self.admission.release_bytes(released);
+        }
     }
 
     pub(crate) fn wrap_bytes<D>(self, data: D) -> Bytes
@@ -278,6 +327,14 @@ impl ResponsePermit {
         D: AsRef<[u8]> + Send + 'static,
     {
         wrap_guarded(data, self)
+    }
+}
+
+impl Drop for ResponsePermit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.admission.release_bytes(self.bytes);
+        }
     }
 }
 
@@ -317,7 +374,9 @@ impl StreamBudget {
                 _budget: Arc::clone(self),
             });
         }
-        if let Some(permit) = self.admission.try_acquire(prefetch_bytes) {
+        if self.admission.waiting() == 0
+            && let Some(permit) = self.admission.try_acquire(prefetch_bytes)
+        {
             return StreamChunkPermit::Global(permit);
         }
         let slot = Arc::clone(&self.local_slot)
@@ -360,10 +419,40 @@ where
 struct SharedLeaseState {
     lease: Weak<ResponsePermit>,
     waiters: Option<Arc<Notify>>,
+    leader_waiting: bool,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct SharedLeaseSlot(Mutex<SharedLeaseState>);
+
+#[derive(Debug)]
+pub(crate) struct SlotLeaderGuard {
+    slot: Arc<SharedLeaseSlot>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for SlotLeaderGuard {
+    fn drop(&mut self) {
+        let mut state = self.slot.0.lock();
+        state.leader_waiting = false;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+}
+
+pub(crate) enum SlotWaitRole {
+    Leader {
+        guard: SlotLeaderGuard,
+        notify: Arc<Notify>,
+    },
+    Follower(Arc<Notify>),
+}
+
+pub(crate) enum FollowerCheck {
+    Lease(ResponseLease),
+    LeaderActive,
+    LeaderGone,
+}
 
 impl SharedLeaseSlot {
     pub(crate) fn existing(&self) -> Option<ResponseLease> {
@@ -373,6 +462,39 @@ impl SharedLeaseSlot {
     pub(crate) fn waiter_notify(&self) -> Arc<Notify> {
         let mut state = self.0.lock();
         Arc::clone(state.waiters.get_or_insert_with(|| Arc::new(Notify::new())))
+    }
+
+    /// Elects a single waiter per entry to queue in global admission; siblings follow via `Notify`.
+    pub(crate) fn claim_waiter(self: &Arc<Self>) -> Result<ResponseLease, SlotWaitRole> {
+        let mut state = self.0.lock();
+        if let Some(existing) = state.lease.upgrade() {
+            return Ok(existing);
+        }
+        let notify = Arc::clone(state.waiters.get_or_insert_with(|| Arc::new(Notify::new())));
+        if state.leader_waiting {
+            Err(SlotWaitRole::Follower(notify))
+        } else {
+            state.leader_waiting = true;
+            Err(SlotWaitRole::Leader {
+                guard: SlotLeaderGuard {
+                    slot: Arc::clone(self),
+                    notify: Arc::clone(&notify),
+                },
+                notify,
+            })
+        }
+    }
+
+    /// Checks after `notified.enable()` so a follower never sleeps past a leader's attach or drop.
+    pub(crate) fn check_follower(&self) -> FollowerCheck {
+        let state = self.0.lock();
+        if let Some(existing) = state.lease.upgrade() {
+            FollowerCheck::Lease(existing)
+        } else if state.leader_waiting {
+            FollowerCheck::LeaderActive
+        } else {
+            FollowerCheck::LeaderGone
+        }
     }
 
     /// Returns an existing lease or atomically acquires and attaches a new one under the slot lock.
@@ -399,9 +521,9 @@ impl SharedLeaseSlot {
     /// Deduplicates response memory across concurrent readers sharing the same backing entry.
     pub(crate) fn attach(&self, mut permit: ResponsePermit, backing_bytes: usize) -> ResponseLease {
         debug_assert!(
-            permit.num_permits() >= backing_bytes,
+            permit.reserved_bytes() >= backing_bytes as u64,
             "response permit ({}) smaller than backing entry ({backing_bytes})",
-            permit.num_permits()
+            permit.reserved_bytes()
         );
         let mut state = self.0.lock();
         if let Some(existing) = state.lease.upgrade() {
@@ -409,12 +531,15 @@ impl SharedLeaseSlot {
             drop(permit);
             return existing;
         }
-        let excess = permit.split_excess(backing_bytes);
+        let admission = Arc::clone(&permit.admission);
+        let released = permit.take_excess(backing_bytes as u64);
         let lease = Arc::new(permit);
         state.lease = Arc::downgrade(&lease);
         let waiters = state.waiters.clone();
         drop(state);
-        drop(excess);
+        if released > 0 {
+            admission.release_bytes(released);
+        }
         if let Some(waiters) = waiters {
             waiters.notify_waiters();
         }
@@ -599,7 +724,7 @@ mod tests {
             "waiter should block while budget is full"
         );
         assert_eq!(admission.waiting(), 1);
-        assert!(admission.is_saturated(0));
+        assert!(admission.is_saturated(1));
 
         drop(waiter);
         assert_eq!(admission.waiting(), 0);
@@ -610,23 +735,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn try_acquire_does_not_starve_queued_large_waiter() {
+    async fn small_reads_bypass_queued_large_waiter_when_bytes_fit() {
         let admission = admission(16, Duration::from_millis(200));
-        let mut held = admission.try_acquire(16).expect("initial permit");
+        let held = admission.try_acquire(10).expect("initial permit");
 
-        // Enqueue a large 16 B waiter while the budget is full.
+        // Enqueue a 16 B waiter while 6 B remain free.
         let mut large_waiter = Box::pin(admission.acquire(16));
         assert!(futures::poll!(large_waiter.as_mut()).is_pending());
         assert_eq!(admission.waiting(), 1);
+        assert!(admission.is_saturated(16));
+        assert!(!admission.is_saturated(6));
 
-        // Even after half the budget frees up (8 B available), small `try_acquire` calls must
-        // refuse to cut ahead of the queued 16 B waiter.
-        held.shrink_to(8);
-        assert_eq!(admission.reserved_bytes(), 8);
-        assert!(admission.try_acquire(4).is_none());
-        assert!(admission.try_acquire(1).is_none());
+        // Small reads that fit in the remaining 6 B fast-path immediately without HoL blocking.
+        let small = admission.try_acquire(4).expect("small read fits");
+        assert_eq!(admission.reserved_bytes(), 14);
+        assert!(!admission.is_saturated(2));
+        assert!(admission.is_saturated(3));
 
-        // Releasing the remaining 8 B admits the large waiter immediately.
+        // Releasing both permits wakes and admits the queued 16 B waiter.
+        drop(small);
         drop(held);
         let large_permit = large_waiter.await.expect("large waiter admitted");
         assert_eq!(admission.reserved_bytes(), 16);
@@ -634,5 +761,47 @@ mod tests {
 
         drop(large_permit);
         assert_eq!(admission.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_woken_waiter_or_partial_steal_wakes_next_fitting_waiter() {
+        let admission = admission(16, Duration::from_millis(200));
+        let held = admission.try_acquire(16).expect("held");
+
+        // Case 1: two 8 B waiters; release 8 B (wakes w1), drop w1 without polling -> w2 wakes.
+        let mut w1 = Box::pin(admission.acquire(8));
+        let mut w2 = Box::pin(admission.acquire(8));
+        assert!(futures::poll!(w1.as_mut()).is_pending());
+        assert!(futures::poll!(w2.as_mut()).is_pending());
+        let mut held = held;
+        held.shrink_to(8);
+        drop(w1);
+        let p2 = w2.await.expect("second waiter promoted on cancellation");
+        assert_eq!(admission.reserved_bytes(), 16);
+        drop(p2);
+        drop(held);
+
+        // Case 2: w_large(8 B) and w_small(4 B) wait; 8 B freed wakes w_large, fast-path steals
+        // 2 B so w_large cannot fit (6 B free) and passes wakeup to w_small(4 B).
+        let mut full = admission.try_acquire(16).expect("full");
+        let mut w_large = Box::pin(admission.acquire(8));
+        let mut w_small = Box::pin(admission.acquire(4));
+        assert!(futures::poll!(w_large.as_mut()).is_pending());
+        assert!(futures::poll!(w_small.as_mut()).is_pending());
+        full.shrink_to(8);
+        let stolen = admission.try_acquire(2).expect("steal 2 B");
+        assert!(futures::poll!(w_large.as_mut()).is_pending());
+        let p_small = w_small
+            .await
+            .expect("small waiter woken after partial steal");
+        assert_eq!(admission.reserved_bytes(), 14);
+
+        drop(p_small);
+        drop(stolen);
+        drop(full);
+        let p_large = w_large.await.expect("large waiter admitted once full");
+        drop(p_large);
+        assert_eq!(admission.reserved_bytes(), 0);
+        assert_eq!(admission.waiting(), 0);
     }
 }

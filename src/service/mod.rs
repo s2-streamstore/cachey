@@ -27,8 +27,8 @@ mod throughput;
 pub use metrics::EntryRequestType;
 pub use response_memory::ResponseLimits;
 use response_memory::{
-    ResponseAdmission, ResponsePermit, SharedLeaseSlot, StreamBudget, StreamChunkPermit,
-    wrap_guarded, wrap_shared_bytes,
+    FollowerCheck, ResponseAdmission, ResponsePermit, SharedLeaseSlot, SlotLeaderGuard,
+    SlotWaitRole, StreamBudget, StreamChunkPermit, wrap_guarded, wrap_shared_bytes,
 };
 pub use throughput::SlidingThroughput;
 mod routes;
@@ -73,14 +73,14 @@ const SMALL_SLICE_COPY_LIMIT: usize = 64 * 1024;
 #[derive(Debug)]
 struct CachedEntry {
     value: CacheValue,
-    egress_lease: SharedLeaseSlot,
+    egress_lease: Arc<SharedLeaseSlot>,
 }
 
 impl CachedEntry {
     fn new(value: CacheValue) -> Self {
         Self {
             value,
-            egress_lease: SharedLeaseSlot::default(),
+            egress_lease: Arc::new(SharedLeaseSlot::default()),
         }
     }
 }
@@ -374,6 +374,8 @@ impl MultiPageFetch {
         let mut expected_size = executor.request.object_size;
         let executor = Arc::new(executor);
 
+        // `StreamBudget` relies on `Buffered` first-polling futures in push order so page N
+        // claims the stream's `local_slot` before page N+1 can run.
         futures::stream::iter(pages.map(page_byterange))
             .map(move |range| {
                 executor
@@ -667,12 +669,12 @@ fn bind_with_permit(
     let entry_len = cached.value.data.len();
     if should_copy_slice(slice.len(), entry_len) {
         debug_assert!(
-            permit.num_permits() >= slice.len(),
+            permit.reserved_bytes() >= slice.len() as u64,
             "response permit ({}) smaller than copied slice ({})",
-            permit.num_permits(),
+            permit.reserved_bytes(),
             slice.len()
         );
-        permit.shrink_to(slice.len());
+        permit.shrink_to(slice.len() as u64);
         return permit.wrap_bytes(slice.copy_from(&cached.value.data));
     }
     let lease = cached.egress_lease.attach(permit, entry_len);
@@ -921,7 +923,10 @@ async fn fetch_via_cache(
                 if !fetched_by_current_request.load(Ordering::Relaxed)
                     && response_gate
                         .as_ref()
-                        .is_none_or(|(admission, needed)| !admission.is_saturated(*needed)) => {}
+                        .is_none_or(|(admission, needed)| !admission.is_saturated(*needed)) =>
+            {
+                tokio::task::yield_now().await;
+            }
             Err(err) => return Err(err),
         }
     }
@@ -983,7 +988,7 @@ impl EntryMetricState {
 
 enum WaitForEntry {
     Shared(Chunk),
-    Permit(ResponsePermit),
+    Permit(ResponsePermit, Option<SlotLeaderGuard>),
 }
 
 async fn wait_for_permit_or_lease(
@@ -998,11 +1003,47 @@ async fn wait_for_permit_or_lease(
 
     loop {
         let cached = entry.value();
-        let needed_bytes = exact_needed_bytes(&slice, cached.value.data.len());
-        let lease_notify = cached.egress_lease.waiter_notify();
+        let entry_len = cached.value.data.len();
+        let needed_bytes = exact_needed_bytes(&slice, entry_len);
+        let is_copied_slice = should_copy_slice(slice.len(), entry_len);
+
+        let (leader_guard, lease_notify, is_follower) = if is_copied_slice {
+            (None, cached.egress_lease.waiter_notify(), false)
+        } else {
+            match cached.egress_lease.claim_waiter() {
+                Ok(lease) => {
+                    let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+                    let data = wrap_shared_bytes(lease, slice.slice_from(&cached.value.data));
+                    return Ok(WaitForEntry::Shared(build_chunk(
+                        &cached.value,
+                        data,
+                        slice.range,
+                        cached_at,
+                    )));
+                }
+                Err(SlotWaitRole::Leader { guard, notify }) => (Some(guard), notify, false),
+                Err(SlotWaitRole::Follower(notify)) => (None, notify, true),
+            }
+        };
+
         let mut notified = std::pin::pin!(lease_notify.notified());
         notified.as_mut().enable();
-        if let Some(data) = try_bind_existing_lease(cached, &slice) {
+        if is_follower {
+            match cached.egress_lease.check_follower() {
+                FollowerCheck::Lease(lease) => {
+                    let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+                    let data = wrap_shared_bytes(lease, slice.slice_from(&cached.value.data));
+                    return Ok(WaitForEntry::Shared(build_chunk(
+                        &cached.value,
+                        data,
+                        slice.range,
+                        cached_at,
+                    )));
+                }
+                FollowerCheck::LeaderGone => continue,
+                FollowerCheck::LeaderActive => {}
+            }
+        } else if let Some(data) = try_bind_existing_lease(cached, &slice) {
             let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
             return Ok(WaitForEntry::Shared(build_chunk(
                 &cached.value,
@@ -1011,34 +1052,43 @@ async fn wait_for_permit_or_lease(
                 cached_at,
             )));
         }
+
         // Drop the entry before awaiting so an un-leased buffer is never pinned while waiting.
         drop(entry);
 
-        tokio::select! {
-            biased;
-            () = &mut notified => {
-                let Some(next_entry) = service.cache.memory().get(lookup.key) else {
-                    let permit = admission.acquire_until(needed_bytes, deadline).await?;
-                    return Ok(WaitForEntry::Permit(permit));
-                };
-                let cached = next_entry.value();
-                let next_slice = validate_entry_slice(lookup, &cached.value)?;
-                if let Some(data) = try_bind_existing_lease(cached, &next_slice) {
-                    let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
-                    return Ok(WaitForEntry::Shared(build_chunk(
-                        &cached.value,
-                        data,
-                        next_slice.range,
-                        cached_at,
-                    )));
+        if is_follower {
+            tokio::time::timeout_at(deadline, &mut notified)
+                .await
+                .map_err(|_| ServiceError::ResponseOverloaded)?;
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut notified => {
+                    drop(leader_guard);
                 }
-                entry = next_entry;
-                slice = next_slice;
-            }
-            permit = admission.acquire_until(needed_bytes, deadline) => {
-                return Ok(WaitForEntry::Permit(permit?));
+                permit = admission.acquire_until(needed_bytes, deadline) => {
+                    return Ok(WaitForEntry::Permit(permit?, leader_guard));
+                }
             }
         }
+
+        let Some(next_entry) = service.cache.memory().get(lookup.key) else {
+            let permit = admission.acquire_until(needed_bytes, deadline).await?;
+            return Ok(WaitForEntry::Permit(permit, None));
+        };
+        let cached = next_entry.value();
+        let next_slice = validate_entry_slice(lookup, &cached.value)?;
+        if let Some(data) = try_bind_existing_lease(cached, &next_slice) {
+            let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+            return Ok(WaitForEntry::Shared(build_chunk(
+                &cached.value,
+                data,
+                next_slice.range,
+                cached_at,
+            )));
+        }
+        entry = next_entry;
+        slice = next_slice;
     }
 }
 
@@ -1079,11 +1129,11 @@ async fn fetch_single_reserved(
         return Ok(build_chunk(&cached.value, data, slice.range, cached_at));
     }
 
-    let permit = match wait_for_permit_or_lease(service, lookup, entry, slice, metric_state).await?
-    {
-        WaitForEntry::Shared(chunk) => return Ok(chunk),
-        WaitForEntry::Permit(permit) => permit,
-    };
+    let (permit, _leader_guard) =
+        match wait_for_permit_or_lease(service, lookup, entry, slice, metric_state).await? {
+            WaitForEntry::Shared(chunk) => return Ok(chunk),
+            WaitForEntry::Permit(permit, guard) => (permit, guard),
+        };
 
     let (entry, cached_at) = if let Some(entry) = service.cache.memory().get(&cache_key) {
         let cached_at = metric_state.resolve(&cache_key.kind, entry.value().value.cached_at);
@@ -1096,7 +1146,7 @@ async fn fetch_single_reserved(
 
     let cached = entry.value();
     let slice = validate_entry_slice(lookup, &cached.value)?;
-    if (permit.num_permits() as u64) < exact_needed_bytes(&slice, cached.value.data.len()) {
+    if permit.reserved_bytes() < exact_needed_bytes(&slice, cached.value.data.len()) {
         return Err(ServiceError::ResponseOverloaded);
     }
     let data = bind_with_permit(cached, &slice, permit);
@@ -2858,7 +2908,13 @@ mod tests {
                 .http2()
                 .max_concurrent_streams(1024)
                 .max_pending_accept_reset_streams(1024);
-            server.serve(app.into_make_service()).await.unwrap();
+            server
+                .acceptor(axum_server::accept::TcpConfigAcceptor::new(
+                    axum_server::accept::TcpSocketConfig::new().nodelay(true),
+                ))
+                .serve(app.into_make_service())
+                .await
+                .unwrap();
         });
         let addr = server_handle.listening().await.unwrap();
         (service, addr, server_handle)
@@ -2957,6 +3013,7 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.set_nodelay(true).unwrap();
         let (sender, conn) =
             hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
                 .adaptive_window(false)
@@ -4780,36 +4837,205 @@ mod tests {
         assert_eq!(b1.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
 
-        let (mut c1, mut c2) = (client.clone(), client.clone());
+        // Three concurrent readers of the same hot entry (3 * 16 MiB > 32 MiB wait-queue cap)
+        // share a single global queue slot; releasing one page wakes all three on the same lease.
+        let (mut c1, mut c2, mut c3) = (client.clone(), client.clone(), client.clone());
         let h1_fut = c1.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
         let h2_fut = c2.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
-        let (h1, h2, ()) = tokio::join!(h1_fut, h2_fut, async {
+        let h3_fut = c3.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let (h1, h2, h3, ()) = tokio::join!(h1_fut, h2_fut, h3_fut, async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while service.response_admission.waiting() < 2 {
+            while service.response_admission.waiting() == 0 {
                 assert!(tokio::time::Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // Freeing a single page admits one waiter, whose attached lease wakes the sibling
-            // immediately without waiting for `b1` to drain.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(service.response_admission.waiting(), 1);
             drop(b0);
         });
 
         let h1 = h1.unwrap();
         let h2 = h2.unwrap();
+        let h3 = h3.unwrap();
         assert_eq!(h1.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(h2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(h3.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(service.response_admission.waiting(), 0);
         assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
 
-        assert_eq!(
-            h1.into_body().collect().await.unwrap().to_bytes(),
-            full_page
-        );
-        assert_eq!(
-            h2.into_body().collect().await.unwrap().to_bytes(),
-            full_page
-        );
+        for resp in [h1, h2, h3] {
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                full_page
+            );
+        }
         drop(b1);
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_queued_follower_takes_over_when_slot_leader_cancels() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0x71; PAGE_SIZE as usize]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("blocker".to_owned(), full_page.clone()),
+                ("hot".to_owned(), full_page.clone()),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client_main, driver_main) =
+            connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+        let (mut client_leader, driver_leader) =
+            connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+        let (mut client_follower, driver_follower) =
+            connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+
+        let kind = "h2-slot-handoff";
+        let end = PAGE_SIZE as usize - 1;
+        assert_eq!(
+            client_main
+                .send_request(h2_req(http::Method::HEAD, addr, kind, "hot", 0, end, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+        let blocker = client_main
+            .send_request(h2_get_req(addr, kind, "blocker", 0, end, None))
+            .await
+            .unwrap();
+        assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        let leader_req = h2_get_req(addr, kind, "hot", 0, end, None);
+        let leader_task = tokio::spawn(async move { client_leader.send_request(leader_req).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while service.response_admission.waiting() == 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let follower_fut =
+            client_follower.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let (follower_resp, ()) = tokio::join!(follower_fut, async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(service.response_admission.waiting(), 1);
+            leader_task.abort();
+            driver_leader.abort();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(blocker);
+        });
+
+        let follower_resp = follower_resp.unwrap();
+        assert_eq!(follower_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            follower_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+            full_page
+        );
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver_follower.abort();
+        driver_main.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_small_reads_not_blocked_by_queued_large_waiter() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0x81; PAGE_SIZE as usize]);
+        let small_data = Bytes::from(vec![0x82; 64 * 1024]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [
+                ("blocker".to_owned(), full_page.clone()),
+                ("large-wait".to_owned(), full_page.clone()),
+                ("small-warm".to_owned(), small_data.clone()),
+                ("small-cold".to_owned(), small_data.clone()),
+            ],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: PAGE_SIZE + 8 * 1024 * 1024,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+
+        let kind = "h2-no-hol";
+        let page_end = PAGE_SIZE as usize - 1;
+        let small_end = small_data.len() - 1;
+        for (key, end) in [("large-wait", page_end), ("small-warm", small_end)] {
+            assert_eq!(
+                client
+                    .send_request(h2_req(http::Method::HEAD, addr, kind, key, 0, end, None))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::PARTIAL_CONTENT
+            );
+        }
+
+        // Hold 16 MiB of the 24 MiB budget (8 MiB free), then queue a 16 MiB reader.
+        let blocker = client
+            .send_request(h2_get_req(addr, kind, "blocker", 0, page_end, None))
+            .await
+            .unwrap();
+        assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
+        wait_for_reserved_bytes(&service, PAGE_SIZE).await;
+
+        let (mut c_large, mut c_small) = (client.clone(), client.clone());
+        let large_fut =
+            c_large.send_request(h2_get_req(addr, kind, "large-wait", 0, page_end, None));
+        let (large_resp, ()) = tokio::join!(large_fut, async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while service.response_admission.waiting() == 0 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Both warm and cold 64 KiB reads must succeed immediately in the remaining 8 MiB
+            // without HoL blocking behind the queued 16 MiB reader.
+            for key in ["small-warm", "small-cold"] {
+                let resp = c_small
+                    .send_request(h2_get_req(
+                        addr,
+                        kind,
+                        key,
+                        0,
+                        small_end,
+                        Some(small_data.len()),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(
+                    resp.into_body().collect().await.unwrap().to_bytes(),
+                    small_data
+                );
+            }
+            drop(blocker);
+        });
+
+        let large_resp = large_resp.unwrap();
+        assert_eq!(large_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            large_resp.into_body().collect().await.unwrap().to_bytes(),
+            full_page
+        );
         wait_for_reserved_bytes(&service, 0).await;
 
         driver.abort();
