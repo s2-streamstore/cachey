@@ -494,25 +494,39 @@ impl SharedLeaseSlot {
         Arc::clone(state.waiters.get_or_insert_with(|| Arc::new(Notify::new())))
     }
 
+    fn claim_role(self: &Arc<Self>, state: &mut SharedLeaseState) -> SlotWaitRole {
+        let notify = Arc::clone(state.waiters.get_or_insert_with(|| Arc::new(Notify::new())));
+        if state.leader_waiting {
+            SlotWaitRole::Follower(notify)
+        } else {
+            state.leader_waiting = true;
+            SlotWaitRole::Leader {
+                guard: SlotLeaderGuard {
+                    slot: Arc::clone(self),
+                    notify: Arc::clone(&notify),
+                },
+                notify,
+            }
+        }
+    }
+
     /// Elects a single waiter per entry to queue in global admission; siblings follow via `Notify`.
     pub(crate) fn claim_waiter(self: &Arc<Self>) -> Result<ResponseLease, SlotWaitRole> {
         let mut state = self.0.lock();
         if let Some(existing) = state.lease.upgrade() {
             return Ok(existing);
         }
-        let notify = Arc::clone(state.waiters.get_or_insert_with(|| Arc::new(Notify::new())));
-        if state.leader_waiting {
-            Err(SlotWaitRole::Follower(notify))
-        } else {
-            state.leader_waiting = true;
-            Err(SlotWaitRole::Leader {
-                guard: SlotLeaderGuard {
-                    slot: Arc::clone(self),
-                    notify: Arc::clone(&notify),
-                },
-                notify,
-            })
-        }
+        Err(self.claim_role(&mut state))
+    }
+
+    /// Elects a single waiter without reusing a lease from an already-evicted entry.
+    pub(crate) fn claim_evicted_waiter(self: &Arc<Self>) -> SlotWaitRole {
+        let mut state = self.0.lock();
+        self.claim_role(&mut state)
+    }
+
+    pub(crate) fn is_leader_waiting(&self) -> bool {
+        self.0.lock().leader_waiting
     }
 
     /// Checks after `notified.enable()` so a follower never sleeps past a leader's attach or drop.

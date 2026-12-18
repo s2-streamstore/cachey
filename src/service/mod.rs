@@ -999,7 +999,6 @@ enum WaitForEntry {
 }
 
 struct EntryWait<'a> {
-    service: &'a CacheyService,
     lookup: EntryLookup<'a>,
     metric_state: EntryMetricState,
     deadline: tokio::time::Instant,
@@ -1018,25 +1017,6 @@ impl EntryWait<'_> {
         let data = wrap_shared_bytes(lease, slice.slice_from(&cached.value.data));
         WaitForEntry::Shared(build_chunk(&cached.value, data, slice.range, cached_at))
     }
-
-    async fn resolve_lease_or_acquire(
-        &self,
-        entry: Option<foyer::HybridCacheEntry<CacheKey, CachedEntry>>,
-        slice: ValidatedSlice,
-        lease: response_memory::ResponseLease,
-        needed_bytes: u64,
-    ) -> Result<WaitForEntry, ServiceError> {
-        if let Some(current) = entry {
-            return Ok(self.shared_chunk(current.value(), slice, lease));
-        }
-        drop(lease);
-        let permit = self
-            .service
-            .response_admission
-            .acquire_until(needed_bytes, self.deadline)
-            .await?;
-        Ok(WaitForEntry::Permit(permit, None))
-    }
 }
 
 async fn wait_for_permit_or_lease(
@@ -1048,7 +1028,6 @@ async fn wait_for_permit_or_lease(
 ) -> Result<WaitForEntry, ServiceError> {
     let admission = &service.response_admission;
     let wait = EntryWait {
-        service,
         lookup,
         metric_state,
         deadline: admission.deadline()?,
@@ -1070,29 +1049,32 @@ async fn wait_for_permit_or_lease(
 
         let (leader_guard, lease_notify, is_follower) = if is_copied_slice {
             (None, slot.waiter_notify(), false)
-        } else {
+        } else if let Some(current) = entry.as_ref() {
             match slot.claim_waiter() {
-                Ok(lease) => {
-                    return wait
-                        .resolve_lease_or_acquire(entry.take(), slice, lease, needed_bytes)
-                        .await;
-                }
+                Ok(lease) => return Ok(wait.shared_chunk(current.value(), slice, lease)),
                 Err(SlotWaitRole::Leader { guard, notify }) => (Some(guard), notify, false),
                 Err(SlotWaitRole::Follower(notify)) => (None, notify, true),
+            }
+        } else {
+            match slot.claim_evicted_waiter() {
+                SlotWaitRole::Leader { guard, notify } => (Some(guard), notify, false),
+                SlotWaitRole::Follower(notify) => (None, notify, true),
             }
         };
 
         let mut notified = std::pin::pin!(lease_notify.notified());
         notified.as_mut().enable();
         if is_follower {
-            match slot.check_follower() {
-                FollowerCheck::Lease(lease) => {
-                    return wait
-                        .resolve_lease_or_acquire(entry.take(), slice, lease, needed_bytes)
-                        .await;
+            if let Some(current) = entry.as_ref() {
+                match slot.check_follower() {
+                    FollowerCheck::Lease(lease) => {
+                        return Ok(wait.shared_chunk(current.value(), slice, lease));
+                    }
+                    FollowerCheck::LeaderGone => continue,
+                    FollowerCheck::LeaderActive => {}
                 }
-                FollowerCheck::LeaderGone => continue,
-                FollowerCheck::LeaderActive => {}
+            } else if !slot.is_leader_waiting() {
+                continue;
             }
         } else if let Some(current) = entry.as_ref()
             && let Some(lease) = current.value().egress_lease.existing()
@@ -5364,6 +5346,101 @@ mod tests {
         wait_for_reserved_bytes(&service, 0).await;
 
         driver_followers.abort();
+        driver_main.abort();
+        server_handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http2_evicted_stale_lease_preserves_single_queue_slot_for_waiters() {
+        use http_body_util::BodyExt as _;
+
+        let full_page = Bytes::from(vec![0x96; PAGE_SIZE as usize]);
+        let (service, addr, server_handle, _) = spawn_http2_map_service(
+            [("hot".to_owned(), full_page.clone())],
+            ByteSize::mib(64),
+            ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                admission_timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (mut client_main, driver_main) =
+            connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+        let (client_waiters, driver_waiters) =
+            connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+
+        let kind = "h2-evict-stale-lease";
+        let end = PAGE_SIZE as usize - 1;
+        assert_eq!(
+            client_main
+                .send_request(h2_req(http::Method::HEAD, addr, kind, "hot", 0, end, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+        let hot_key = CacheKey {
+            kind: ObjectKind::new(kind).unwrap(),
+            object: ObjectKey::new("hot").unwrap(),
+            range: 0..PAGE_SIZE,
+        };
+        let hot_slot = Arc::clone(
+            &service
+                .cache
+                .memory()
+                .get(&hot_key)
+                .unwrap()
+                .value()
+                .egress_lease,
+        );
+
+        let blocker_permit = service
+            .response_admission
+            .try_acquire(PAGE_SIZE)
+            .expect("blocker permit");
+        let stale_permit = service
+            .response_admission
+            .try_acquire(PAGE_SIZE)
+            .expect("stale permit");
+        assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
+
+        let (mut w1, mut w2, mut w3, mut w4) = (
+            client_waiters.clone(),
+            client_waiters.clone(),
+            client_waiters.clone(),
+            client_waiters,
+        );
+        let r1 = w1.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let r2 = w2.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let r3 = w3.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let r4 = w4.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+        let (r1, r2, r3, r4, ()) = tokio::join!(r1, r2, r3, r4, async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while service.response_admission.waiting() < 4 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Evict `hot`, then attach a lease to the evicted slot: all 4 woken waiters must
+            // ignore the stale lease and stay under one global wait-queue leader instead of
+            // overflowing the 2-page waiting_bytes cap.
+            service.cache.memory().evict_all();
+            let stale_lease = hot_slot.attach(stale_permit, PAGE_SIZE as usize);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(service.response_admission.waiting(), 4);
+            drop(stale_lease);
+            drop(blocker_permit);
+        });
+
+        for resp in [r1.unwrap(), r2.unwrap(), r3.unwrap(), r4.unwrap()] {
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                full_page
+            );
+        }
+        wait_for_reserved_bytes(&service, 0).await;
+
+        driver_waiters.abort();
         driver_main.abort();
         server_handle.shutdown();
     }
