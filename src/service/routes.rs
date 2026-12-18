@@ -120,8 +120,7 @@ fn on_chunk_error(
             | DownloadError::Overloaded(_),
         ) => (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
         ServiceError::ResponseOverloaded => {
-            metrics::response_memory_rejected(kind);
-            (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+            (StatusCode::SERVICE_UNAVAILABLE, "response_overloaded")
         }
         ServiceError::Download(DownloadError::Conflict) => (StatusCode::CONFLICT, "conflict"),
         ServiceError::ObjectSizeInconsistency { .. } => {
@@ -761,11 +760,11 @@ mod tests {
         let snapshot = metrics::gather(&[]).unwrap();
         let snapshot = std::str::from_utf8(&snapshot).unwrap();
         assert!(snapshot.contains(
-            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:overloaded\"} 4\n"
+            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:overloaded\"} 3\n"
         ));
-        assert!(
-            snapshot.contains("cachey_response_memory_rejected_total{kind=\"overload-error\"} 1\n")
-        );
+        assert!(snapshot.contains(
+            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:response_overloaded\"} 1\n"
+        ));
     }
 
     #[tokio::test]

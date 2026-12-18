@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use tokio::{
@@ -19,6 +25,7 @@ pub(super) struct DownloadAdmission {
     requests: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     max_bytes: u64,
+    reserved_bytes: Arc<AtomicU64>,
     queue: Mutex<Queue>,
 }
 
@@ -68,8 +75,34 @@ impl Drop for Waiting<'_> {
 }
 
 pub(super) struct DownloadPermit {
+    reserved_bytes: Arc<AtomicU64>,
+    bytes: u64,
     _request: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
+}
+
+impl DownloadPermit {
+    fn new(
+        reserved_bytes: &Arc<AtomicU64>,
+        bytes: u32,
+        request: OwnedSemaphorePermit,
+        byte_permits: OwnedSemaphorePermit,
+    ) -> Self {
+        let bytes = u64::from(bytes);
+        reserved_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            reserved_bytes: Arc::clone(reserved_bytes),
+            bytes,
+            _request: request,
+            _bytes: byte_permits,
+        }
+    }
+}
+
+impl Drop for DownloadPermit {
+    fn drop(&mut self) {
+        self.reserved_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 impl DownloadAdmission {
@@ -78,8 +111,17 @@ impl DownloadAdmission {
             requests: Arc::new(Semaphore::new(limits.max_inflight_requests as usize)),
             bytes: Arc::new(Semaphore::new(limits.max_inflight_bytes as usize)),
             max_bytes: limits.max_inflight_bytes,
+            reserved_bytes: Arc::new(AtomicU64::new(0)),
             queue: Mutex::default(),
         }
+    }
+
+    pub(super) fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn max_bytes(&self) -> u64 {
+        self.max_bytes
     }
 
     fn byte_permits(&self, bytes: u64) -> Result<u32, DownloadError> {
@@ -131,16 +173,18 @@ impl DownloadAdmission {
                 .acquire_owned()
                 .await
                 .map_err(|_| DownloadError::AdmissionTimeout)?;
-            let bytes = self
+            let byte_permits = self
                 .bytes
                 .clone()
                 .acquire_many_owned(bytes)
                 .await
                 .map_err(|_| DownloadError::AdmissionTimeout)?;
-            Ok(DownloadPermit {
-                _request: request,
-                _bytes: bytes,
-            })
+            Ok(DownloadPermit::new(
+                &self.reserved_bytes,
+                bytes,
+                request,
+                byte_permits,
+            ))
         })
         .await
         .map_err(|_| DownloadError::AdmissionTimeout)?
@@ -152,11 +196,13 @@ impl DownloadAdmission {
 
     fn try_acquire_permits(&self, bytes: u32) -> Option<DownloadPermit> {
         let request = self.requests.clone().try_acquire_owned().ok()?;
-        let bytes = self.bytes.clone().try_acquire_many_owned(bytes).ok()?;
-        Some(DownloadPermit {
-            _request: request,
-            _bytes: bytes,
-        })
+        let byte_permits = self.bytes.clone().try_acquire_many_owned(bytes).ok()?;
+        Some(DownloadPermit::new(
+            &self.reserved_bytes,
+            bytes,
+            request,
+            byte_permits,
+        ))
     }
 }
 
@@ -270,6 +316,8 @@ mod tests {
             .acquire(8, Instant::now() + Duration::from_secs(1), UNHURRIED)
             .await
             .unwrap();
+        assert_eq!(admission.max_bytes(), 8);
+        assert_eq!(admission.reserved_bytes(), 8);
         assert!(admission.try_acquire(1).is_none());
         assert!(matches!(
             admission
@@ -277,11 +325,15 @@ mod tests {
                 .await,
             Err(DownloadError::AdmissionTimeout)
         ));
+        assert_eq!(admission.reserved_bytes(), 8);
         drop(first);
+        assert_eq!(admission.reserved_bytes(), 0);
         let first = admission.try_acquire(4).unwrap();
         let second = admission.try_acquire(4).unwrap();
+        assert_eq!(admission.reserved_bytes(), 8);
         assert!(admission.try_acquire(1).is_none());
         drop((first, second));
+        assert_eq!(admission.reserved_bytes(), 0);
         assert!(admission.try_acquire(8).is_some());
         assert!(matches!(
             admission

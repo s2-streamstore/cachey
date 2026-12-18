@@ -182,6 +182,10 @@ impl ResponseAdmission {
         self.reserved_bytes.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
     pub(crate) fn waiting(&self) -> usize {
         self.waiting_count.load(Ordering::Acquire)
     }
@@ -232,6 +236,8 @@ impl ResponseAdmission {
         state.follower_waiters += 1;
         self.waiting_count
             .store(state.total_waiting(), Ordering::Release);
+        drop(state);
+        super::metrics::response_memory_wait();
         Ok(FollowerWaitGuard { admission: self })
     }
 
@@ -282,6 +288,7 @@ impl ResponseAdmission {
                 .store(state.total_waiting(), Ordering::Release);
             (id, notify)
         };
+        super::metrics::response_memory_wait();
 
         let mut guard = BudgetWaitGuard {
             id: waiter_id,

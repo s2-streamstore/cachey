@@ -151,10 +151,14 @@ The `cachey_replica_*` series identify each replica by its `backend` and `replic
 | `cachey_replica_hedge_delay_seconds` | Early hedge delay by `phase` (`first_byte` or `body`) and `bytes` |
 | `cachey_hedges_total` | Started early hedges of successful downloads by `phase`, `target` (`primary` or `peer`), and `outcome` (`won` or `lost`) |
 | `cachey_download_latency_seconds` | Successful download latency, including admission, retries, and fallback |
+| `cachey_download_memory_bytes` | Current body bytes reserved by active object-storage downloads |
+| `cachey_download_memory_limit_bytes` | Configured download memory limit in bytes (`--max-download-memory`) |
 | `cachey_first_chunk_latency_seconds` | Handler time to first chunk, including response-memory admission, cache lookup, and coalescing |
 | `cachey_response_memory_bytes` | Current body bytes reserved by active HTTP responses |
+| `cachey_response_memory_limit_bytes` | Configured response memory limit in bytes (`--max-response-memory`) |
 | `cachey_response_memory_waiting` | Current number of requests waiting for response memory |
-| `cachey_response_memory_rejected_total` | Fetch requests rejected because response memory was exhausted, labeled by `kind` |
+| `cachey_response_memory_waits_total` | Number of times a request queued waiting for response memory |
+| `cachey_fetch_requests_total` | Fetch requests by `kind`, `method`, and `status` (including `failed:{init\|later}:overloaded` and `failed:{init\|later}:response_overloaded`) |
 
 - **Latency metrics** report the request model (`phase="request"`). The first-byte and body models provide the delays in `cachey_replica_hedge_delay_seconds`. Latency gauges appear once the model has measurements and cover sizes up to the largest retained sample. Latencies exclude transmission to the client.
 - **Prediction accuracy** compares each training observation with the fit active when it arrives. Well-calibrated models have about 50% of observations above the median and 1% above p99. Sizes beyond the model's reach and unfinished copies past headers are excluded.

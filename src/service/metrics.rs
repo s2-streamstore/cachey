@@ -3,10 +3,10 @@ use std::{sync::LazyLock, time::Duration};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use prometheus::{
-    Encoder, GaugeVec, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
-    exponential_buckets, register_gauge_vec, register_gauge_vec_with_registry,
-    register_histogram_vec, register_int_counter_vec, register_int_counter_vec_with_registry,
-    register_int_gauge,
+    Encoder, GaugeVec, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
+    TextEncoder, exponential_buckets, register_gauge_vec, register_gauge_vec_with_registry,
+    register_histogram_vec, register_int_counter, register_int_counter_vec,
+    register_int_counter_vec_with_registry, register_int_gauge,
 };
 
 use crate::{
@@ -348,11 +348,30 @@ pub fn set_connection_count(count: usize) {
     CONNECTION_COUNT.set(count as i64);
 }
 
-pub fn observe_response_memory(reserved_bytes: u64, waiting: usize) {
+static RESPONSE_MEMORY_WAITS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "cachey_response_memory_waits_total",
+        "Number of times a request queued waiting for response memory"
+    )
+    .unwrap()
+});
+
+pub fn response_memory_wait() {
+    RESPONSE_MEMORY_WAITS.inc();
+}
+
+pub fn observe_response_memory(reserved_bytes: u64, limit_bytes: u64, waiting: usize) {
     static RESERVED_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
         register_int_gauge!(
             "cachey_response_memory_bytes",
             "Current body bytes reserved by active HTTP responses"
+        )
+        .unwrap()
+    });
+    static LIMIT_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+        register_int_gauge!(
+            "cachey_response_memory_limit_bytes",
+            "Configured response memory limit in bytes"
         )
         .unwrap()
     });
@@ -364,21 +383,30 @@ pub fn observe_response_memory(reserved_bytes: u64, waiting: usize) {
         .unwrap()
     });
 
+    let _ = &*RESPONSE_MEMORY_WAITS;
     RESERVED_BYTES.set(i64::try_from(reserved_bytes).unwrap_or(i64::MAX));
+    LIMIT_BYTES.set(i64::try_from(limit_bytes).unwrap_or(i64::MAX));
     WAITING.set(i64::try_from(waiting).unwrap_or(i64::MAX));
 }
 
-pub fn response_memory_rejected(kind: &ObjectKind) {
-    static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
-        register_int_counter_vec!(
-            "cachey_response_memory_rejected_total",
-            "Fetch requests rejected because response memory was exhausted",
-            &["kind"]
+pub fn observe_download_memory(reserved_bytes: u64, limit_bytes: u64) {
+    static RESERVED_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+        register_int_gauge!(
+            "cachey_download_memory_bytes",
+            "Current body bytes reserved by active object-storage downloads"
+        )
+        .unwrap()
+    });
+    static LIMIT_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+        register_int_gauge!(
+            "cachey_download_memory_limit_bytes",
+            "Configured download memory limit in bytes"
         )
         .unwrap()
     });
 
-    COUNTER.with_label_values(&[&**kind]).inc();
+    RESERVED_BYTES.set(i64::try_from(reserved_bytes).unwrap_or(i64::MAX));
+    LIMIT_BYTES.set(i64::try_from(limit_bytes).unwrap_or(i64::MAX));
 }
 
 pub fn first_chunk_latency(kind: &ObjectKind, hit: bool, latency: Duration) {

@@ -289,6 +289,7 @@ struct BackendClient {
 
 struct Backends {
     clients: Vec<Arc<BackendClient>>,
+    download_resources: Arc<DownloadResources>,
     metrics: Vec<prometheus::Registry>,
 }
 
@@ -489,6 +490,7 @@ impl CacheyService {
         let replica_registry = prometheus::Registry::new();
         let mut backends = Backends {
             clients: Vec::with_capacity(config.backends.len()),
+            download_resources: Arc::clone(&resources),
             metrics: vec![replica_registry.clone()],
         };
         for registration in config.backends {
@@ -556,8 +558,12 @@ impl CacheyService {
         }
 
         metrics::set_connection_count(self.server_handle.connection_count());
+        let (download_reserved, download_limit) =
+            self.backends.download_resources.download_memory();
+        metrics::observe_download_memory(download_reserved, download_limit);
         metrics::observe_response_memory(
             self.response_admission.reserved_bytes(),
+            self.response_admission.max_bytes(),
             self.response_admission.waiting(),
         );
         metrics::gather(&self.backends.metrics)
@@ -3120,15 +3126,22 @@ mod tests {
 
         let metrics_bytes = service.metrics_text().unwrap();
         let metrics_text = std::str::from_utf8(&metrics_bytes).unwrap();
-        assert!(
-            metrics_text.contains(&format!("cachey_response_memory_bytes {PAGE_SIZE}\n")),
-            "{metrics_text}"
-        );
-        assert!(
-            metrics_text
-                .contains("cachey_response_memory_rejected_total{kind=\"h2-slow-bound\"} 2\n"),
-            "{metrics_text}"
-        );
+        for expected in [
+            format!("cachey_response_memory_bytes {PAGE_SIZE}\n"),
+            format!("cachey_response_memory_limit_bytes {PAGE_SIZE}\n"),
+            "cachey_response_memory_waits_total ".to_owned(),
+            "cachey_download_memory_bytes 0\n".to_owned(),
+            format!(
+                "cachey_download_memory_limit_bytes {}\n",
+                DownloadLimits::default().max_inflight_bytes
+            ),
+            "cachey_fetch_requests_total{kind=\"h2-slow-bound\",method=\"GET\",status=\"failed:init:response_overloaded\"} 2\n".to_owned(),
+        ] {
+            assert!(
+                metrics_text.contains(&expected),
+                "missing {expected:?} in:\n{metrics_text}"
+            );
+        }
 
         // HEAD requests do not reserve response body memory, even while the budget is full;
         // fetching seg-2 here also forces eviction in the 16 MiB cache while r0/r1 stay unread.
@@ -4377,6 +4390,16 @@ mod tests {
         let dl_blocker = client.send_request(head("dl-blocker"));
         let (dl_resp, (queued_resp, resp_blocker)) = tokio::join!(dl_blocker, async {
             entered.notified().await;
+            let active_metrics = service.metrics_text().unwrap();
+            let active_text = std::str::from_utf8(&active_metrics).unwrap();
+            assert!(
+                active_text.contains(&format!("cachey_download_memory_bytes {PAGE_SIZE}\n")),
+                "{active_text}"
+            );
+            assert!(
+                active_text.contains(&format!("cachey_download_memory_limit_bytes {PAGE_SIZE}\n")),
+                "{active_text}"
+            );
             let queued = c2.send_request(get("queued-get"));
             tokio::join!(queued, async {
                 wait_for_entry_access("h2-pregate", 3).await;
@@ -4402,9 +4425,15 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(entry_request_metric("h2-pregate", "access"), 5);
         assert_eq!(entry_request_metric("h2-pregate", "download"), 3);
-        let snapshot = metrics::gather(&[]).unwrap();
+        let snapshot = service.metrics_text().unwrap();
         let text = std::str::from_utf8(&snapshot).unwrap();
-        assert!(text.contains("cachey_response_memory_rejected_total{kind=\"h2-pregate\"} 1\n"));
+        assert!(text.contains("cachey_download_memory_bytes 0\n"), "{text}");
+        assert!(
+            text.contains(
+                "cachey_fetch_requests_total{kind=\"h2-pregate\",method=\"GET\",status=\"failed:init:response_overloaded\"} 1\n"
+            ),
+            "{text}"
+        );
 
         drop(resp_blocker);
         wait_for_reserved_bytes(&service, 0).await;
@@ -4859,6 +4888,17 @@ mod tests {
         assert_eq!(b1.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
 
+        let waits_metric = || -> u64 {
+            let snapshot = service.metrics_text().unwrap();
+            let text = std::str::from_utf8(&snapshot).unwrap();
+            text.lines()
+                .find_map(|line| line.strip_prefix("cachey_response_memory_waits_total "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let waits_before = waits_metric();
+
         // Three concurrent readers of the same hot entry (3 * 16 MiB > 32 MiB wait-queue cap)
         // share a single global queue slot; releasing one page wakes all three on the same lease.
         let (mut c1, mut c2, mut c3) = (client.clone(), client.clone(), client.clone());
@@ -4883,6 +4923,7 @@ mod tests {
         assert_eq!(h3.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(service.response_admission.waiting(), 0);
         assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
+        assert!(waits_metric() >= waits_before + 3);
 
         for resp in [h1, h2, h3] {
             assert_eq!(
