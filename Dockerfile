@@ -5,11 +5,9 @@ USER root
 
 WORKDIR /build
 
-# Optional jemalloc page size (log2). jemalloc defaults aarch64 Linux to 64 KiB pages; leave
-# unset so published images stay portable across 4 KiB and 64 KiB ARM64 Linux kernels, or pass
-# --build-arg JEMALLOC_SYS_WITH_LG_PAGE=12 when targeting 4 KiB hosts.
+# Optional log2 jemalloc page size; leave unset for 4 KiB/64 KiB ARM64 portability, or pass 12 on 4 KiB hosts.
 ARG JEMALLOC_SYS_WITH_LG_PAGE
-# Enable background purging and shorter decay windows by default; runtime MALLOC_CONF overrides.
+# Runtime MALLOC_CONF overrides individual options.
 ARG JEMALLOC_SYS_WITH_MALLOC_CONF="background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
 
 # Use Docker BuildKit cache mounts for faster builds

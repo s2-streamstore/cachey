@@ -56,6 +56,8 @@ pub struct DiskCacheConfig {
     pub iouring: bool,
 }
 
+/// Builds a hybrid cache. Without a disk cache, cache fills run on the Tokio runtime active
+/// when constructed.
 pub async fn build_cache(config: CacheConfig) -> foyer::Result<HybridCache<CacheKey, CacheValue>> {
     build_hybrid_cache(config).await
 }

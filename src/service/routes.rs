@@ -418,8 +418,6 @@ pub async fn fetch(
                     trailers.append("c0-status", c0_status(&chunk));
                     let is_last_chunk = chunk.range.end == byterange.end.min(chunk.object_size);
                     if is_last_chunk {
-                        // Stop waiting for pages beyond EOF and drop the stream's extra budget
-                        // reference before yielding.
                         drop(chunks);
                         metrics::fetch_request_count(&kind, &method, "success");
                         egress_throughput.lock().record(chunk.data.len());

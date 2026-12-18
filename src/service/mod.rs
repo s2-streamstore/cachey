@@ -379,8 +379,8 @@ impl MultiPageFetch {
         let mut expected_size = executor.request.object_size;
         let executor = Arc::new(executor);
 
-        // `StreamBudget` relies on `Buffered` first-polling futures in push order so page N
-        // claims the stream's `local_slot` before page N+1 can run.
+        // `StreamBudget` relies on `Buffered` polling pages in push order so page N claims
+        // `local_slot` before page N+1 runs.
         futures::stream::iter(pages.map(page_byterange))
             .map(move |range| {
                 executor
@@ -470,6 +470,8 @@ impl FetchPlan {
 }
 
 impl CacheyService {
+    /// Builds a cache service. Without a disk cache, cache fills run on the Tokio runtime active
+    /// when constructed.
     pub async fn new(
         config: ServiceConfig,
         server_handle: axum_server::Handle<SocketAddr>,
@@ -960,9 +962,8 @@ async fn fetch_stream_page_reserved(
     stream_budget: &Arc<StreamBudget>,
     executor: &Arc<EntryGetExecutor>,
 ) -> Result<Chunk, ServiceError> {
-    // Speculative cross-page prefetches can retain a completed backing entry in foyer's channel
-    // while the preceding frame stalls on flow control, so reserve the full expected backing entry
-    // until `bind_with_permit` copies/shrinks it.
+    // Speculative prefetches can retain a full backing page until polled, so reserve the full
+    // expected entry until `bind_with_permit` shrinks or attaches it.
     let prefetch_bytes = expected_entry_bytes(&lookup.key.range, lookup.object_size);
     let chunk_permit = stream_budget.acquire_chunk(prefetch_bytes).await;
     let (entry, cached_at) = fetch_via_cache(cache, lookup.key, executor, None).await?;
@@ -1167,8 +1168,7 @@ async fn fetch_single_reserved(
         let cached_at = metric_state.resolve(&cache_key.kind, entry.value().value.cached_at);
         (entry, cached_at)
     } else {
-        // Re-fetch if evicted while waiting; we already hold the response permit so bypass the
-        // pre-download saturation gate.
+        // Already holding a response permit, so bypass the saturation gate on re-fetch.
         fetch_via_cache(&service.cache, &cache_key, &executor, None).await?
     };
 
@@ -3099,8 +3099,6 @@ mod tests {
             )
         };
 
-        // First two 8 MiB responses fill the 16 MiB response memory budget and stall on H2 flow
-        // control.
         let r0 = client
             .send_request(make_req(http::Method::GET, "seg-0"))
             .await
@@ -3114,8 +3112,6 @@ mod tests {
         wait_for_reserved_bytes(&service, PAGE_SIZE).await;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-        // Two more distinct 8 MiB GETs exceed response memory and fail cleanly with 503 without
-        // hitting the backend.
         let (r2, r3) = tokio::join!(
             client.send_request(make_req(http::Method::GET, "seg-2")),
             client.send_request(make_req(http::Method::GET, "seg-3")),
@@ -3143,8 +3139,6 @@ mod tests {
             );
         }
 
-        // HEAD requests do not reserve response body memory, even while the budget is full;
-        // fetching seg-2 here also forces eviction in the 16 MiB cache while r0/r1 stay unread.
         let head = client
             .send_request(make_req(http::Method::HEAD, "seg-2"))
             .await
@@ -3152,14 +3146,12 @@ mod tests {
         assert_eq!(head.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
 
-        // Draining both slow responses releases their reservations back to zero.
         let b0 = r0.into_body().collect().await.unwrap().to_bytes();
         let b1 = r1.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(b0, objects[0].1);
         assert_eq!(b1, objects[1].1);
         wait_for_reserved_bytes(&service, 0).await;
 
-        // Previously rejected keys now succeed cleanly.
         for idx in [2usize, 3] {
             let resp = client
                 .send_request(make_req(http::Method::GET, &objects[idx].0))
@@ -3205,7 +3197,6 @@ mod tests {
         assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, PAGE_SIZE).await;
 
-        // Dropping unread H2 responses triggers RST_STREAM and releases response memory.
         drop((r0, r1));
         wait_for_reserved_bytes(&service, 0).await;
 
@@ -3245,23 +3236,18 @@ mod tests {
         let make_req =
             |key: &str| h2_get_req(addr, "h2-shared", key, 0, seg_size - 1, Some(seg_size));
 
-        // Saturate the 16 MiB budget with two distinct 8 MiB unread responses.
         let hot_0 = client.send_request(make_req("hot")).await.unwrap();
         let other = client.send_request(make_req("other")).await.unwrap();
         assert_eq!(hot_0.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(other.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, PAGE_SIZE).await;
 
-        // Additional concurrent readers of the already-leased hot entry succeed without taking
-        // more response memory, even while the budget is completely full.
         let hot_1 = client.send_request(make_req("hot")).await.unwrap();
         let hot_2 = client.send_request(make_req("hot")).await.unwrap();
         assert_eq!(hot_1.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(hot_2.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
 
-        // Even after evicting the cache, the shared lease remains charged until the final reader
-        // drains.
         service.cache.memory().evict_all();
         assert_eq!(hot_0.into_body().collect().await.unwrap().to_bytes(), data0);
         assert_eq!(hot_1.into_body().collect().await.unwrap().to_bytes(), data0);
@@ -3305,7 +3291,6 @@ mod tests {
         assert_eq!(slice_resp.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, 4096).await;
 
-        // Because the 4 KiB slice detached from the 16 MiB page, an 8 MiB read fits immediately.
         let other_resp = client
             .send_request(h2_get_req(
                 addr,
@@ -3424,9 +3409,6 @@ mod tests {
             )
         };
 
-        // Send 4 concurrent cold requests for the same 8 MiB entry (32 MiB nominal > 16 MiB
-        // budget). foyer coalesces the download with zero response bytes held during S3 IO, then
-        // all 4 responses share one exact 8 MiB lease once fetched.
         let f0 = client.send_request(make_req());
         let f1 = client.send_request(make_req());
         let f2 = client.send_request(make_req());
@@ -3572,8 +3554,6 @@ mod tests {
         assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, PAGE_SIZE).await;
 
-        // While the full-page entry is already leased and the budget is completely saturated,
-        // full-page, medium, and small sub-range reads all share the existing lease.
         let full_dup = client
             .send_request(make_req(PAGE_SIZE as usize - 1))
             .await
@@ -3664,9 +3644,6 @@ mod tests {
 
         let make_req = || h2_get_req(addr, "h2-cold-nosize", "obj", 0, obj_size - 1, None);
 
-        // Four concurrent cold reads without C0-Object-Size on a 2-page budget with a backend
-        // slower than admission_timeout: foyer coalesces the download with zero response bytes
-        // held during S3 IO, then all 4 share one exact 1 MiB lease once fetched.
         let (r0, r1, r2, r3) = tokio::join!(
             client.send_request(make_req()),
             client.send_request(make_req()),
@@ -3697,8 +3674,6 @@ mod tests {
         let obj_x = Bytes::from(vec![0x11; obj_len]);
         let obj_y = Bytes::from(vec![0x22; obj_len]);
 
-        // Case 1: budget = 2 * PAGE_SIZE. Once stream B (page 0 of X) and stream Y (2-page)
-        // fill the budget, a new 2-page stream X returns 503 cleanly before sending headers.
         let (service, addr, server_handle, _) = spawn_http2_map_service(
             [
                 ("x".to_owned(), obj_x.clone()),
@@ -3735,10 +3710,6 @@ mod tests {
         driver.abort();
         server_handle.shutdown();
 
-        // Case 2: budget = 3 * PAGE_SIZE + 1 MiB. Stream B holds 16 MiB, stream Y holds 16 MiB
-        // (StreamBudget) + 1 MiB (prefetched page 1), and stream X takes the final 16 MiB
-        // (leaving 0 bytes free globally). Stream X still completes both pages immediately
-        // without blocking behind stalled stream Y.
         let tail_len = 1024 * 1024u64;
         let (service, addr, server_handle, _) = spawn_http2_map_service(
             [
@@ -3765,7 +3736,6 @@ mod tests {
         let stream_y = client.send_request(req("y", obj_len - 1)).await.unwrap();
         assert_eq!(stream_b.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(stream_y.status(), StatusCode::PARTIAL_CONTENT);
-        // Wait for stream Y's pipelined page 1 to shrink to its 1 MiB tail before opening X.
         wait_for_reserved_bytes(&service, 2 * PAGE_SIZE + tail_len).await;
 
         let stream_x = client.send_request(req("x", obj_len - 1)).await.unwrap();
@@ -3819,7 +3789,6 @@ mod tests {
 
         let make_req = || h2_get_req(addr, "h2-disk", "a", 0, seg_size - 1, None);
 
-        // Populate `a`, then evict it from memory so WriteOnEviction flushes it to disk.
         let initial = client.send_request(make_req()).await.unwrap();
         assert_eq!(initial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
@@ -3831,8 +3800,6 @@ mod tests {
         service.cache.storage().wait().await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        // Reading `a` now hits the disk cache without another backend call and reserves 4 MiB
-        // until the slow HTTP/2 stream drains.
         let disk_resp = client.send_request(make_req()).await.unwrap();
         assert_eq!(disk_resp.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -3870,7 +3837,6 @@ mod tests {
         .await;
         let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
 
-        // Cold miss with understated C0-Object-Size fails with 409 and leaks 0 reserved bytes.
         assert_eq!(
             client
                 .send_request(h2_get_req(addr, "h2-err", "cold", 0, 1023, Some(1024)))
@@ -3881,7 +3847,6 @@ mod tests {
         );
         wait_for_reserved_bytes(&service, 0).await;
 
-        // Warm `warm` in memory via HEAD, then saturate the budget with `blocker`.
         assert_eq!(
             client
                 .send_request(h2_req(
@@ -3913,7 +3878,6 @@ mod tests {
         assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, PAGE_SIZE).await;
 
-        // Saturated memory-hit 416 and 409 return immediately without leaking reservations.
         assert_eq!(
             client
                 .send_request(h2_get_req(
@@ -3961,7 +3925,6 @@ mod tests {
         )
         .await;
 
-        // C0-Exact over HTTP/2 reserves only the exact range length.
         let (mut h2_client, h2_driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
         let exact_len = 128 * 1024usize;
         let exact_req = http::Request::builder()
@@ -3982,7 +3945,6 @@ mod tests {
         wait_for_reserved_bytes(&service, 0).await;
         h2_driver.abort();
 
-        // HTTP/1.1 GET reserves and releases cleanly when drained.
         let h1_client = reqwest::Client::builder().http1_only().build().unwrap();
         let h1_resp = h1_client
             .get(format!("http://{addr}/fetch/h1-exact/obj"))
@@ -4242,7 +4204,6 @@ mod tests {
         let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
         let mut f_client = client.clone();
 
-        // Order A: leader sends understated C0-Object-Size (409), follower sends none (206).
         let leader_bad = client.send_request(h2_get_req(
             addr,
             "h2-conflict",
@@ -4273,7 +4234,6 @@ mod tests {
         assert_eq!(r_good.into_body().collect().await.unwrap().to_bytes(), data);
         wait_for_reserved_bytes(&service, 0).await;
 
-        // Order B: leader sends valid C0-Object-Size (206), follower sends wrong size (409).
         let leader_good = client.send_request(h2_get_req(
             addr,
             "h2-conflict",
@@ -4575,7 +4535,6 @@ mod tests {
         let p1_start = PAGE_SIZE as usize;
         let p1_end = 2 * PAGE_SIZE as usize - 1;
 
-        // Warm page 0 of `multi` so the multi-page stream emits 206 immediately and joins page 1.
         assert_eq!(
             client
                 .send_request(h2_req(
@@ -4609,8 +4568,6 @@ mod tests {
                 c_single.send_request(h2_get_req(addr, kind, "multi", p1_start, p1_end, None));
             tokio::join!(gated_p1, async {
                 wait_for_entry_access(kind, 3).await;
-                // Multi-page stream reserves 1 page for StreamBudget and 1 page for page 1's
-                // prefetch, saturating the 2-page budget while page 1 coalesces behind gated_p1.
                 let multi = c_multi
                     .send_request(h2_get_req(addr, kind, "multi", 0, p1_end, None))
                     .await
@@ -4899,8 +4856,6 @@ mod tests {
         };
         let waits_before = waits_metric();
 
-        // Three concurrent readers of the same hot entry (3 * 16 MiB > 32 MiB wait-queue cap)
-        // share a single global queue slot; releasing one page wakes all three on the same lease.
         let (mut c1, mut c2, mut c3) = (client.clone(), client.clone(), client.clone());
         let h1_fut = c1.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
         let h2_fut = c2.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
@@ -5059,7 +5014,6 @@ mod tests {
             );
         }
 
-        // Hold 16 MiB of the 24 MiB budget (8 MiB free), then queue a 16 MiB reader.
         let blocker = client
             .send_request(h2_get_req(addr, kind, "blocker", 0, page_end, None))
             .await
@@ -5076,8 +5030,6 @@ mod tests {
                 assert!(tokio::time::Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // Both warm and cold 64 KiB reads must succeed immediately in the remaining 8 MiB
-            // without HoL blocking behind the queued 16 MiB reader.
             for key in ["small-warm", "small-cold"] {
                 let resp = c_small
                     .send_request(h2_get_req(
@@ -5151,8 +5103,6 @@ mod tests {
         assert_eq!(full_p0.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, PAGE_SIZE).await;
 
-        // With page 0 already leased (16 MiB), a 2 KiB cross-page read must copy its 1 KiB
-        // page-0 slice under its own 2 KiB StreamBudget instead of pinning page 0's 16 MiB lease.
         let cross = client
             .send_request(h2_get_req(
                 addr,
@@ -5265,8 +5215,6 @@ mod tests {
             responses.push(resp);
         }
 
-        // Wait for the single page-1 prefetch that fits in the 2-page budget to enter the backend;
-        // the other four streams must stay parked on their local slot without starting page 1.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while p1_calls.load(Ordering::Relaxed) < 1 {
             assert!(tokio::time::Instant::now() < deadline);
@@ -5279,8 +5227,6 @@ mod tests {
             PAGE_SIZE + 5 * 4
         );
 
-        // Once the prefetched page completes and copies its 2-byte slice, its 16 MiB backing
-        // reservation shrinks down to the 2-byte copied slice.
         p1_released.store(true, Ordering::Release);
         release_p1.notify_waiters();
         wait_for_reserved_bytes(&service, 5 * 4 + 2).await;
@@ -5362,8 +5308,6 @@ mod tests {
                 assert!(tokio::time::Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // Evict `hot`, then cancel the leader: all 3 followers must preserve shared election
-            // on the 1-page wait-queue budget without returning 503.
             service.cache.memory().evict_all();
             leader_task.abort();
             driver_leader.abort();
@@ -5461,9 +5405,6 @@ mod tests {
                 assert!(tokio::time::Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // Evict `hot`, then attach a lease to the evicted slot: all 4 woken waiters must
-            // ignore the stale lease and stay under one global wait-queue leader instead of
-            // overflowing the 2-page waiting_bytes cap.
             service.cache.memory().evict_all();
             let stale_lease = hot_slot.attach(stale_permit, PAGE_SIZE as usize);
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -5522,8 +5463,6 @@ mod tests {
         assert_eq!(blocker.status(), StatusCode::PARTIAL_CONTENT);
         wait_for_reserved_bytes(&service, PAGE_SIZE).await;
 
-        // Exactly 64 KiB remain free; with known C0-Object-Size = 32 MiB guaranteeing a detached
-        // copy, a cold 64 KiB read must pass the gate and succeed with 206.
         let cold_slice = client
             .send_request(h2_get_req(
                 addr,

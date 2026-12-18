@@ -663,8 +663,6 @@ mod tests {
         let admission = &admission(16, Duration::from_millis(200));
         let held = admission.try_acquire(16).expect("held");
 
-        // Two 8 B waiters fill the 16 B wait-queue byte cap; a third waiter for 1 B is rejected
-        // immediately without waiting for the timeout.
         let mut w1 = Box::pin(admission.acquire(8));
         let mut w2 = Box::pin(admission.acquire(8));
         assert!(futures::poll!(w1.as_mut()).is_pending());
@@ -678,7 +676,6 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(admission.waiting(), 2);
 
-        // Once one waiter departs, a new 8 B waiter fits up to the 16 B cap again.
         drop(w2);
         assert_eq!(admission.waiting(), 1);
         let (r1, r3, ()) = tokio::join!(w1, admission.acquire(8), async move {
@@ -708,8 +705,6 @@ mod tests {
         };
 
         let (chunk1, ()) = tokio::join!(budget.acquire_chunk(16), async move {
-            // Even well past admission_timeout while global budget is full, chunk 1 waits only
-            // on chunk 0 and never enters the global queue.
             sleep(Duration::from_millis(200)).await;
             assert_eq!(admission.waiting(), 0);
             drop(chunk0);
@@ -790,20 +785,17 @@ mod tests {
         let admission = admission(16, Duration::from_millis(200));
         let held = admission.try_acquire(10).expect("initial permit");
 
-        // Enqueue a 16 B waiter while 6 B remain free.
         let mut large_waiter = Box::pin(admission.acquire(16));
         assert!(futures::poll!(large_waiter.as_mut()).is_pending());
         assert_eq!(admission.waiting(), 1);
         assert!(admission.is_saturated(16));
         assert!(!admission.is_saturated(6));
 
-        // Small reads that fit in the remaining 6 B fast-path immediately without HoL blocking.
         let small = admission.try_acquire(4).expect("small read fits");
         assert_eq!(admission.reserved_bytes(), 14);
         assert!(!admission.is_saturated(2));
         assert!(admission.is_saturated(3));
 
-        // Releasing both permits wakes and admits the queued 16 B waiter.
         drop(small);
         drop(held);
         let large_permit = large_waiter.await.expect("large waiter admitted");
@@ -819,7 +811,6 @@ mod tests {
         let admission = admission(16, Duration::from_millis(200));
         let held = admission.try_acquire(16).expect("held");
 
-        // Case 1: two 8 B waiters; release 8 B (wakes w1), drop w1 without polling -> w2 wakes.
         let mut w1 = Box::pin(admission.acquire(8));
         let mut w2 = Box::pin(admission.acquire(8));
         assert!(futures::poll!(w1.as_mut()).is_pending());
@@ -832,8 +823,6 @@ mod tests {
         drop(p2);
         drop(held);
 
-        // Case 2: w_large(8 B) and w_small(4 B) wait; 8 B freed wakes w_large, fast-path steals
-        // 2 B so w_large cannot fit (6 B free) and passes wakeup to w_small(4 B).
         let mut full = admission.try_acquire(16).expect("full");
         let mut w_large = Box::pin(admission.acquire(8));
         let mut w_small = Box::pin(admission.acquire(4));
