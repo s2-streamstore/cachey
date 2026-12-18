@@ -66,16 +66,11 @@ struct WaiterEntry {
 struct BudgetState {
     reserved_bytes: u64,
     waiting_bytes: u64,
-    follower_waiters: usize,
     next_waiter_id: u64,
     waiters: VecDeque<WaiterEntry>,
 }
 
 impl BudgetState {
-    fn total_waiting(&self) -> usize {
-        self.waiters.len() + self.follower_waiters
-    }
-
     fn free_bytes(&self, max_bytes: u64) -> u64 {
         max_bytes.saturating_sub(self.reserved_bytes)
     }
@@ -137,24 +132,10 @@ impl Drop for BudgetWaitGuard<'_> {
             state.remove_waiter(self.id, self.bytes);
             self.admission
                 .waiting_count
-                .store(state.total_waiting(), Ordering::Release);
+                .store(state.waiters.len(), Ordering::Release);
             state.collect_wakeups(self.admission.max_bytes, None)
         };
         wake_all(wakeups);
-    }
-}
-
-pub(crate) struct FollowerWaitGuard<'a> {
-    admission: &'a ResponseAdmission,
-}
-
-impl Drop for FollowerWaitGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self.admission.state.lock();
-        state.follower_waiters -= 1;
-        self.admission
-            .waiting_count
-            .store(state.total_waiting(), Ordering::Release);
     }
 }
 
@@ -228,19 +209,6 @@ impl ResponseAdmission {
         Some(self.new_permit(bytes))
     }
 
-    pub(crate) fn enter_follower_wait(&self) -> Result<FollowerWaitGuard<'_>, ServiceError> {
-        let mut state = self.state.lock();
-        if state.total_waiting() >= MAX_WAITING_REQUESTS {
-            return Err(ServiceError::ResponseOverloaded);
-        }
-        state.follower_waiters += 1;
-        self.waiting_count
-            .store(state.total_waiting(), Ordering::Release);
-        drop(state);
-        super::metrics::response_memory_wait();
-        Ok(FollowerWaitGuard { admission: self })
-    }
-
     pub(crate) fn deadline(&self) -> Result<Instant, ServiceError> {
         Instant::now()
             .checked_add(self.admission_timeout)
@@ -270,7 +238,7 @@ impl ResponseAdmission {
                 return Ok(self.new_permit(bytes));
             }
             if Instant::now() >= deadline
-                || state.total_waiting() >= MAX_WAITING_REQUESTS
+                || state.waiters.len() >= MAX_WAITING_REQUESTS
                 || state.waiting_bytes.saturating_add(bytes) > self.max_bytes
             {
                 return Err(ServiceError::ResponseOverloaded);
@@ -285,7 +253,7 @@ impl ResponseAdmission {
                 notify: Arc::clone(&notify),
             });
             self.waiting_count
-                .store(state.total_waiting(), Ordering::Release);
+                .store(state.waiters.len(), Ordering::Release);
             (id, notify)
         };
         super::metrics::response_memory_wait();
@@ -309,7 +277,7 @@ impl ResponseAdmission {
                     self.reserved_bytes
                         .store(state.reserved_bytes, Ordering::Release);
                     self.waiting_count
-                        .store(state.total_waiting(), Ordering::Release);
+                        .store(state.waiters.len(), Ordering::Release);
                     guard.active = false;
                     return Ok(self.new_permit(bytes));
                 }
@@ -456,40 +424,10 @@ where
 struct SharedLeaseState {
     lease: Weak<ResponsePermit>,
     waiters: Option<Arc<Notify>>,
-    leader_waiting: bool,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct SharedLeaseSlot(Mutex<SharedLeaseState>);
-
-#[derive(Debug)]
-pub(crate) struct SlotLeaderGuard {
-    slot: Arc<SharedLeaseSlot>,
-    notify: Arc<Notify>,
-}
-
-impl Drop for SlotLeaderGuard {
-    fn drop(&mut self) {
-        let mut state = self.slot.0.lock();
-        state.leader_waiting = false;
-        drop(state);
-        self.notify.notify_waiters();
-    }
-}
-
-pub(crate) enum SlotWaitRole {
-    Leader {
-        guard: SlotLeaderGuard,
-        notify: Arc<Notify>,
-    },
-    Follower(Arc<Notify>),
-}
-
-pub(crate) enum FollowerCheck {
-    Lease(ResponseLease),
-    LeaderActive,
-    LeaderGone,
-}
 
 impl SharedLeaseSlot {
     pub(crate) fn existing(&self) -> Option<ResponseLease> {
@@ -499,53 +437,6 @@ impl SharedLeaseSlot {
     pub(crate) fn waiter_notify(&self) -> Arc<Notify> {
         let mut state = self.0.lock();
         Arc::clone(state.waiters.get_or_insert_with(|| Arc::new(Notify::new())))
-    }
-
-    fn claim_role(self: &Arc<Self>, state: &mut SharedLeaseState) -> SlotWaitRole {
-        let notify = Arc::clone(state.waiters.get_or_insert_with(|| Arc::new(Notify::new())));
-        if state.leader_waiting {
-            SlotWaitRole::Follower(notify)
-        } else {
-            state.leader_waiting = true;
-            SlotWaitRole::Leader {
-                guard: SlotLeaderGuard {
-                    slot: Arc::clone(self),
-                    notify: Arc::clone(&notify),
-                },
-                notify,
-            }
-        }
-    }
-
-    /// Elects a single waiter per entry to queue in global admission; siblings follow via `Notify`.
-    pub(crate) fn claim_waiter(self: &Arc<Self>) -> Result<ResponseLease, SlotWaitRole> {
-        let mut state = self.0.lock();
-        if let Some(existing) = state.lease.upgrade() {
-            return Ok(existing);
-        }
-        Err(self.claim_role(&mut state))
-    }
-
-    /// Elects a single waiter without reusing a lease from an already-evicted entry.
-    pub(crate) fn claim_evicted_waiter(self: &Arc<Self>) -> SlotWaitRole {
-        let mut state = self.0.lock();
-        self.claim_role(&mut state)
-    }
-
-    pub(crate) fn is_leader_waiting(&self) -> bool {
-        self.0.lock().leader_waiting
-    }
-
-    /// Checks after `notified.enable()` so a follower never sleeps past a leader's attach or drop.
-    pub(crate) fn check_follower(&self) -> FollowerCheck {
-        let state = self.0.lock();
-        if let Some(existing) = state.lease.upgrade() {
-            FollowerCheck::Lease(existing)
-        } else if state.leader_waiting {
-            FollowerCheck::LeaderActive
-        } else {
-            FollowerCheck::LeaderGone
-        }
     }
 
     /// Returns an existing lease or atomically acquires and attaches a new one under the slot lock.
@@ -843,32 +734,5 @@ mod tests {
         drop(p_large);
         assert_eq!(admission.reserved_bytes(), 0);
         assert_eq!(admission.waiting(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn response_admission_follower_waiters_count_toward_request_cap_and_gauge() {
-        let admission = admission(16, Duration::from_millis(200));
-        let held = admission.try_acquire(16).expect("held");
-
-        let mut leader = Box::pin(admission.acquire(16));
-        assert!(futures::poll!(leader.as_mut()).is_pending());
-        assert_eq!(admission.waiting(), 1);
-
-        let mut followers = Vec::with_capacity(super::MAX_WAITING_REQUESTS - 1);
-        for _ in 0..(super::MAX_WAITING_REQUESTS - 1) {
-            followers.push(admission.enter_follower_wait().expect("follower slot"));
-        }
-        assert_eq!(admission.waiting(), super::MAX_WAITING_REQUESTS);
-        assert!(matches!(
-            admission.enter_follower_wait(),
-            Err(ServiceError::ResponseOverloaded)
-        ));
-
-        drop(followers);
-        assert_eq!(admission.waiting(), 1);
-        drop(leader);
-        drop(held);
-        assert_eq!(admission.waiting(), 0);
-        assert_eq!(admission.reserved_bytes(), 0);
     }
 }
