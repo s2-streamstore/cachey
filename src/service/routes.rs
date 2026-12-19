@@ -512,6 +512,8 @@ pub async fn metrics(
 pub struct StatusBody {
     pub egress_throughput_10s_bps: f64,
     pub ingress_throughput_10s_bps: f64,
+    pub response_memory_bytes: u64,
+    pub response_memory_limit_bytes: u64,
 }
 
 pub async fn stats(State(service): State<CacheyService>) -> impl IntoResponse {
@@ -519,6 +521,8 @@ pub async fn stats(State(service): State<CacheyService>) -> impl IntoResponse {
     Json(StatusBody {
         egress_throughput_10s_bps: service.egress_throughput_bps(LOOKBACK),
         ingress_throughput_10s_bps: service.ingress_throughput_bps(LOOKBACK),
+        response_memory_bytes: service.response_admission.reserved_bytes(),
+        response_memory_limit_bytes: service.response_admission.max_bytes(),
     })
 }
 

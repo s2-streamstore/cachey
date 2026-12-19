@@ -314,6 +314,22 @@ async fn wait_for_entry_access(kind: &str, expected: u64) {
     }
 }
 
+async fn fetch_stats_json(addr: SocketAddr) -> serde_json::Value {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/stats"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
     let seg_size = 8 * 1024 * 1024usize;
@@ -383,6 +399,10 @@ async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
         );
     }
 
+    let stats = fetch_stats_json(addr).await;
+    assert_eq!(stats["response_memory_bytes"], PAGE_SIZE);
+    assert_eq!(stats["response_memory_limit_bytes"], PAGE_SIZE);
+
     let head = client
         .send_request(make_req(http::Method::HEAD, "seg-2"))
         .await
@@ -395,6 +415,10 @@ async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
     assert_eq!(b0, objects[0].1);
     assert_eq!(b1, objects[1].1);
     wait_for_reserved_bytes(&service, 0).await;
+
+    let stats = fetch_stats_json(addr).await;
+    assert_eq!(stats["response_memory_bytes"], 0);
+    assert_eq!(stats["response_memory_limit_bytes"], PAGE_SIZE);
 
     for idx in [2usize, 3] {
         let resp = client

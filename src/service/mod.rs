@@ -1023,13 +1023,20 @@ async fn fetch_single_reserved(
 
     let cached = entry.value();
     let slice = validate_entry_slice(lookup, &cached.value)?;
-    if permit.reserved_bytes() < exact_needed_bytes(&slice, cached.value.data.len()) {
-        return Err(ServiceError::ResponseOverloaded);
-    }
-    let data = bind_with_permit(cached, &slice, permit);
-    if !should_copy_slice(slice.len(), cached.value.data.len()) {
+    let entry_len = cached.value.data.len();
+    let data = if permit.reserved_bytes() >= exact_needed_bytes(&slice, entry_len) {
+        let data = bind_with_permit(cached, &slice, permit);
+        if !should_copy_slice(slice.len(), entry_len) {
+            prior_notify.notify_waiters();
+        }
+        data
+    } else if let Some(data) = try_bind_existing_lease(cached, &slice) {
+        drop(permit);
         prior_notify.notify_waiters();
-    }
+        data
+    } else {
+        return Err(ServiceError::ResponseOverloaded);
+    };
     Ok(build_chunk(&cached.value, data, slice.range, cached_at))
 }
 

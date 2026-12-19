@@ -117,7 +117,7 @@ C0-Status: 1048576-16777215; us-west-videos; 1704067200
 
 ### Monitoring
 
-`GET /stats` returns throughput stats as JSON for load balancing and health checking.
+`GET /stats` returns throughput and response-memory stats as JSON for load balancing and health checking.
 
 `GET /metrics` returns a more comprehensive set of metrics in Prometheus text format.
 

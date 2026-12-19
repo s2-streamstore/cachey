@@ -30,7 +30,7 @@ impl Default for ResponseLimits {
     fn default() -> Self {
         Self {
             max_inflight_bytes: 1024 * 1024 * 1024,
-            admission_timeout: Duration::from_secs(5),
+            admission_timeout: Duration::from_secs(1),
         }
     }
 }
@@ -91,10 +91,10 @@ impl BudgetState {
     }
 
     fn collect_wakeups(&self, max_bytes: u64, exclude_id: Option<u64>) -> Vec<Arc<Notify>> {
-        if self.waiters.is_empty() {
+        let mut remaining = self.free_bytes(max_bytes);
+        if remaining == 0 || self.waiters.is_empty() {
             return Vec::new();
         }
-        let mut remaining = self.free_bytes(max_bytes);
         let mut wakeups = Vec::new();
         for waiter in &self.waiters {
             if Some(waiter.id) == exclude_id {
@@ -103,6 +103,9 @@ impl BudgetState {
             if waiter.bytes <= remaining {
                 remaining -= waiter.bytes;
                 wakeups.push(Arc::clone(&waiter.notify));
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         wakeups
