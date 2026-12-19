@@ -56,7 +56,18 @@ pub struct DiskCacheConfig {
     pub iouring: bool,
 }
 
+/// Builds a hybrid cache. Without a disk cache, cache fills run on the Tokio runtime active
+/// when constructed.
 pub async fn build_cache(config: CacheConfig) -> foyer::Result<HybridCache<CacheKey, CacheValue>> {
+    build_hybrid_cache(config).await
+}
+
+pub(crate) async fn build_hybrid_cache<V>(
+    config: CacheConfig,
+) -> foyer::Result<HybridCache<CacheKey, V>>
+where
+    V: foyer::StorageValue,
+{
     let mut builder = HybridCacheBuilder::new().with_policy(HybridCachePolicy::WriteOnEviction);
 
     if let Some(registry) = config.metrics_registry {
@@ -65,11 +76,11 @@ pub async fn build_cache(config: CacheConfig) -> foyer::Result<HybridCache<Cache
 
     let mut builder = builder
         .memory(config.memory_size.as_u64() as usize)
-        .with_weighter(|key: &CacheKey, value: &CacheValue| {
-            key.estimated_size() + value.estimated_size()
-        })
-        .storage()
-        .with_spawner(
+        .with_weighter(|key: &CacheKey, value: &V| key.estimated_size() + value.estimated_size())
+        .storage();
+
+    if let Some(disk_config) = config.disk_cache {
+        builder = builder.with_spawner(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name_fn(|| {
                     static TID: AtomicUsize = AtomicUsize::new(0);
@@ -80,8 +91,6 @@ pub async fn build_cache(config: CacheConfig) -> foyer::Result<HybridCache<Cache
                 .build()?
                 .into(),
         );
-
-    if let Some(disk_config) = config.disk_cache {
         // TODO: throttling knobs?
         let device = match disk_config.kind {
             DiskCacheKind::BlockFile => {

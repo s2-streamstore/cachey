@@ -19,13 +19,21 @@ mod backend;
 use backend::ErasedBackend;
 pub use backend::RegisteredBackend;
 mod metrics;
+mod response_memory;
+#[cfg(test)]
+mod response_memory_tests;
 mod throughput;
 pub use metrics::EntryRequestType;
+pub use response_memory::ResponseLimits;
+use response_memory::{
+    ResponseAdmission, ResponsePermit, SharedLeaseSlot, StreamBudget, StreamChunkPermit,
+    wrap_guarded, wrap_shared_bytes,
+};
 pub use throughput::SlidingThroughput;
 mod routes;
 
 use crate::{
-    cache::{CacheConfig, CacheKey, CacheValue, build_cache},
+    cache::{CacheConfig, CacheKey, CacheValue, build_hybrid_cache},
     object_store::{
         DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, PreparedRead,
     },
@@ -56,11 +64,117 @@ fn page_byterange(page_id: PageId) -> Range<u64> {
     start..start + PAGE_SIZE
 }
 
-fn slice_entry_data(
+/// Small sub-range slices copied away from a much larger page so slow responses do not pin
+/// evicted full-page buffers.
+const SMALL_SLICE_COPY_LIMIT: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct CachedEntry {
+    value: CacheValue,
+    egress_lease: SharedLeaseSlot,
+}
+
+impl CachedEntry {
+    fn new(value: CacheValue) -> Self {
+        Self {
+            value,
+            egress_lease: SharedLeaseSlot::default(),
+        }
+    }
+}
+
+impl foyer::Code for CachedEntry {
+    fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
+        self.value.encode(writer)
+    }
+
+    fn decode(reader: &mut impl std::io::Read) -> foyer::Result<Self>
+    where
+        Self: Sized,
+    {
+        CacheValue::decode(reader).map(Self::new)
+    }
+
+    fn estimated_size(&self) -> usize {
+        self.value.estimated_size()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EntryLookup<'a> {
+    key: &'a CacheKey,
+    byterange: &'a Range<u64>,
+    object_size: Option<u64>,
+}
+
+struct ValidatedSlice {
+    range: Range<u64>,
+    start_offset: usize,
+    end_offset: usize,
+}
+
+impl ValidatedSlice {
+    fn len(&self) -> usize {
+        self.end_offset - self.start_offset
+    }
+
+    fn slice_from(&self, data: &Bytes) -> Bytes {
+        data.slice(self.start_offset..self.end_offset)
+    }
+
+    fn copy_from(&self, data: &Bytes) -> Vec<u8> {
+        data[self.start_offset..self.end_offset].to_vec()
+    }
+}
+
+fn page_budget_bytes(
+    page_range: &Range<u64>,
+    byterange: &Range<u64>,
+    object_size: Option<u64>,
+) -> u64 {
+    let expected_entry = expected_entry_bytes(page_range, object_size);
+    let request_end = byterange.end.min(object_size.unwrap_or(u64::MAX));
+    let slice_start = byterange.start.max(page_range.start);
+    let slice_end = request_end.min(page_range.end);
+    let max_slice = slice_end.saturating_sub(slice_start);
+    if max_slice <= SMALL_SLICE_COPY_LIMIT as u64 {
+        if object_size.is_some() && max_slice.saturating_mul(2) < expected_entry {
+            max_slice
+        } else {
+            expected_entry.min(max_slice.saturating_mul(2))
+        }
+    } else {
+        expected_entry
+    }
+}
+
+fn multi_page_budget_bytes(
+    pages: &RangeInclusive<PageId>,
+    byterange: &Range<u64>,
+    object_size: Option<u64>,
+) -> u64 {
+    if pages.len() >= 3 {
+        return PAGE_SIZE;
+    }
+    let first = page_budget_bytes(&page_byterange(*pages.start()), byterange, object_size);
+    let last = page_budget_bytes(&page_byterange(*pages.end()), byterange, object_size);
+    first.max(last)
+}
+
+fn expected_entry_bytes(entry_range: &Range<u64>, object_size: Option<u64>) -> u64 {
+    let end = entry_range.end.min(object_size.unwrap_or(u64::MAX));
+    end.saturating_sub(entry_range.start)
+}
+
+fn should_copy_slice(slice_len: usize, entry_len: usize) -> bool {
+    slice_len <= SMALL_SLICE_COPY_LIMIT && slice_len * 2 < entry_len
+}
+
+fn entry_slice_range(
     entry_start: u64,
     byterange: &Range<u64>,
     value: &CacheValue,
-) -> Result<(Bytes, Range<u64>), ServiceError> {
+) -> Result<Range<u64>, ServiceError> {
     let range =
         byterange.start.max(entry_start)..byterange.end.min(entry_start + value.data.len() as u64);
     if range.is_empty() {
@@ -69,16 +183,42 @@ fn slice_entry_data(
             object_size: Some(value.object_size),
         }));
     }
-    let start_offset = (range.start - entry_start) as usize;
-    let end_offset = (range.end - entry_start) as usize;
-    let data = value.data.slice(start_offset..end_offset);
-    Ok((data, range))
+    Ok(range)
+}
+
+fn check_object_size(expected_size: Option<u64>, actual_size: u64) -> Result<(), ServiceError> {
+    if let Some(prev) = expected_size
+        && actual_size != prev
+    {
+        return Err(ServiceError::ObjectSizeInconsistency {
+            prev,
+            new: actual_size,
+        });
+    }
+    Ok(())
+}
+
+fn validate_entry_slice(
+    lookup: EntryLookup<'_>,
+    value: &CacheValue,
+) -> Result<ValidatedSlice, ServiceError> {
+    // A range past the object's end is unsatisfiable whatever size was expected.
+    let range = entry_slice_range(lookup.key.range.start, lookup.byterange, value)?;
+    // Validate an explicit C0-Object-Size before attaching a shared lease so an understated
+    // hint can never attach an undersized permit to a larger entry.
+    check_object_size(lookup.object_size, value.object_size)?;
+    Ok(ValidatedSlice {
+        start_offset: (range.start - lookup.key.range.start) as usize,
+        end_offset: (range.end - lookup.key.range.start) as usize,
+        range,
+    })
 }
 
 #[derive(Debug)]
 pub struct ServiceConfig {
     pub cache: CacheConfig,
     pub download_limits: DownloadLimits,
+    pub response_limits: ResponseLimits,
     /// All storage clients. Without a client named `s3`, every request must specify `C0-Backend`.
     pub backends: Vec<RegisteredBackend>,
 }
@@ -105,6 +245,8 @@ pub enum ServiceError {
     Download(#[from] DownloadError),
     #[error("Object size {new} is inconsistent with {prev}")]
     ObjectSizeInconsistency { prev: u64, new: u64 },
+    #[error("Response memory admission overloaded")]
+    ResponseOverloaded,
 }
 
 /// A read of a byte range of one object.
@@ -145,6 +287,7 @@ struct BackendClient {
 
 struct Backends {
     clients: Vec<Arc<BackendClient>>,
+    download_resources: Arc<DownloadResources>,
     metrics: Vec<prometheus::Registry>,
 }
 
@@ -156,8 +299,9 @@ impl Backends {
 
 #[derive(Clone)]
 pub struct CacheyService {
-    cache: foyer::HybridCache<CacheKey, CacheValue>,
+    cache: foyer::HybridCache<CacheKey, CachedEntry>,
     backends: Arc<Backends>,
+    response_admission: Arc<ResponseAdmission>,
     ingress_throughput: Arc<Mutex<SlidingThroughput>>,
     egress_throughput: Arc<Mutex<SlidingThroughput>>,
     server_handle: axum_server::Handle<SocketAddr>,
@@ -169,20 +313,27 @@ pub(crate) struct SingleEntryFetch {
 }
 
 impl SingleEntryFetch {
-    pub(crate) async fn execute(self, service: CacheyService) -> Result<Chunk, ServiceError> {
+    pub(crate) async fn execute(
+        self,
+        service: CacheyService,
+        reserve_response: bool,
+    ) -> Result<Chunk, ServiceError> {
         let Self {
             executor,
             entry_range,
         } = self;
-        let cache_key = executor.cache_key(entry_range.clone());
-        let byterange = executor.request.byterange.clone();
-        let mut expected_size = executor.request.object_size;
-        let (entry_start, value) =
-            fetch_cached_entry(&service.cache, cache_key, move || async move {
-                executor.download_entry(&entry_range).await
-            })
-            .await?;
-        chunk_from_entry(entry_start, &byterange, &mut expected_size, value)
+        let cache_key = executor.cache_key(entry_range);
+        let executor = Arc::new(executor);
+        if reserve_response {
+            fetch_single_reserved(&service, executor, cache_key).await
+        } else {
+            let lookup = EntryLookup {
+                key: &cache_key,
+                byterange: &executor.request.byterange,
+                object_size: executor.request.object_size,
+            };
+            fetch_unreserved(&service.cache, lookup, &executor).await
+        }
     }
 }
 
@@ -192,22 +343,54 @@ pub(crate) struct MultiPageFetch {
 }
 
 impl MultiPageFetch {
-    pub(crate) fn stream(
+    pub(crate) async fn start(
         self,
         service: CacheyService,
         concurrency: NonZeroUsize,
+        reserve_response: bool,
+    ) -> Result<impl Stream<Item = Result<Chunk, ServiceError>>, ServiceError> {
+        let stream_budget = if reserve_response {
+            let budget_bytes = multi_page_budget_bytes(
+                &self.pages,
+                &self.executor.request.byterange,
+                self.executor.request.object_size,
+            );
+            Some(
+                service
+                    .response_admission
+                    .acquire_stream_budget(budget_bytes)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        Ok(self.stream(service, concurrency, stream_budget))
+    }
+
+    fn stream(
+        self,
+        service: CacheyService,
+        concurrency: NonZeroUsize,
+        stream_budget: Option<Arc<StreamBudget>>,
     ) -> impl Stream<Item = Result<Chunk, ServiceError>> {
         let Self { executor, pages } = self;
-        let byterange = executor.request.byterange.clone();
         let mut expected_size = executor.request.object_size;
         let executor = Arc::new(executor);
 
+        // `StreamBudget` relies on `Buffered` polling pages in push order so page N claims
+        // `local_slot` before page N+1 runs.
         futures::stream::iter(pages.map(page_byterange))
-            .map(move |range| executor.clone().execute(range, service.cache.clone()))
+            .map(move |range| {
+                executor
+                    .clone()
+                    .execute(range, service.cache.clone(), stream_budget.clone())
+            })
             .buffered(concurrency.get())
             .map(move |result| {
-                let (entry_start, value) = result?;
-                chunk_from_entry(entry_start, &byterange, &mut expected_size, value)
+                let chunk = result?;
+                check_object_size(expected_size, chunk.object_size)?;
+                expected_size.get_or_insert(chunk.object_size);
+                Ok(chunk)
             })
     }
 }
@@ -285,6 +468,8 @@ impl FetchPlan {
 }
 
 impl CacheyService {
+    /// Builds a cache service. Without a disk cache, cache fills run on the Tokio runtime active
+    /// when constructed.
     pub async fn new(
         config: ServiceConfig,
         server_handle: axum_server::Handle<SocketAddr>,
@@ -293,6 +478,7 @@ impl CacheyService {
             config.download_limits.max_inflight_bytes >= PAGE_SIZE,
             "download memory must hold at least one cache page ({PAGE_SIZE} bytes)"
         );
+        config.response_limits.validate()?;
         eyre::ensure!(
             !config.backends.is_empty(),
             "At least one backend is required"
@@ -300,9 +486,11 @@ impl CacheyService {
         let ingress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let egress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let resources = DownloadResources::new(config.download_limits, ingress_throughput.clone())?;
+        let response_admission = ResponseAdmission::new(config.response_limits);
         let replica_registry = prometheus::Registry::new();
         let mut backends = Backends {
             clients: Vec::with_capacity(config.backends.len()),
+            download_resources: Arc::clone(&resources),
             metrics: vec![replica_registry.clone()],
         };
         for registration in config.backends {
@@ -332,10 +520,11 @@ impl CacheyService {
                 backends.metrics.push(registry);
             }
         }
-        let cache = build_cache(config.cache).await?;
+        let cache = build_hybrid_cache(config.cache).await?;
         Ok(Self {
             cache,
             backends: Arc::new(backends),
+            response_admission,
             ingress_throughput,
             egress_throughput,
             server_handle,
@@ -369,6 +558,14 @@ impl CacheyService {
         }
 
         metrics::set_connection_count(self.server_handle.connection_count());
+        let (download_reserved, download_limit) =
+            self.backends.download_resources.download_memory();
+        metrics::observe_download_memory(download_reserved, download_limit);
+        metrics::observe_response_memory(
+            self.response_admission.reserved_bytes(),
+            self.response_admission.max_bytes(),
+            self.response_admission.waiting(),
+        );
         metrics::gather(&self.backends.metrics)
     }
 
@@ -399,10 +596,10 @@ impl CacheyService {
             Err(err) => Either::Left(Either::Left(futures::stream::once(std::future::ready(
                 Err(err),
             )))),
-            Ok(FetchPlan::Single(single)) => {
-                Either::Left(Either::Right(futures::stream::once(single.execute(self))))
-            }
-            Ok(FetchPlan::Multi(multi)) => Either::Right(multi.stream(self, concurrency)),
+            Ok(FetchPlan::Single(single)) => Either::Left(Either::Right(futures::stream::once(
+                single.execute(self, false),
+            ))),
+            Ok(FetchPlan::Multi(multi)) => Either::Right(multi.stream(self, concurrency, None)),
         }
     }
 
@@ -426,29 +623,110 @@ impl CacheyService {
     }
 }
 
-fn chunk_from_entry(
-    entry_start: u64,
-    byterange: &Range<u64>,
-    expected_size: &mut Option<u64>,
-    value: CacheValue,
-) -> Result<Chunk, ServiceError> {
-    // A range past the object's end is unsatisfiable whatever size was expected.
-    let (data, range) = slice_entry_data(entry_start, byterange, &value)?;
-    let expected_size = *expected_size.get_or_insert(value.object_size);
-    if value.object_size != expected_size {
-        return Err(ServiceError::ObjectSizeInconsistency {
-            new: value.object_size,
-            prev: expected_size,
-        });
+fn record_entry_success(
+    kind: &ObjectKind,
+    source: Source,
+    coalesced: bool,
+    cached_at: u32,
+) -> Option<NonZeroU32> {
+    metrics::entry_request_count(kind, EntryRequestType::Success);
+    match source {
+        Source::Memory => {
+            metrics::entry_request_count(kind, EntryRequestType::CacheHit);
+            metrics::entry_request_count(kind, EntryRequestType::CacheHitMemory);
+            NonZeroU32::new(cached_at)
+        }
+        Source::Disk => {
+            metrics::entry_request_count(kind, EntryRequestType::CacheHit);
+            metrics::entry_request_count(kind, EntryRequestType::CacheHitDisk);
+            NonZeroU32::new(cached_at)
+        }
+        Source::Outer => {
+            if coalesced {
+                metrics::entry_request_count(kind, EntryRequestType::Coalesced);
+            }
+            None
+        }
     }
-    Ok(Chunk {
-        replica: value.replica,
+}
+
+fn record_memory_hit_metrics(kind: &ObjectKind, cached_at: u32) -> Option<NonZeroU32> {
+    metrics::entry_request_count(kind, EntryRequestType::Access);
+    record_entry_success(kind, Source::Memory, false, cached_at)
+}
+
+fn build_chunk(
+    value: &CacheValue,
+    data: Bytes,
+    range: Range<u64>,
+    cached_at: Option<NonZeroU32>,
+) -> Chunk {
+    Chunk {
+        replica: value.replica.clone(),
         mtime: value.mtime,
         data,
         range,
         object_size: value.object_size,
-        cached_at: NonZeroU32::new(value.cached_at),
-    })
+        cached_at,
+    }
+}
+
+fn bind_with_permit(
+    cached: &CachedEntry,
+    slice: &ValidatedSlice,
+    mut permit: ResponsePermit,
+) -> Bytes {
+    let entry_len = cached.value.data.len();
+    if should_copy_slice(slice.len(), entry_len) {
+        debug_assert!(
+            permit.reserved_bytes() >= slice.len() as u64,
+            "response permit ({}) smaller than copied slice ({})",
+            permit.reserved_bytes(),
+            slice.len()
+        );
+        permit.shrink_to(slice.len() as u64);
+        return permit.wrap_bytes(slice.copy_from(&cached.value.data));
+    }
+    let lease = cached.egress_lease.attach(permit, entry_len);
+    wrap_shared_bytes(lease, slice.slice_from(&cached.value.data))
+}
+
+fn exact_needed_bytes(slice: &ValidatedSlice, entry_len: usize) -> u64 {
+    if should_copy_slice(slice.len(), entry_len) {
+        slice.len() as u64
+    } else {
+        entry_len as u64
+    }
+}
+
+fn try_bind_existing_lease(cached: &CachedEntry, slice: &ValidatedSlice) -> Option<Bytes> {
+    let lease = cached.egress_lease.existing()?;
+    Some(wrap_shared_bytes(
+        lease,
+        slice.slice_from(&cached.value.data),
+    ))
+}
+
+fn try_bind_immediate(
+    cached: &CachedEntry,
+    slice: &ValidatedSlice,
+    admission: &Arc<ResponseAdmission>,
+) -> Option<Bytes> {
+    let entry_len = cached.value.data.len();
+    let slice_len = slice.len();
+    if should_copy_slice(slice_len, entry_len) {
+        if let Some(permit) = admission.try_acquire(slice_len as u64) {
+            return Some(permit.wrap_bytes(slice.copy_from(&cached.value.data)));
+        }
+        return try_bind_existing_lease(cached, slice);
+    }
+    let lease = cached
+        .egress_lease
+        .get_or_try_acquire(admission, entry_len)?;
+    Some(wrap_shared_bytes(
+        lease,
+        slice.slice_from(&cached.value.data),
+    ))
 }
 
 struct EntryGetExecutor {
@@ -464,8 +742,8 @@ impl EntryGetExecutor {
             request,
             read,
         } = self;
-        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
 
+        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
         let out = client
             .scheduler
             .download_prepared(
@@ -513,37 +791,45 @@ impl EntryGetExecutor {
     async fn execute(
         self: Arc<Self>,
         range: Range<u64>,
-        cache: foyer::HybridCache<CacheKey, CacheValue>,
-    ) -> Result<(u64, CacheValue), ServiceError> {
-        let cache_key = self.cache_key(range.clone());
-        fetch_cached_entry(&cache, cache_key, move || async move {
-            self.download_entry(&range).await
-        })
-        .await
+        cache: foyer::HybridCache<CacheKey, CachedEntry>,
+        stream_budget: Option<Arc<StreamBudget>>,
+    ) -> Result<Chunk, ServiceError> {
+        let cache_key = self.cache_key(range);
+        let lookup = EntryLookup {
+            key: &cache_key,
+            byterange: &self.request.byterange,
+            object_size: self.request.object_size,
+        };
+        if let Some(budget) = stream_budget {
+            fetch_stream_page_reserved(&cache, lookup, &budget, &self).await
+        } else {
+            fetch_unreserved(&cache, lookup, &self).await
+        }
     }
 }
 
-async fn fetch_cached_entry<F, Fut>(
-    cache: &foyer::HybridCache<CacheKey, CacheValue>,
-    cache_key: CacheKey,
-    download: F,
-) -> Result<(u64, CacheValue), ServiceError>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<CacheValue, ServiceError>> + Send + 'static,
-{
-    metrics::entry_request_count(&cache_key.kind, metrics::EntryRequestType::Access);
+async fn fetch_via_cache(
+    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    cache_key: &CacheKey,
+    executor: &Arc<EntryGetExecutor>,
+) -> Result<
+    (
+        foyer::HybridCacheEntry<CacheKey, CachedEntry>,
+        Option<NonZeroU32>,
+    ),
+    ServiceError,
+> {
+    metrics::entry_request_count(&cache_key.kind, EntryRequestType::Access);
 
     let fetched_by_current_request = Arc::new(AtomicBool::new(false));
     let entry = cache
-        .get_or_fetch(&cache_key, {
+        .get_or_fetch(cache_key, {
             let fetched_by_current_request = Arc::clone(&fetched_by_current_request);
-            move || {
-                let fut = download();
-                async move {
-                    fetched_by_current_request.store(true, Ordering::Relaxed);
-                    fut.await
-                }
+            let executor = Arc::clone(executor);
+            let range = cache_key.range.clone();
+            move || async move {
+                fetched_by_current_request.store(true, Ordering::Relaxed);
+                executor.download_entry(&range).await.map(CachedEntry::new)
             }
         })
         .await
@@ -552,27 +838,206 @@ where
                 .cloned()
                 .unwrap_or(ServiceError::Cache(err))
         })?;
-    let key = entry.key();
-    metrics::entry_request_count(&key.kind, metrics::EntryRequestType::Success);
 
-    let mut value = entry.value().clone();
-    match entry.source() {
-        Source::Memory => {
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHit);
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHitMemory);
-        }
-        Source::Disk => {
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHit);
-            metrics::entry_request_count(&key.kind, metrics::EntryRequestType::CacheHitDisk);
-        }
-        Source::Outer => {
-            value.cached_at = 0;
-            if !fetched_by_current_request.load(Ordering::Relaxed) {
-                metrics::entry_request_count(&key.kind, metrics::EntryRequestType::Coalesced);
+    let cached_at = record_entry_success(
+        &entry.key().kind,
+        entry.source(),
+        !fetched_by_current_request.load(Ordering::Relaxed),
+        entry.value().value.cached_at,
+    );
+    Ok((entry, cached_at))
+}
+
+async fn fetch_unreserved(
+    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    lookup: EntryLookup<'_>,
+    executor: &Arc<EntryGetExecutor>,
+) -> Result<Chunk, ServiceError> {
+    let (entry, cached_at) = fetch_via_cache(cache, lookup.key, executor).await?;
+    let cached = entry.value();
+    let slice = validate_entry_slice(lookup, &cached.value)?;
+    let data = slice.slice_from(&cached.value.data);
+    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
+}
+
+async fn fetch_stream_page_reserved(
+    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    lookup: EntryLookup<'_>,
+    stream_budget: &Arc<StreamBudget>,
+    executor: &Arc<EntryGetExecutor>,
+) -> Result<Chunk, ServiceError> {
+    // Speculative prefetches can retain a full backing page until polled, so reserve the full
+    // expected entry until `bind_with_permit` shrinks or attaches it.
+    let prefetch_bytes = expected_entry_bytes(&lookup.key.range, lookup.object_size);
+    let chunk_permit = stream_budget.acquire_chunk(prefetch_bytes).await;
+    let (entry, cached_at) = fetch_via_cache(cache, lookup.key, executor).await?;
+    let cached = entry.value();
+    let slice = validate_entry_slice(lookup, &cached.value)?;
+    let data = match chunk_permit {
+        StreamChunkPermit::Global(permit) => bind_with_permit(cached, &slice, permit),
+        StreamChunkPermit::StreamSlot(slot) => {
+            if should_copy_slice(slice.len(), cached.value.data.len()) {
+                wrap_guarded(slice.copy_from(&cached.value.data), slot)
+            } else if let Some(data) = try_bind_existing_lease(cached, &slice) {
+                drop(slot);
+                data
+            } else {
+                wrap_guarded(slice.slice_from(&cached.value.data), slot)
             }
         }
+    };
+    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
+}
+
+#[derive(Clone, Copy)]
+enum EntryMetricState {
+    UnrecordedMemoryHit,
+    Recorded(Option<NonZeroU32>),
+}
+
+impl EntryMetricState {
+    fn resolve(self, kind: &ObjectKind, cached_at: u32) -> Option<NonZeroU32> {
+        match self {
+            Self::UnrecordedMemoryHit => record_memory_hit_metrics(kind, cached_at),
+            Self::Recorded(cached_at) => cached_at,
+        }
     }
-    Ok((cache_key.range.start, value))
+}
+
+enum WaitForEntry {
+    Shared(Chunk),
+    Permit(ResponsePermit, Arc<tokio::sync::Notify>),
+}
+
+async fn wait_for_permit_or_lease(
+    service: &CacheyService,
+    lookup: EntryLookup<'_>,
+    mut entry: foyer::HybridCacheEntry<CacheKey, CachedEntry>,
+    mut slice: ValidatedSlice,
+    metric_state: EntryMetricState,
+) -> Result<WaitForEntry, ServiceError> {
+    let admission = &service.response_admission;
+    let deadline = admission.deadline()?;
+
+    loop {
+        let cached = entry.value();
+        let entry_len = cached.value.data.len();
+        let needed_bytes = exact_needed_bytes(&slice, entry_len);
+        let lease_notify = cached.egress_lease.waiter_notify();
+
+        let acquired = {
+            let mut notified = std::pin::pin!(lease_notify.notified());
+            notified.as_mut().enable();
+            if let Some(lease) = cached.egress_lease.existing() {
+                let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+                let data = wrap_shared_bytes(lease, slice.slice_from(&cached.value.data));
+                return Ok(WaitForEntry::Shared(build_chunk(
+                    &cached.value,
+                    data,
+                    slice.range,
+                    cached_at,
+                )));
+            }
+
+            // Drop the entry before awaiting so an un-leased buffer is never pinned while waiting.
+            drop(entry);
+
+            tokio::select! {
+                biased;
+                () = &mut notified => None,
+                permit = admission.acquire_until(needed_bytes, deadline) => Some(permit?),
+            }
+        };
+        if let Some(permit) = acquired {
+            return Ok(WaitForEntry::Permit(permit, lease_notify));
+        }
+
+        let Some(next_entry) = service.cache.memory().get(lookup.key) else {
+            let permit = admission.acquire_until(needed_bytes, deadline).await?;
+            return Ok(WaitForEntry::Permit(permit, lease_notify));
+        };
+        let cached = next_entry.value();
+        let next_slice = validate_entry_slice(lookup, &cached.value)?;
+        if let Some(lease) = cached.egress_lease.existing() {
+            let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+            let data = wrap_shared_bytes(lease, next_slice.slice_from(&cached.value.data));
+            return Ok(WaitForEntry::Shared(build_chunk(
+                &cached.value,
+                data,
+                next_slice.range,
+                cached_at,
+            )));
+        }
+        entry = next_entry;
+        slice = next_slice;
+    }
+}
+
+async fn fetch_single_reserved(
+    service: &CacheyService,
+    executor: Arc<EntryGetExecutor>,
+    cache_key: CacheKey,
+) -> Result<Chunk, ServiceError> {
+    let admission = &service.response_admission;
+    let lookup = EntryLookup {
+        key: &cache_key,
+        byterange: &executor.request.byterange,
+        object_size: executor.request.object_size,
+    };
+    let gate_bytes = page_budget_bytes(&cache_key.range, lookup.byterange, lookup.object_size);
+
+    let (entry, metric_state) = if !admission.is_saturated(gate_bytes) {
+        let (entry, cached_at) = fetch_via_cache(&service.cache, &cache_key, &executor).await?;
+        (entry, EntryMetricState::Recorded(cached_at))
+    } else if let Some(entry) = service.cache.memory().get(&cache_key) {
+        (entry, EntryMetricState::UnrecordedMemoryHit)
+    } else {
+        return Err(ServiceError::ResponseOverloaded);
+    };
+
+    let cached = entry.value();
+    let slice = match validate_entry_slice(lookup, &cached.value) {
+        Ok(slice) => slice,
+        Err(err) => {
+            let _ = metric_state.resolve(&cache_key.kind, cached.value.cached_at);
+            return Err(err);
+        }
+    };
+    if let Some(data) = try_bind_immediate(cached, &slice, admission) {
+        let cached_at = metric_state.resolve(&cache_key.kind, cached.value.cached_at);
+        return Ok(build_chunk(&cached.value, data, slice.range, cached_at));
+    }
+
+    let (permit, prior_notify) =
+        match wait_for_permit_or_lease(service, lookup, entry, slice, metric_state).await? {
+            WaitForEntry::Shared(chunk) => return Ok(chunk),
+            WaitForEntry::Permit(permit, prior_notify) => (permit, prior_notify),
+        };
+
+    let (entry, cached_at) = if let Some(entry) = service.cache.memory().get(&cache_key) {
+        let cached_at = metric_state.resolve(&cache_key.kind, entry.value().value.cached_at);
+        (entry, cached_at)
+    } else {
+        fetch_via_cache(&service.cache, &cache_key, &executor).await?
+    };
+
+    let cached = entry.value();
+    let slice = validate_entry_slice(lookup, &cached.value)?;
+    let entry_len = cached.value.data.len();
+    let data = if permit.reserved_bytes() >= exact_needed_bytes(&slice, entry_len) {
+        let data = bind_with_permit(cached, &slice, permit);
+        if !should_copy_slice(slice.len(), entry_len) {
+            prior_notify.notify_waiters();
+        }
+        data
+    } else if let Some(data) = try_bind_existing_lease(cached, &slice) {
+        drop(permit);
+        prior_notify.notify_waiters();
+        data
+    } else {
+        return Err(ServiceError::ResponseOverloaded);
+    };
+    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
 }
 
 fn now() -> u32 {
@@ -607,8 +1072,8 @@ mod tests {
     use futures::TryStreamExt;
 
     use super::{
-        CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, RegisteredBackend, ServiceConfig,
-        ServiceError, metrics, pagerange,
+        CachedEntry, CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, RegisteredBackend,
+        ResponseLimits, ServiceConfig, ServiceError, metrics, pagerange,
     };
     use crate::{
         cache::{CacheConfig, CacheKey, CacheValue},
@@ -711,6 +1176,7 @@ mod tests {
                     metrics_registry: None,
                 },
                 download_limits: DownloadLimits::default(),
+                response_limits: ResponseLimits::default(),
             },
             axum_server::Handle::new(),
         )
@@ -769,6 +1235,7 @@ mod tests {
                         max_inflight_bytes,
                         ..DownloadLimits::default()
                     },
+                    response_limits: ResponseLimits::default(),
                 },
                 axum_server::Handle::new(),
             )
@@ -839,13 +1306,13 @@ mod tests {
                 object: object.clone(),
                 range: PAGE_SIZE..2 * PAGE_SIZE,
             },
-            CacheValue {
+            CachedEntry::new(CacheValue {
                 replica,
                 mtime: 0,
                 data: data.slice(PAGE_SIZE as usize..),
                 object_size: 3 * PAGE_SIZE,
                 cached_at: 1,
-            },
+            }),
         );
         let read = |range| {
             service.clone().get(
@@ -997,7 +1464,7 @@ mod tests {
             .await
             .expect("cache")
             .expect("exact entry");
-        assert_eq!(cached.value().data, data.slice(100..200));
+        assert_eq!(cached.value().value.data, data.slice(100..200));
 
         let chunks = read(100..200, None, false).await.expect("page read");
         assert_eq!(chunks[0].data, data.slice(100..200));
@@ -2080,6 +2547,7 @@ mod tests {
                     max_inflight_requests: 1,
                     ..DownloadLimits::default()
                 },
+                response_limits: ResponseLimits::default(),
             },
             axum_server::Handle::new(),
         )
@@ -2142,6 +2610,7 @@ mod tests {
                     hedge_budget_percent: 0,
                     ..DownloadLimits::default()
                 },
+                response_limits: ResponseLimits::default(),
             },
             axum_server::Handle::new(),
         )
@@ -2169,5 +2638,105 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{backend}");
         }
+    }
+
+    #[tokio::test]
+    async fn service_validates_response_limits() {
+        for (response_limits, expected) in [
+            (
+                ResponseLimits {
+                    max_inflight_bytes: PAGE_SIZE - 1,
+                    ..ResponseLimits::default()
+                },
+                "at least one cache page",
+            ),
+            (
+                ResponseLimits {
+                    admission_timeout: Duration::ZERO,
+                    ..ResponseLimits::default()
+                },
+                "must be positive",
+            ),
+            (
+                ResponseLimits {
+                    admission_timeout: Duration::MAX,
+                    ..ResponseLimits::default()
+                },
+                "exceeds the clock's supported range",
+            ),
+        ] {
+            let result = CacheyService::new(
+                ServiceConfig {
+                    backends: vec![RegisteredBackend::new("s3", TestBackend::default())],
+                    cache: CacheConfig {
+                        memory_size: ByteSize::mib(16),
+                        disk_cache: None,
+                        metrics_registry: None,
+                    },
+                    download_limits: DownloadLimits::default(),
+                    response_limits,
+                },
+                axum_server::Handle::new(),
+            )
+            .await;
+            assert!(
+                result.is_err_and(|error| error.to_string().contains(expected)),
+                "{response_limits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_copy_slice_respects_size_and_ratio_boundaries() {
+        use super::{SMALL_SLICE_COPY_LIMIT, should_copy_slice};
+
+        assert!(should_copy_slice(
+            SMALL_SLICE_COPY_LIMIT,
+            SMALL_SLICE_COPY_LIMIT * 2 + 1
+        ));
+        assert!(!should_copy_slice(
+            SMALL_SLICE_COPY_LIMIT,
+            SMALL_SLICE_COPY_LIMIT * 2
+        ));
+        assert!(!should_copy_slice(
+            SMALL_SLICE_COPY_LIMIT + 1,
+            PAGE_SIZE as usize
+        ));
+        assert!(!should_copy_slice(4096, 4096));
+        assert!(should_copy_slice(1, 3));
+        assert!(!should_copy_slice(1, 2));
+    }
+
+    #[test]
+    fn page_budget_and_multi_page_budget_bytes() {
+        use super::{SMALL_SLICE_COPY_LIMIT, multi_page_budget_bytes, page_budget_bytes};
+
+        let small = SMALL_SLICE_COPY_LIMIT as u64;
+        assert_eq!(
+            page_budget_bytes(&(0..PAGE_SIZE), &(0..small), Some(2 * PAGE_SIZE)),
+            small
+        );
+        assert_eq!(
+            page_budget_bytes(&(0..PAGE_SIZE), &(0..small), None),
+            small * 2
+        );
+        assert_eq!(
+            page_budget_bytes(&(0..PAGE_SIZE), &(0..small), Some(small * 2)),
+            small * 2
+        );
+        assert_eq!(
+            page_budget_bytes(&(0..PAGE_SIZE), &(0..small + 1), Some(2 * PAGE_SIZE)),
+            PAGE_SIZE
+        );
+        let cross = (PAGE_SIZE - 1024)..(PAGE_SIZE + 512);
+        assert_eq!(
+            multi_page_budget_bytes(&(0..=1), &cross, Some(2 * PAGE_SIZE)),
+            1024
+        );
+        assert_eq!(multi_page_budget_bytes(&(0..=1), &cross, None), 2048);
+        assert_eq!(
+            multi_page_budget_bytes(&(0..=2), &(0..3 * PAGE_SIZE), Some(3 * PAGE_SIZE)),
+            PAGE_SIZE
+        );
     }
 }

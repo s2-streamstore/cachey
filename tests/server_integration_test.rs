@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use bytesize::ByteSize;
 use cachey::{
     cache::CacheConfig,
-    service::{CacheyService, PAGE_SIZE, RegisteredBackend, ServiceConfig},
+    service::{CacheyService, PAGE_SIZE, RegisteredBackend, ResponseLimits, ServiceConfig},
 };
 use common::{RustfsTestContext, upload_test_object};
 use http_body_util::BodyExt;
@@ -25,6 +25,7 @@ async fn setup_test_server() -> TestContext {
             metrics_registry: Some(prometheus::Registry::new()),
         },
         download_limits: cachey::object_store::DownloadLimits::default(),
+        response_limits: ResponseLimits::default(),
     };
 
     let server_handle = axum_server::Handle::new();

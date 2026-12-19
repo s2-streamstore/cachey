@@ -117,7 +117,7 @@ C0-Status: 1048576-16777215; us-west-videos; 1704067200
 
 ### Monitoring
 
-`GET /stats` returns throughput stats as JSON for load balancing and health checking.
+`GET /stats` returns throughput and response-memory stats as JSON for load balancing and health checking.
 
 `GET /metrics` returns a more comprehensive set of metrics in Prometheus text format.
 
@@ -147,6 +147,8 @@ Options:
           Hedge allowance per successful download, as a percentage (0 disables early hedging) [default: 5]
       --max-download-memory <MAX_DOWNLOAD_MEMORY>
           Body memory reserved by active downloads, separate from the cache [default: 1GiB]
+      --max-response-memory <MAX_RESPONSE_MEMORY>
+          Body memory reserved by active HTTP responses, separate from the cache [default: same as --max-download-memory]
       --tls-self
           Use a self-signed certificate for TLS
       --tls-cert <TLS_CERT>

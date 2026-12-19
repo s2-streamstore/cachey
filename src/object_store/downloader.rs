@@ -501,6 +501,10 @@ impl DownloadResources {
         }))
     }
 
+    pub(crate) fn download_memory(&self) -> (u64, u64) {
+        (self.admission.reserved_bytes(), self.admission.max_bytes())
+    }
+
     /// Each registered client learns its own replica health and latency.
     pub(crate) fn scheduler(self: &Arc<Self>) -> DownloadScheduler {
         DownloadScheduler {
