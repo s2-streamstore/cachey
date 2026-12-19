@@ -4,7 +4,6 @@ all-features = true
 [advisories]
 ignore = [
     "RUSTSEC-2024-0436", # paste unmaintained
-    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is unmaintained; only the testcontainers dev-dependency uses it, and no testcontainers release drops it" },
 ]
 
 [licenses]
