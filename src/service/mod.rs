@@ -906,7 +906,7 @@ impl EntryMetricState {
 
 enum WaitForEntry {
     Shared(Chunk),
-    Permit(ResponsePermit),
+    Permit(ResponsePermit, Arc<tokio::sync::Notify>),
 }
 
 async fn wait_for_permit_or_lease(
@@ -925,33 +925,36 @@ async fn wait_for_permit_or_lease(
         let needed_bytes = exact_needed_bytes(&slice, entry_len);
         let lease_notify = cached.egress_lease.waiter_notify();
 
-        let mut notified = std::pin::pin!(lease_notify.notified());
-        notified.as_mut().enable();
-        if let Some(lease) = cached.egress_lease.existing() {
-            let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
-            let data = wrap_shared_bytes(lease, slice.slice_from(&cached.value.data));
-            return Ok(WaitForEntry::Shared(build_chunk(
-                &cached.value,
-                data,
-                slice.range,
-                cached_at,
-            )));
-        }
-
-        // Drop the entry before awaiting so an un-leased buffer is never pinned while waiting.
-        drop(entry);
-
-        tokio::select! {
-            biased;
-            () = &mut notified => {}
-            permit = admission.acquire_until(needed_bytes, deadline) => {
-                return Ok(WaitForEntry::Permit(permit?));
+        let acquired = {
+            let mut notified = std::pin::pin!(lease_notify.notified());
+            notified.as_mut().enable();
+            if let Some(lease) = cached.egress_lease.existing() {
+                let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
+                let data = wrap_shared_bytes(lease, slice.slice_from(&cached.value.data));
+                return Ok(WaitForEntry::Shared(build_chunk(
+                    &cached.value,
+                    data,
+                    slice.range,
+                    cached_at,
+                )));
             }
+
+            // Drop the entry before awaiting so an un-leased buffer is never pinned while waiting.
+            drop(entry);
+
+            tokio::select! {
+                biased;
+                () = &mut notified => None,
+                permit = admission.acquire_until(needed_bytes, deadline) => Some(permit?),
+            }
+        };
+        if let Some(permit) = acquired {
+            return Ok(WaitForEntry::Permit(permit, lease_notify));
         }
 
         let Some(next_entry) = service.cache.memory().get(lookup.key) else {
             let permit = admission.acquire_until(needed_bytes, deadline).await?;
-            return Ok(WaitForEntry::Permit(permit));
+            return Ok(WaitForEntry::Permit(permit, lease_notify));
         };
         let cached = next_entry.value();
         let next_slice = validate_entry_slice(lookup, &cached.value)?;
@@ -1005,11 +1008,11 @@ async fn fetch_single_reserved(
         return Ok(build_chunk(&cached.value, data, slice.range, cached_at));
     }
 
-    let permit = match wait_for_permit_or_lease(service, lookup, entry, slice, metric_state).await?
-    {
-        WaitForEntry::Shared(chunk) => return Ok(chunk),
-        WaitForEntry::Permit(permit) => permit,
-    };
+    let (permit, prior_notify) =
+        match wait_for_permit_or_lease(service, lookup, entry, slice, metric_state).await? {
+            WaitForEntry::Shared(chunk) => return Ok(chunk),
+            WaitForEntry::Permit(permit, prior_notify) => (permit, prior_notify),
+        };
 
     let (entry, cached_at) = if let Some(entry) = service.cache.memory().get(&cache_key) {
         let cached_at = metric_state.resolve(&cache_key.kind, entry.value().value.cached_at);
@@ -1024,6 +1027,9 @@ async fn fetch_single_reserved(
         return Err(ServiceError::ResponseOverloaded);
     }
     let data = bind_with_permit(cached, &slice, permit);
+    if !should_copy_slice(slice.len(), cached.value.data.len()) {
+        prior_notify.notify_waiters();
+    }
     Ok(build_chunk(&cached.value, data, slice.range, cached_at))
 }
 

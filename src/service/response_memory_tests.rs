@@ -1514,7 +1514,7 @@ async fn http2_queued_waiters_wake_when_sibling_attaches_shared_lease() {
             ("b1".to_owned(), full_page.clone()),
             ("hot".to_owned(), full_page.clone()),
         ],
-        ByteSize::mib(64),
+        ByteSize::gib(1),
         ResponseLimits {
             max_inflight_bytes: 2 * PAGE_SIZE,
             admission_timeout: Duration::from_secs(2),
@@ -1577,6 +1577,81 @@ async fn http2_queued_waiters_wake_when_sibling_attaches_shared_lease() {
     assert_eq!(service.response_admission.waiting(), 0);
     assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
     assert!(waits_metric() >= waits_before + 2);
+
+    for resp in [h1, h2] {
+        assert_eq!(
+            resp.into_body().collect().await.unwrap().to_bytes(),
+            full_page
+        );
+    }
+    drop(b1);
+    wait_for_reserved_bytes(&service, 0).await;
+
+    driver.abort();
+    server_handle.shutdown();
+}
+
+#[tokio::test]
+async fn http2_evicted_queued_waiters_wake_when_sibling_refetches_and_attaches_lease() {
+    let full_page = Bytes::from(vec![0x7c; PAGE_SIZE as usize]);
+    let (service, addr, server_handle, calls) = spawn_http2_map_service(
+        [
+            ("b0".to_owned(), full_page.clone()),
+            ("b1".to_owned(), full_page.clone()),
+            ("hot".to_owned(), full_page.clone()),
+        ],
+        ByteSize::gib(1),
+        ResponseLimits {
+            max_inflight_bytes: 2 * PAGE_SIZE,
+            admission_timeout: Duration::from_secs(2),
+        },
+    )
+    .await;
+    let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 256 * 1024).await;
+
+    let kind = "h2-evict-wake-sibling";
+    let end = PAGE_SIZE as usize - 1;
+    assert_eq!(
+        client
+            .send_request(h2_req(http::Method::HEAD, addr, kind, "hot", 0, end, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PARTIAL_CONTENT
+    );
+
+    let b0 = client
+        .send_request(h2_get_req(addr, kind, "b0", 0, end, None))
+        .await
+        .unwrap();
+    let b1 = client
+        .send_request(h2_get_req(addr, kind, "b1", 0, end, None))
+        .await
+        .unwrap();
+    assert_eq!(b0.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(b1.status(), StatusCode::PARTIAL_CONTENT);
+    wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
+
+    let (mut c1, mut c2) = (client.clone(), client);
+    let h1_fut = c1.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+    let h2_fut = c2.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
+    let (h1, h2, ()) = tokio::join!(h1_fut, h2_fut, async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while service.response_admission.waiting() < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        service.cache.memory().evict_all();
+        drop(b0);
+    });
+
+    let h1 = h1.unwrap();
+    let h2 = h2.unwrap();
+    assert_eq!(h1.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(h2.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(service.response_admission.waiting(), 0);
+    assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
 
     for resp in [h1, h2] {
         assert_eq!(
