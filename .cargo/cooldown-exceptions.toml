@@ -1,5 +1,0 @@
-[[exception]]
-crate = "tokio"
-version = "1.54.2"
-advisory = "https://github.com/tokio-rs/tokio/pull/8867"
-reason = "Prevents task leaks when a JoinHandle waker panics during wake or drop"
