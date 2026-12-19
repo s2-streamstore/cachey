@@ -153,7 +153,7 @@ The `cachey_replica_*` series identify each replica by its `backend` and `replic
 | `cachey_response_memory_limit_bytes` | Configured response memory limit in bytes (`--max-response-memory`) |
 | `cachey_response_memory_waiting` | Current number of requests waiting for response memory |
 | `cachey_response_memory_waits_total` | Number of times a request queued waiting for response memory |
-| `cachey_fetch_requests_total` | Fetch requests by `kind`, `method`, and `status` (including `failed:{init\|later}:overloaded` and `failed:{init\|later}:response_overloaded`) |
+| `cachey_fetch_requests_total` | Fetch requests by `kind`, `method`, and `status` (including `failed:{init\|later}:overloaded` and `failed:init:response_overloaded`) |
 
 - **Latency metrics** report the request model (`phase="request"`). The first-byte and body models provide the delays in `cachey_replica_hedge_delay_seconds`. Latency gauges appear once the model has measurements and cover sizes up to the largest retained sample. Latencies exclude transmission to the client.
 - **Prediction accuracy** compares each training observation with the fit active when it arrives. Well-calibrated models have about 50% of observations above the median and 1% above p99. Sizes beyond the model's reach and unfinished copies past headers are excluded.
