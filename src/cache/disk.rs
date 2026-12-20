@@ -886,7 +886,10 @@ fn remove_legacy_foyer_files(dir: &Path) {
         let is_legacy_foyer = name
             .to_str()
             .and_then(|s| s.strip_prefix(LEGACY_FOYER_FILE_PREFIX))
-            .is_some_and(|rest| rest.len() >= 8 && rest.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(|rest| {
+                rest.parse::<u32>()
+                    .is_ok_and(|id| format!("{id:08}") == rest)
+            })
             && entry.file_type().is_ok_and(|ft| ft.is_file());
         if is_legacy_foyer {
             match std::fs::remove_file(entry.path()) {
@@ -1585,11 +1588,13 @@ mod tests {
     fn open_removes_legacy_foyer_files_only() {
         let dir = tempfile::tempdir().unwrap();
         let foyer_a = dir.path().join("foyer-storage-direct-fs-00000000");
-        let foyer_b = dir.path().join("foyer-storage-direct-fs-00000001");
+        let foyer_b = dir.path().join("foyer-storage-direct-fs-100000000");
         let keep_file = dir.path().join("keep.dat");
         let keep_bak = dir.path().join("foyer-storage-direct-fs-00000000.bak");
         let keep_nonnumeric = dir.path().join("foyer-storage-direct-fs-notes");
         let keep_short = dir.path().join("foyer-storage-direct-fs-123");
+        let keep_padded = dir.path().join("foyer-storage-direct-fs-000000001");
+        let keep_overflow = dir.path().join("foyer-storage-direct-fs-4294967296");
         let keep_dir = dir.path().join("foyer-storage-direct-fs-00000002");
         let keep_symlink = dir.path().join("foyer-storage-direct-fs-00000003");
         std::fs::write(&foyer_a, b"old-foyer-a").unwrap();
@@ -1598,6 +1603,8 @@ mod tests {
         std::fs::write(&keep_bak, b"backup").unwrap();
         std::fs::write(&keep_nonnumeric, b"notes").unwrap();
         std::fs::write(&keep_short, b"short").unwrap();
+        std::fs::write(&keep_padded, b"padded").unwrap();
+        std::fs::write(&keep_overflow, b"overflow").unwrap();
         std::fs::create_dir(&keep_dir).unwrap();
         std::os::unix::fs::symlink(&keep_file, &keep_symlink).unwrap();
 
@@ -1619,6 +1626,8 @@ mod tests {
         assert!(keep_bak.exists());
         assert!(keep_nonnumeric.exists());
         assert!(keep_short.exists());
+        assert!(keep_padded.exists());
+        assert!(keep_overflow.exists());
         assert!(keep_dir.exists());
         assert!(keep_symlink.symlink_metadata().is_ok());
     }
@@ -1677,59 +1686,82 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn packed_small_entries_batch_tightly_and_second_chance_skips_fresh_rewrites() {
+    #[test]
+    fn packed_small_entries_batch_tightly_and_second_chance_skips_fresh_rewrites() {
         let dir = tempfile::tempdir().unwrap();
         let obs = Arc::new(TestObserver::default());
-        let disk = DiskCache::open(
-            &DiskCacheConfig {
-                path: dir.path().to_owned(),
-                capacity: DiskCapacity::Bytes(ByteSize::b(4 * REGION_SIZE)),
-                index_memory: None,
-            },
-            256 * 1024 * 1024,
-            false,
-            obs.clone(),
-        )
-        .unwrap();
+        let file = tempfile::tempfile_in(dir.path()).unwrap();
+        let regions = (0..4)
+            .map(|_| Arc::new(RegionState::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        regions[0].write_epoch.store(1, Ordering::Release);
+        let shared = Arc::new(DiskShared {
+            file,
+            index: DiskIndex::new(),
+            regions,
+            current_epoch: AtomicU64::new(1),
+            oldest_live_epoch: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(0),
+            max_entries: 1000,
+            metrics: obs.clone(),
+        });
 
         let entries: Vec<_> = (0..200u64)
             .map(|i| make_entry(i, 4096 + (i as usize % 512)))
             .collect();
+        let mut writer = WriterState::new(&shared);
         for (key, value) in &entries {
-            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone(), false);
+            let item = WriteItem {
+                encoded_len: entry_encoded_len(key, value),
+                hash128: hash_key_128(key),
+                key: key.clone(),
+                value: value.clone(),
+                reinserted: false,
+            };
+            writer.stage_item(&item);
         }
-        disk.flush().await;
+        writer.flush_staging();
 
-        assert_eq!(disk.stats().entries, 200);
-        // Packed back-to-back, 200 x ~4.4 KiB uses ~900 KiB (< 1.1 MiB; per-entry 8 KiB padding
-        // would exceed 1.6 MiB) and batches into far fewer than 200 write syscalls.
-        assert!(
-            disk.stats().used_bytes < 1_100_000,
-            "used={}",
-            disk.stats().used_bytes
-        );
-        assert!(obs.write_ops.load(Ordering::Relaxed) < 100);
+        let used_bytes = shared.used_bytes.load(Ordering::Relaxed);
+        assert_eq!(shared.index.entry_count(), 200);
+        // Packed back-to-back, 200 x ~4.4 KiB fits in one write (~900 KiB; per-entry 8 KiB padding
+        // would exceed 1.6 MiB).
+        assert_eq!(obs.write_ops.load(Ordering::Relaxed), 1);
+        assert!(used_bytes < 1_000_000, "used={used_bytes}");
 
-        let val = disk
-            .read(
-                Priority::Normal,
-                entries[0].0.clone(),
-                hash_key_128(&entries[0].0),
+        for (key, expected) in [&entries[0], &entries[199]] {
+            let loc = shared.index.get(hash_key_128(key)).expect("indexed");
+            let file_offset = u64::from(loc.region_id) * REGION_SIZE + u64::from(loc.offset);
+            let aligned_start = file_offset & !(IO_ALIGN as u64 - 1);
+            let lead = (file_offset - aligned_start) as usize;
+            let buf = super::read_aligned_exact_at(
+                &shared.file,
+                aligned_start,
+                super::aligned_read_len(loc),
             )
-            .await
-            .expect("hit");
-        assert_eq!(val, entries[0].1);
+            .unwrap();
+            let decoded = decode_entry(buf, lead, loc.len as usize, loc.generation, key)
+                .ok()
+                .unwrap();
+            assert_eq!(&decoded, expected);
+        }
 
+        let disk = DiskCache {
+            shared,
+            write_queue: Arc::new(WriteQueue::new(super::WRITE_QUEUE_MAX_BYTES)),
+            read_queue: Arc::new(ReadQueue::new(4, 0, u64::MAX, 0)),
+            workers: Vec::new(),
+        };
         disk.enqueue_evicted(
             entries[0].0.clone(),
             hash_key_128(&entries[0].0),
-            val,
+            entries[0].1.clone(),
             false,
         );
-        disk.flush().await;
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 0);
+        assert!(disk.write_queue.try_pop().is_none());
     }
 
     #[tokio::test]
