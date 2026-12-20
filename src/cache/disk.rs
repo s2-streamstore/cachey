@@ -51,7 +51,6 @@ const SMALL_READ_COPY_LIMIT: usize = 64 * 1024;
 
 const DISK_MAGIC: [u8; 4] = *b"C0D1";
 const ENTRY_HEADER_LEN: usize = 60;
-const LEGACY_FOYER_FILE_PREFIX: &str = "foyer-storage-direct-fs-";
 
 const GEN_MASK: u64 = 0x0000_0000_FFFF_FFFF;
 const READER_SHIFT: u32 = 32;
@@ -673,7 +672,7 @@ impl DiskCache {
                 config.path.display()
             ))
         })?;
-        remove_legacy_foyer_files(&config.path);
+        warn_if_dir_non_empty(&config.path);
         let capacity_bytes = match config.capacity {
             DiskCapacity::Bytes(size) => size.as_u64(),
             DiskCapacity::Percent(percent) => percent_disk_capacity(&config.path, percent)?,
@@ -875,39 +874,8 @@ impl Drop for DiskCache {
     }
 }
 
-fn remove_legacy_foyer_files(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut removed = 0u64;
-    let mut other_entries = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let is_legacy_foyer = name
-            .to_str()
-            .and_then(|s| s.strip_prefix(LEGACY_FOYER_FILE_PREFIX))
-            .is_some_and(|rest| {
-                rest.parse::<u32>()
-                    .is_ok_and(|id| format!("{id:08}") == rest)
-            })
-            && entry.file_type().is_ok_and(|ft| ft.is_file());
-        if is_legacy_foyer {
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => removed += 1,
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    warn!(path = ?entry.path(), %err, "failed to remove legacy foyer cache file");
-                    other_entries = true;
-                }
-            }
-        } else {
-            other_entries = true;
-        }
-    }
-    if removed > 0 {
-        info!(path = ?dir, removed, "removed legacy foyer disk cache files");
-    }
-    if other_entries {
+fn warn_if_dir_non_empty(dir: &Path) {
+    if std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().next().is_some()) {
         warn!(
             path = ?dir,
             "disk cache directory is non-empty; existing files are unused by the ephemeral disk cache and reduce available space"
@@ -1582,54 +1550,6 @@ mod tests {
             cached_at: 1_700_000_123,
         };
         (key, value)
-    }
-
-    #[test]
-    fn open_removes_legacy_foyer_files_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let foyer_a = dir.path().join("foyer-storage-direct-fs-00000000");
-        let foyer_b = dir.path().join("foyer-storage-direct-fs-100000000");
-        let keep_file = dir.path().join("keep.dat");
-        let keep_bak = dir.path().join("foyer-storage-direct-fs-00000000.bak");
-        let keep_nonnumeric = dir.path().join("foyer-storage-direct-fs-notes");
-        let keep_short = dir.path().join("foyer-storage-direct-fs-123");
-        let keep_padded = dir.path().join("foyer-storage-direct-fs-000000001");
-        let keep_overflow = dir.path().join("foyer-storage-direct-fs-4294967296");
-        let keep_dir = dir.path().join("foyer-storage-direct-fs-00000002");
-        let keep_symlink = dir.path().join("foyer-storage-direct-fs-00000003");
-        std::fs::write(&foyer_a, b"old-foyer-a").unwrap();
-        std::fs::write(&foyer_b, b"old-foyer-b").unwrap();
-        std::fs::write(&keep_file, b"keep").unwrap();
-        std::fs::write(&keep_bak, b"backup").unwrap();
-        std::fs::write(&keep_nonnumeric, b"notes").unwrap();
-        std::fs::write(&keep_short, b"short").unwrap();
-        std::fs::write(&keep_padded, b"padded").unwrap();
-        std::fs::write(&keep_overflow, b"overflow").unwrap();
-        std::fs::create_dir(&keep_dir).unwrap();
-        std::os::unix::fs::symlink(&keep_file, &keep_symlink).unwrap();
-
-        let _disk = DiskCache::open(
-            &DiskCacheConfig {
-                path: dir.path().to_owned(),
-                capacity: DiskCapacity::Bytes(ByteSize::b(2 * REGION_SIZE)),
-                index_memory: None,
-            },
-            256 * 1024 * 1024,
-            false,
-            Arc::new(TestObserver::default()),
-        )
-        .unwrap();
-
-        assert!(!foyer_a.exists());
-        assert!(!foyer_b.exists());
-        assert!(keep_file.exists());
-        assert!(keep_bak.exists());
-        assert!(keep_nonnumeric.exists());
-        assert!(keep_short.exists());
-        assert!(keep_padded.exists());
-        assert!(keep_overflow.exists());
-        assert!(keep_dir.exists());
-        assert!(keep_symlink.symlink_metadata().is_ok());
     }
 
     #[tokio::test]
