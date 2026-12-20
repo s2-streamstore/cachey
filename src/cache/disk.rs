@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map},
     fs::File,
     hash::{Hash, Hasher},
     io::ErrorKind,
@@ -232,23 +232,12 @@ impl DiskIndex {
         }
     }
 
-    fn remove_if_matches(&self, hash128: [u64; 2], region_id: u32, generation: u32) {
+    fn remove_if(&self, hash128: [u64; 2], pred: impl FnOnce(&SlotLocation) -> bool) {
         let mut shard = self.shards[Self::shard_idx(hash128)].write();
-        let key = DiskKey(hash128);
-        if shard
-            .get(&key)
-            .is_some_and(|loc| loc.region_id == region_id && loc.generation == generation)
+        if let hash_map::Entry::Occupied(entry) = shard.entry(DiskKey(hash128))
+            && pred(entry.get())
         {
-            shard.remove(&key);
-            self.entries.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    fn remove_if_exact(&self, hash128: [u64; 2], expected: SlotLocation) {
-        let mut shard = self.shards[Self::shard_idx(hash128)].write();
-        let key = DiskKey(hash128);
-        if shard.get(&key).is_some_and(|loc| *loc == expected) {
-            shard.remove(&key);
+            entry.remove();
             self.entries.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -476,7 +465,7 @@ impl Drop for ReadBytePermit {
     }
 }
 
-type ReadReply = Option<(CacheValue, ReadBytePermit)>;
+type ReadReply = Result<(CacheValue, ReadBytePermit), DiskReadOutcome>;
 
 struct ReadJob {
     key: Arc<CacheKey>,
@@ -791,11 +780,15 @@ impl DiskCache {
             return None;
         };
         match tokio::time::timeout(DISK_READ_TIMEOUT, rx).await {
-            Ok(Ok(Some((value, _permit)))) => {
+            Ok(Ok(Ok((value, _permit)))) => {
                 self.shared.metrics.record_read(DiskReadOutcome::Hit);
                 Some(value)
             }
-            Ok(Ok(None) | Err(_)) => None,
+            Ok(Ok(Err(outcome))) => {
+                self.shared.metrics.record_read(outcome);
+                None
+            }
+            Ok(Err(_)) => None,
             Err(_) => {
                 self.shared.metrics.record_read(DiskReadOutcome::Shed);
                 None
@@ -1167,9 +1160,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
 
         let region = &shared.regions[loc.region_id as usize];
         let Some(pin) = region.try_pin(loc.generation) else {
-            if reply.send(None).is_ok() {
-                shared.metrics.record_read(DiskReadOutcome::Stale);
-            }
+            let _ = reply.send(Err(DiskReadOutcome::Stale));
             continue;
         };
 
@@ -1191,28 +1182,25 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
                     .record_io("read", aligned_len as u64, elapsed);
                 match decode_entry(buf, lead, loc.len as usize, loc.generation, &key) {
                     Ok(value) => {
-                        let _ = reply.send(Some((value, permit)));
+                        let _ = reply.send(Ok((value, permit)));
                     }
                     Err(DecodeError::KeyMismatch) => {
-                        if reply.send(None).is_ok() {
-                            shared.metrics.record_read(DiskReadOutcome::Miss);
-                        }
+                        let _ = reply.send(Err(DiskReadOutcome::Miss));
                     }
                     Err(DecodeError::Corrupt) => {
-                        shared.index.remove_if_exact(hash128, loc);
+                        shared.index.remove_if(hash128, |cur| *cur == loc);
                         warn!(
                             region = loc.region_id,
                             offset = loc.offset,
                             len = loc.len,
                             "corrupt disk cache entry; treating as miss"
                         );
-                        shared.metrics.record_read(DiskReadOutcome::Corrupt);
-                        let _ = reply.send(None);
+                        let _ = reply.send(Err(DiskReadOutcome::Corrupt));
                     }
                 }
             }
             Err(err) => {
-                shared.index.remove_if_exact(hash128, loc);
+                shared.index.remove_if(hash128, |cur| *cur == loc);
                 warn!(
                     %err,
                     region = loc.region_id,
@@ -1220,8 +1208,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
                     len = loc.len,
                     "disk cache read failed; treating as miss"
                 );
-                shared.metrics.record_read(DiskReadOutcome::Error);
-                let _ = reply.send(None);
+                let _ = reply.send(Err(DiskReadOutcome::Error));
             }
         }
     }
@@ -1293,9 +1280,9 @@ impl<'a> WriterState<'a> {
         let hashes = std::mem::take(&mut self.region_hashes[region_idx]);
         self.total_region_hashes -= hashes.len() as u64;
         for hash128 in hashes {
-            self.shared
-                .index
-                .remove_if_matches(hash128, oldest, old_gen);
+            self.shared.index.remove_if(hash128, |loc| {
+                loc.region_id == oldest && loc.generation == old_gen
+            });
         }
         let freed = std::mem::take(&mut self.region_bytes[region_idx]);
         if freed > 0 {
@@ -2225,7 +2212,9 @@ mod tests {
 
         // A delayed corrupt report for the old offset must not evict the repaired entry in the
         // same region and generation.
-        disk.shared.index.remove_if_exact(hash128, stale_loc);
+        disk.shared
+            .index
+            .remove_if(hash128, |cur| *cur == stale_loc);
         assert_eq!(
             disk.read(Priority::Normal, key.clone(), hash128)
                 .await
@@ -2259,9 +2248,9 @@ mod tests {
         // Dequeue both normal jobs and send completed payloads without draining rx1/rx2:
         // byte budget remains occupied until the caller receives or drops the oneshot.
         let job1 = queue.pop_blocking().unwrap();
-        job1.reply.send(Some((val1, job1.permit))).ok().unwrap();
+        job1.reply.send(Ok((val1, job1.permit))).ok().unwrap();
         let job2 = queue.pop_blocking().unwrap();
-        job2.reply.send(Some((val2, job2.permit))).ok().unwrap();
+        job2.reply.send(Ok((val2, job2.permit))).ok().unwrap();
         assert!(enqueue(Priority::Normal, 4).0.is_none());
 
         // High still has its 4 KiB reserve available even while Normal's undrained completions fill
