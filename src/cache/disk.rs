@@ -1,14 +1,12 @@
 use std::{
-    alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error},
     collections::{HashMap, VecDeque},
-    fs::{File, OpenOptions},
+    fs::File,
     hash::{Hash, Hasher},
     io::ErrorKind,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::MaybeUninit,
     num::NonZeroUsize,
-    os::unix::fs::{FileExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    ptr::NonNull,
+    os::unix::fs::FileExt,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use aligned_vec::{AVec, RuntimeAlign};
 use bytes::Bytes;
 use compact_str::CompactString;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -53,146 +52,49 @@ const READER_ONE: u64 = 1u64 << READER_SHIFT;
 const READER_COUNT_MASK: u64 = 0x7FFF_FFFF;
 const RECLAIMING_BIT: u64 = 1u64 << 63;
 
-/// Uninitialized 4 KiB-aligned read buffer; only becomes an initialized [`AlignedBuf`] after
-/// `read_exact_at` fills all `len` bytes via `pread`.
-struct UninitAlignedBuf {
-    ptr: NonNull<u8>,
-    len: usize,
+type AlignedBuf = AVec<u8, RuntimeAlign>;
+
+fn zeroed_aligned_buf(len: usize) -> AlignedBuf {
+    debug_assert!(len > 0 && len.is_multiple_of(IO_ALIGN));
+    let mut buf = AlignedBuf::with_capacity(IO_ALIGN, len);
+    buf.resize(len, 0);
+    buf
 }
 
-impl UninitAlignedBuf {
-    fn new(len: usize) -> Self {
-        assert!(len > 0 && len.is_multiple_of(IO_ALIGN));
-        let layout = Layout::from_size_align(len, IO_ALIGN).expect("valid aligned layout");
+fn read_aligned_exact_at(file: &File, offset: u64, len: usize) -> std::io::Result<AlignedBuf> {
+    debug_assert!(len > 0 && len.is_multiple_of(IO_ALIGN));
+    let mut buf = AlignedBuf::with_capacity(IO_ALIGN, len);
+    let mut done = 0usize;
+    while done < len {
         #[expect(
             unsafe_code,
-            reason = "alloc with validated non-zero 4 KiB-aligned layout"
+            reason = "buf has capacity >= len and is uniquely owned; MaybeUninit permits uninitialized bytes"
         )]
-        let ptr = unsafe { alloc(layout) };
-        let Some(ptr) = NonNull::new(ptr) else {
-            handle_alloc_error(layout);
+        let remaining = unsafe {
+            std::slice::from_raw_parts_mut(
+                buf.as_mut_ptr().add(done).cast::<MaybeUninit<u8>>(),
+                len - done,
+            )
         };
-        Self { ptr, len }
-    }
-
-    fn read_exact_at(self, file: &File, offset: u64) -> std::io::Result<AlignedBuf> {
-        let mut done = 0usize;
-        while done < self.len {
-            #[expect(
-                unsafe_code,
-                reason = "ptr..ptr+len is uniquely owned; MaybeUninit permits uninitialized bytes"
-            )]
-            let remaining = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.ptr.as_ptr().add(done).cast::<MaybeUninit<u8>>(),
-                    self.len - done,
-                )
-            };
-            match rustix::io::pread(file, remaining, offset + done as u64) {
-                Ok((init, _)) => {
-                    if init.is_empty() {
-                        return Err(std::io::Error::new(
-                            ErrorKind::UnexpectedEof,
-                            "unexpected EOF while reading disk cache entry",
-                        ));
-                    }
-                    done += init.len();
+        match rustix::io::pread(file, remaining, offset + done as u64) {
+            Ok((init, _)) => {
+                if init.is_empty() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading disk cache entry",
+                    ));
                 }
-                Err(rustix::io::Errno::INTR) => {}
-                Err(err) => return Err(err.into()),
+                done += init.len();
             }
-        }
-        let this = ManuallyDrop::new(self);
-        Ok(AlignedBuf {
-            ptr: this.ptr,
-            len: this.len,
-        })
-    }
-}
-
-impl Drop for UninitAlignedBuf {
-    fn drop(&mut self) {
-        let layout = Layout::from_size_align(self.len, IO_ALIGN).expect("valid aligned layout");
-        #[expect(
-            unsafe_code,
-            reason = "deallocating with the exact layout used in UninitAlignedBuf::new"
-        )]
-        unsafe {
-            dealloc(self.ptr.as_ptr(), layout);
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
         }
     }
-}
-
-/// 4 KiB-aligned buffer for `O_DIRECT` I/O, convertible zero-copy into [`Bytes`].
-struct AlignedBuf {
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-#[expect(
-    unsafe_code,
-    reason = "AlignedBuf owns an independent heap allocation with no thread affinity"
-)]
-unsafe impl Send for AlignedBuf {}
-#[expect(
-    unsafe_code,
-    reason = "AlignedBuf exposes only shared slices via &self"
-)]
-unsafe impl Sync for AlignedBuf {}
-
-impl AlignedBuf {
-    fn new_zeroed(len: usize) -> Self {
-        assert!(len > 0 && len.is_multiple_of(IO_ALIGN));
-        let layout = Layout::from_size_align(len, IO_ALIGN).expect("valid aligned layout");
-        #[expect(
-            unsafe_code,
-            reason = "alloc_zeroed with validated non-zero 4 KiB-aligned layout"
-        )]
-        let ptr = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(ptr) else {
-            handle_alloc_error(layout);
-        };
-        Self { ptr, len }
+    #[expect(unsafe_code, reason = "pread initialized all len bytes")]
+    unsafe {
+        buf.set_len(len);
     }
-
-    fn as_slice(&self) -> &[u8] {
-        #[expect(
-            unsafe_code,
-            reason = "ptr is valid and initialized for self.len bytes"
-        )]
-        unsafe {
-            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)
-        }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        #[expect(
-            unsafe_code,
-            reason = "ptr is uniquely owned and initialized for self.len bytes"
-        )]
-        unsafe {
-            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len)
-        }
-    }
-}
-
-impl AsRef<[u8]> for AlignedBuf {
-    fn as_ref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        let layout = Layout::from_size_align(self.len, IO_ALIGN).expect("valid aligned layout");
-        #[expect(
-            unsafe_code,
-            reason = "deallocating with the exact layout used in AlignedBuf::new_zeroed"
-        )]
-        unsafe {
-            dealloc(self.ptr.as_ptr(), layout);
-        }
-    }
+    Ok(buf)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -669,7 +571,9 @@ impl DiskCache {
         };
         let total_regions = validate_disk_capacity(capacity_bytes)?;
         let effective_capacity = total_regions as u64 * REGION_SIZE;
-        let (file, direct_io) = open_ephemeral_file(&config.path, effective_capacity)?;
+        let file = tempfile::tempfile_in(&config.path)?;
+        let direct_io = try_enable_direct_io(&file, &config.path);
+        preallocate_ephemeral_file(&file, &config.path, effective_capacity)?;
 
         info!(
             path = ?config.path,
@@ -839,49 +743,14 @@ fn default_disk_capacity(path: &Path) -> eyre::Result<u64> {
     Ok((avail_bytes / 5).saturating_mul(4))
 }
 
-fn open_ephemeral_file(dir: &Path, effective_capacity: u64) -> eyre::Result<(File, bool)> {
-    static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-
-    for attempt in 0..16u32 {
-        let seq = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
-        let file_path: PathBuf = dir.join(format!("cachey-{pid}-{seq}-{attempt}.dat"));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&file_path)
-        {
-            Ok(file) => {
-                std::fs::remove_file(&file_path).map_err(|err| {
-                    eyre::Report::new(err).wrap_err(format!(
-                        "failed to unlink ephemeral disk cache file {}",
-                        file_path.display()
-                    ))
-                })?;
-                let direct_io = try_enable_direct_io(&file, &file_path);
-                preallocate_ephemeral_file(&file, dir, effective_capacity)?;
-                return Ok((file, direct_io));
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Err(eyre::eyre!(
-        "failed to create unique ephemeral cache file in {}",
-        dir.display()
-    ))
-}
-
 #[cfg(target_os = "linux")]
-fn try_enable_direct_io(file: &File, path: &Path) -> bool {
+fn try_enable_direct_io(file: &File, dir: &Path) -> bool {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
     if let Err(err) = fcntl_getfl(file).and_then(|flags| fcntl_setfl(file, flags | OFlags::DIRECT))
     {
         warn!(
-            ?path,
+            ?dir,
             %err,
             "O_DIRECT unsupported on disk cache filesystem, falling back to buffered disk I/O"
         );
@@ -892,7 +761,7 @@ fn try_enable_direct_io(file: &File, path: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn try_enable_direct_io(_file: &File, _path: &Path) -> bool {
+fn try_enable_direct_io(_file: &File, _dir: &Path) -> bool {
     false
 }
 
@@ -1044,7 +913,8 @@ fn decode_entry(
     let data_end = data_start + data_len;
     let data = if data_len == 0 {
         Bytes::new()
-    } else if data_len <= SMALL_READ_COPY_LIMIT && buf.len.saturating_sub(data_len) > data_len / 4 {
+    } else if data_len <= SMALL_READ_COPY_LIMIT && buf.len().saturating_sub(data_len) > data_len / 4
+    {
         Bytes::copy_from_slice(&buf.as_slice()[data_start..data_end])
     } else {
         Bytes::from_owner(buf).slice(data_start..data_end)
@@ -1084,8 +954,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
         let aligned_len = (lead + loc.len as usize).next_multiple_of(IO_ALIGN);
 
         let started = Instant::now();
-        let read_res =
-            UninitAlignedBuf::new(aligned_len).read_exact_at(&shared.file, aligned_start);
+        let read_res = read_aligned_exact_at(&shared.file, aligned_start, aligned_len);
         let elapsed = started.elapsed();
 
         drop(pin);
@@ -1161,7 +1030,7 @@ impl<'a> WriterState<'a> {
         let total = shared.regions.len();
         Self {
             shared,
-            staging: AlignedBuf::new_zeroed(WRITE_BUF_BYTES),
+            staging: zeroed_aligned_buf(WRITE_BUF_BYTES),
             buf_len: 0,
             staged: Vec::new(),
             active_region: 0,
@@ -1392,10 +1261,11 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        AlignedBuf, DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver,
-        DiskReadOutcome, DiskReclaimReason, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY,
-        IO_ALIGN, MIN_INDEX_ENTRIES, REGION_SIZE, ReadJob, ReadQueue, RegionState, SlotLocation,
+        DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver, DiskReadOutcome,
+        DiskReclaimReason, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN,
+        MIN_INDEX_ENTRIES, REGION_SIZE, ReadJob, ReadQueue, RegionState, SlotLocation,
         decode_entry, encode_entry, entry_encoded_len, resolve_max_index_entries,
+        zeroed_aligned_buf,
     };
     use crate::{
         cache::{CacheKey, CacheValue, DiskCacheConfig, hash_key_128, memory::IdentityBuildHasher},
@@ -1889,7 +1759,7 @@ mod tests {
         let (key, val) = make_entry(1, payload_len);
         let len = entry_encoded_len(&key, &val);
         let aligned = len.next_multiple_of(IO_ALIGN);
-        let mut buf = AlignedBuf::new_zeroed(aligned);
+        let mut buf = zeroed_aligned_buf(aligned);
         encode_entry(&mut buf.as_mut_slice()[..len], 1, &key, &val);
 
         let expected_in_buf_addr = buf.as_slice().as_ptr() as usize + (len - payload_len);
@@ -1969,7 +1839,7 @@ mod tests {
         );
 
         // Use a 4 KiB-aligned read/write so corruption injection works under O_DIRECT on Linux.
-        let mut block = AlignedBuf::new_zeroed(IO_ALIGN);
+        let mut block = zeroed_aligned_buf(IO_ALIGN);
         disk.shared
             .file
             .read_exact_at(block.as_mut_slice(), 0)
@@ -2097,11 +1967,10 @@ mod tests {
             };
             let entry_len = entry_encoded_len(&key, &value);
             let aligned_len = (lead + entry_len).next_multiple_of(IO_ALIGN);
-            let mut buf = AlignedBuf::new_zeroed(aligned_len);
+            let mut buf = zeroed_aligned_buf(aligned_len);
             encode_entry(&mut buf.as_mut_slice()[lead..lead + entry_len], generation, &key, &value);
 
-            let mut mismatch_buf = AlignedBuf::new_zeroed(aligned_len);
-            mismatch_buf.as_mut_slice().copy_from_slice(buf.as_slice());
+            let mismatch_buf = buf.clone();
             let mut wrong_key = key.clone();
             wrong_key.range.end = end.wrapping_add(1);
             prop_assert!(matches!(
@@ -2109,8 +1978,7 @@ mod tests {
                 Err(DecodeError::KeyMismatch)
             ));
 
-            let mut corrupt_buf = AlignedBuf::new_zeroed(aligned_len);
-            corrupt_buf.as_mut_slice().copy_from_slice(buf.as_slice());
+            let mut corrupt_buf = buf.clone();
             corrupt_buf.as_mut_slice()[lead + (corrupt_pos % entry_len)] ^= 1u8 << corrupt_bit;
             prop_assert!(matches!(
                 decode_entry(corrupt_buf, lead, entry_len, generation, &key),
