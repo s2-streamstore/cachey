@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/s2-streamstore/cachey/compare/0.16.0...0.17.0) - 2026-12-20
+
+### Added
+
+- [**breaking**] replace foyer with native partitioned hybrid cache ([#259](https://github.com/s2-streamstore/cachey/pull/259))
+
 ## [0.16.0](https://github.com/s2-streamstore/cachey/compare/0.15.0...0.16.0) - 2026-12-20
 
 ### Added
