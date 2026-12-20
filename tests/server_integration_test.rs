@@ -21,17 +21,15 @@ async fn setup_test_server() -> TestContext {
         backends: vec![RegisteredBackend::new("s3", rustfs.client.clone())],
         cache: CacheConfig {
             memory_size: ByteSize::mib(256),
-            disk_cache: None,
-            metrics_registry: Some(prometheus::Registry::new()),
+            ..CacheConfig::default()
         },
         download_limits: cachey::object_store::DownloadLimits::default(),
         response_limits: ResponseLimits::default(),
     };
 
     let server_handle = axum_server::Handle::new();
-    let cachey = CacheyService::new(service_config, server_handle)
-        .await
-        .expect("Failed to create cache service");
+    let cachey =
+        CacheyService::new(service_config, server_handle).expect("Failed to create cache service");
 
     let app = cachey.into_router();
 

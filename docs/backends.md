@@ -14,9 +14,28 @@ async fn serve(r2: aws_sdk_s3::Client) -> eyre::Result<()> {
 }
 ```
 
-[`server::run`](../src/server.rs) parses the server's command-line options and registers the AWS SDK client as `s3`. Pass only additional clients to this entry point.
+[`server::run`](../src/server.rs) parses the server's command-line options and registers the default AWS SDK client as `s3`. Pass only additional clients to this entry point.
 
-To build your own router, put **all** clients in `ServiceConfig::backends` and call `CacheyService::new(config, server_handle)`. Include `RegisteredBackend::new("s3", client)` to serve requests that omit `C0-Backend`. Without an `s3` registration, those requests return HTTP 400 even on cache hits.
+To customize `s3`, share one `aws_sdk_s3::Client` across registrations, or omit AWS S3 altogether, use [`server::run_with_backends`](../src/server.rs), which serves only the clients you pass without loading AWS defaults:
+
+```rust
+use cachey::{
+    server,
+    service::{CacheTier, Priority, RegisteredBackend},
+};
+
+async fn serve(s3_client: aws_sdk_s3::Client) -> eyre::Result<()> {
+    let standard = RegisteredBackend::new("s3", s3_client.clone());
+    let express = RegisteredBackend::new("s3_express", s3_client)
+        .with_cache_tier(CacheTier::MemoryOnly)
+        .with_priority(Priority::High);
+    server::run_with_backends([standard, express]).await
+}
+```
+
+Include `RegisteredBackend::new("s3", client)` if requests omitting `C0-Backend` should succeed; otherwise they return HTTP 400 even on cache hits.
+
+To build your own router, put **all** clients in `ServiceConfig::backends` and call `CacheyService::new(config, server_handle)`.
 
 Register at least one client. Names must be unique and match `[a-z][a-z0-9_]{0,63}`. For example, `r2` and `archive_west` are valid.
 
@@ -36,9 +55,9 @@ Without replica headers, the replica name defaults to `kind`.
 
 Omitting `C0-Backend` selects `s3`. Unknown, empty or repeated selectors return HTTP 400 before cache lookup. Upgrade all servers before sending `C0-Backend`. Older servers ignore the header and may send the read to S3.
 
-A kind identifies an immutable object key space across replicas, backend implementations and server restarts. Changing that key space requires a new kind or clearing the cache.
+A kind identifies an immutable object key space across replicas and backends. Changing that key space while running requires a new kind or a server restart.
 
-Requests for the same kind, object and cache range share cached bytes and in-flight fills across clients. Use separate kinds if two endpoints can return different bytes for the same key. The caller starting a fill selects the storage client, replica preferences and settings. All waiters share the result, including failures. `C0-Status` identifies the replica that supplied the bytes.
+Within the same `Priority`, requests for the same kind, object, and range share cached memory entries and in-flight fills across clients; priorities keep separate memory partitions and in-flight fills, while disk-backed entries are shared on disk by `(kind, object, range)`. Use separate kinds if two backends can return different bytes for the same key, or if they differ in `Priority` or `CacheTier`. The caller starting a fill selects the storage client, replica preferences, and settings; all coalesced waiters share the result, including failures. `C0-Status` identifies the replica that supplied the bytes.
 
 ## Implementing a custom client
 
@@ -80,9 +99,9 @@ async fn serve(local: impl cachey::object_store::Backend) -> eyre::Result<()> {
 }
 ```
 
-- `with_cache_tier(CacheTier::MemoryOnly)` keeps the client's reads in RAM only: misses skip disk lookup and evicted entries are dropped instead of written to the disk cache.
-- `with_priority(Priority::High)` caps `Priority::Normal` download and response budgets at `100% - high_priority_reserve_percent` (`--high-priority-reserve-percent`, default `25%` when both priority classes are registered) while allowing `High` to burst into idle normal capacity and wake ahead of normal waiters.
-- Backends with different `Priority` or `CacheTier` settings should use distinct object `kind`s: cache keys do not include backend or class, so sharing a key across classes shares in-flight fetches, cache tiering, and response-memory leases.
+- `with_cache_tier(CacheTier::MemoryOnly)` keeps reads in memory only: misses skip disk and evicted entries are dropped. Set this for low-latency or short-lived backends such as S3 Express.
+- `with_priority(Priority::High)` gives the client an isolated memory partition (`--high-priority-memory-percent`, default `60%` when both priorities are registered) and reserved download/response headroom (`--high-priority-reserve-percent`, default `25%`), allowing `High` to burst into idle normal admission capacity and wake ahead of normal waiters.
+- `Priority` and `CacheTier` are orthogonal: both priorities support `MemoryAndDisk` and `MemoryOnly`. When both use disk, disk capacity is shared while disk read queueing favors `Priority::High`. Backends with different `Priority` or `CacheTier` settings should use distinct object `kind`s.
 
 Unset timeout and hedge overrides inherit `ServiceConfig::download_limits` (including CLI flags passed to `server::run`). Invalid overrides are rejected by `CacheyService::new`.
 
@@ -102,4 +121,4 @@ async fn serve(r2: aws_sdk_s3::Client, retries: prometheus::IntCounter) -> eyre:
 }
 ```
 
-For a custom metrics handler, call `CacheyService::metrics_text()` to get the same Prometheus text as `/metrics`. Each scrape gathers the default registry, this service's replica metrics and then each backend registry in registration order. Cachey gathers each registry once, regardless of how many kinds use the client. If two metric families have the same exported name, Cachey warns and keeps the first.
+For a custom metrics handler, call `CacheyService::metrics_text()` to get the same Prometheus text as `/metrics`. Each scrape gathers the default registry, this service's replica metrics, each backend registry in registration order, and this service's cache metrics. Cachey gathers each registry once, regardless of how many kinds use the client. If two metric families have the same exported name, Cachey warns and keeps the first.

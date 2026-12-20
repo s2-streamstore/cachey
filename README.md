@@ -3,7 +3,7 @@
 High-performance read-through cache for object storage.
 
 - Simple HTTP API – `/fetch` requires a `Range` header with start and end offsets
-- Hybrid memory + disk cache powered by [foyer](https://github.com/foyer-rs/foyer)
+- Hybrid memory + ephemeral disk cache
 - Designed for caching immutable blobs
 - Supports S3-compatible storage out of the box and [custom backends in Rust](docs/backends.md#implementing-a-custom-client)
 - Fixed page size (16 MiB) – maps requested byte range to page-aligned lookups
@@ -26,7 +26,7 @@ HEAD|GET /fetch/{kind}/{object}
 - `kind` (up to 64 bytes) identifies the cache namespace. If you omit the replica headers, Cachey also uses `kind` as the S3 bucket name.
 - `object` is the S3 object key.
 
-Cachey keys entries by kind, object and byte range. Every replica must return the same bytes for a given key, even after a server restart. If you replace objects under existing keys, use a new kind or clear the cache.
+Cachey keys entries by kind, object and byte range. Every replica must return the same bytes for a given key. Cached entries do not persist across restarts; if you replace objects under existing keys while running, use a new kind or restart the server.
 
 | Header | Required | Description |
 |--------|----------|-------------|
@@ -131,14 +131,14 @@ Usage: server [OPTIONS]
 Options:
       --memory <MEMORY>
           Maximum memory to use for cache (e.g., "512MiB", "2GB", "1.5GiB") [default: 4GiB]
+      --high-priority-memory-percent <HIGH_PRIORITY_MEMORY_PERCENT>
+          Percentage of cache memory partitioned for high-priority backends when both priority classes are registered (1-99) [default: 60]
       --disk-path <DISK_PATH>
-          Path to disk cache storage, which may be a directory or block device
-      --disk-kind <DISK_KIND>
-          Kind of disk cache, which may be a file system or block device [default: fs] [possible values: block, fs]
+          Directory for ephemeral disk cache storage (cleared automatically on exit)
       --disk-capacity <DISK_CAPACITY>
-          Maximum disk cache capacity (e.g., "100GiB") If not specified, up to 80% of the available space will be used
-      --iouring
-          Use `io_uring` (if available) for disk IO
+          Maximum disk cache capacity as a percentage of available space or byte size (e.g., "80%", "100GiB") [default: 80%]
+      --disk-index-memory <DISK_INDEX_MEMORY>
+          Maximum memory for the in-RAM disk cache index, separate from --memory (e.g., "256MiB") [default: 4% of --memory]
       --replica-timeout-ms <REPLICA_TIMEOUT_MS>
           Maximum time for a download's copies to one replica, from first admission through body validation, in milliseconds [default: 5000]
       --download-timeout-ms <DOWNLOAD_TIMEOUT_MS>

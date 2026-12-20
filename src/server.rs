@@ -9,11 +9,11 @@ use axum_server::{
     tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
 use bytesize::ByteSize;
-use clap::{ArgAction, Args as ArgGroup, Parser};
+use clap::{Args as ArgGroup, Parser};
 use tracing::{debug, info, warn};
 
 use crate::{
-    cache::{CacheConfig, DiskCacheConfig, DiskCacheKind},
+    cache::{CacheConfig, DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT, DiskCacheConfig, DiskCapacity},
     object_store::DownloadLimits,
     service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ResponseLimits, ServiceConfig},
     types::DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT,
@@ -22,23 +22,24 @@ use crate::{
 const MAX_CONCURRENT_STREAMS: u32 = 1024;
 
 #[derive(ArgGroup, Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "clap derives --disk-* CLI flags from field names"
+)]
 struct DiskCacheGroup {
-    /// Path to disk cache storage, which may be a directory or block device
+    /// Directory for ephemeral disk cache storage (cleared automatically on exit)
     #[arg(long)]
     disk_path: Option<PathBuf>,
 
-    /// Kind of disk cache, which may be a file system or block device
-    #[arg(long, default_value = "fs", requires = "disk_path")]
-    disk_kind: DiskCacheKind,
+    /// Maximum disk cache capacity as a percentage of available space or byte size (e.g., "80%",
+    /// "100GiB") [default: 80%]
+    #[arg(long, requires = "disk_path")]
+    disk_capacity: Option<DiskCapacity>,
 
-    /// Maximum disk cache capacity (e.g., "100GiB")
-    /// If not specified, up to 80% of the available space will be used
+    /// Maximum memory for the in-RAM disk cache index, separate from --memory (e.g., "256MiB")
+    /// [default: 4% of --memory]
     #[arg(long, value_parser = parse_bytes, requires = "disk_path")]
-    disk_capacity: Option<ByteSize>,
-
-    /// Use `io_uring` (if available) for disk IO.
-    #[arg(long, action = ArgAction::SetTrue)]
-    iouring: bool,
+    disk_index_memory: Option<ByteSize>,
 }
 
 #[derive(ArgGroup, Debug, Clone)]
@@ -65,6 +66,15 @@ struct Args {
     /// Maximum memory to use for cache (e.g., "512MiB", "2GB", "1.5GiB")
     #[arg(long, value_parser = parse_bytes, default_value = "4GiB")]
     memory: ByteSize,
+
+    /// Percentage of cache memory partitioned for high-priority backends when both priority
+    /// classes are registered (1-99).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT,
+        value_parser = clap::value_parser!(u8).range(1..=99)
+    )]
+    high_priority_memory_percent: u8,
 
     /// Disk cache configuration
     #[command(flatten)]
@@ -116,9 +126,12 @@ fn parse_bytes(s: &str) -> Result<ByteSize, String> {
     })
 }
 
-/// Register the AWS SDK client as `s3` and serve it alongside any additional storage clients.
-/// `C0-Backend` selects the client used for a cache fill. Use
+/// Register the default AWS SDK client as `s3` and serve it alongside any additional storage
+/// clients. `C0-Backend` selects the client used for a cache fill. Use
 /// [`RegisteredBackend::metrics_registry`] to expose client metrics.
+///
+/// To customize the `s3` backend, share one [`aws_sdk_s3::Client`] across multiple backend
+/// registrations, or omit AWS S3 altogether, use [`run_with_backends`].
 ///
 /// ```no_run
 /// use cachey::{server, service::RegisteredBackend};
@@ -131,25 +144,59 @@ fn parse_bytes(s: &str) -> Result<ByteSize, String> {
 /// ```
 pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre::Result<()> {
     let args = Args::parse();
-
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let s3 = RegisteredBackend::new(DEFAULT_BACKEND, aws_sdk_s3::Client::new(&aws_config));
-    let service_config = ServiceConfig {
-        backends: std::iter::once(s3).chain(backends).collect(),
+    run_with_args(args, std::iter::once(s3).chain(backends)).await
+}
+
+/// Parse server CLI flags and serve exactly the provided storage backends.
+///
+/// Unlike [`run`], this does not load AWS configuration or automatically register an `s3` backend,
+/// allowing callers to customize `s3`, share one [`aws_sdk_s3::Client`] across multiple backend
+/// registrations, or omit AWS S3 altogether. Include a backend named `"s3"` if requests omitting
+/// `C0-Backend` should be served.
+///
+/// ```no_run
+/// use cachey::{
+///     server,
+///     service::{CacheTier, Priority, RegisteredBackend},
+/// };
+///
+/// async fn serve(s3_client: aws_sdk_s3::Client) -> eyre::Result<()> {
+///     let standard = RegisteredBackend::new("s3", s3_client.clone());
+///     let express = RegisteredBackend::new("s3_express", s3_client)
+///         .with_cache_tier(CacheTier::MemoryOnly)
+///         .with_priority(Priority::High);
+///     server::run_with_backends([standard, express]).await
+/// }
+/// ```
+pub async fn run_with_backends(
+    backends: impl IntoIterator<Item = RegisteredBackend>,
+) -> eyre::Result<()> {
+    let args = Args::parse();
+    run_with_args(args, backends).await
+}
+
+fn build_service_config(
+    args: &Args,
+    backends: impl IntoIterator<Item = RegisteredBackend>,
+) -> ServiceConfig {
+    let disk_cache = args
+        .disk_cache
+        .disk_path
+        .as_ref()
+        .map(|path| DiskCacheConfig {
+            path: path.clone(),
+            capacity: args.disk_cache.disk_capacity.unwrap_or_default(),
+            index_memory: args.disk_cache.disk_index_memory,
+        });
+
+    ServiceConfig {
+        backends: backends.into_iter().collect(),
         cache: CacheConfig {
             memory_size: args.memory,
-            disk_cache: if let Some(path) = args.disk_cache.disk_path {
-                Some(DiskCacheConfig {
-                    path,
-                    kind: args.disk_cache.disk_kind,
-                    capacity: args.disk_cache.disk_capacity,
-                    iouring: args.disk_cache.iouring,
-                })
-            } else {
-                info!("disk cache disabled");
-                None
-            },
-            metrics_registry: Some(prometheus::default_registry().clone()),
+            high_priority_memory_percent: args.high_priority_memory_percent,
+            disk_cache,
         },
         download_limits: DownloadLimits {
             replica_timeout: Duration::from_millis(args.replica_timeout_ms),
@@ -167,7 +214,17 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
             high_priority_reserve_percent: args.high_priority_reserve_percent,
             ..ResponseLimits::default()
         },
-    };
+    }
+}
+
+async fn run_with_args(
+    args: Args,
+    backends: impl IntoIterator<Item = RegisteredBackend>,
+) -> eyre::Result<()> {
+    let service_config = build_service_config(&args, backends);
+    if service_config.cache.disk_cache.is_none() {
+        info!("disk cache disabled");
+    }
 
     info!(
         cache = ?service_config.cache,
@@ -210,7 +267,7 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
 
     let server_handle = axum_server::Handle::new();
-    let service = CacheyService::new(service_config, server_handle.clone()).await?;
+    let service = CacheyService::new(service_config, server_handle.clone())?;
     let app = service.into_router();
 
     tokio::spawn(shutdown_signal(server_handle.clone()));
@@ -298,9 +355,94 @@ async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, time::Duration};
+    use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-    use super::{MAX_CONCURRENT_STREAMS, http_server};
+    use bytesize::ByteSize;
+    use clap::Parser;
+    use rstest::rstest;
+
+    use super::{Args, MAX_CONCURRENT_STREAMS, build_service_config, http_server};
+    use crate::{
+        cache::{DEFAULT_DISK_CAPACITY_PERCENT, DiskCapacity},
+        object_store::{Backend, DownloadError, ObjectPiece, ReadRequest},
+        service::RegisteredBackend,
+        types::ReplicaName,
+    };
+
+    #[derive(Debug, Clone)]
+    struct DummyBackend;
+
+    impl Backend for DummyBackend {
+        type Replica = ();
+        type Config = ();
+
+        fn resolve_replica(&self, _name: &ReplicaName) -> Option<Self::Replica> {
+            Some(())
+        }
+
+        fn read(
+            &self,
+            _request: ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
+            std::future::ready(Err(DownloadError::NoSuchKey))
+        }
+    }
+
+    #[rstest]
+    #[case::disk_capacity_without_path(&["server", "--disk-capacity", "100GiB"])]
+    #[case::disk_capacity_percent_without_path(&["server", "--disk-capacity", "50%"])]
+    #[case::disk_capacity_zero_percent(&["server", "--disk-path", "/cache", "--disk-capacity", "0%"])]
+    #[case::disk_capacity_hundred_percent(&["server", "--disk-path", "/cache", "--disk-capacity", "100%"])]
+    #[case::disk_capacity_bad_percent(&["server", "--disk-path", "/cache", "--disk-capacity", "abc%"])]
+    #[case::disk_index_memory_without_path(&["server", "--disk-index-memory", "256MiB"])]
+    fn cli_rejects_invalid_disk_flags(#[case] argv: &[&str]) {
+        assert!(Args::try_parse_from(argv).is_err());
+    }
+
+    #[rstest]
+    #[case::default_percent(
+        &["server", "--disk-path", "/var/cache/cachey"],
+        DiskCapacity::Percent(DEFAULT_DISK_CAPACITY_PERCENT),
+        None
+    )]
+    #[case::explicit_percent(
+        &["server", "--disk-path", "/var/cache/cachey", "--disk-capacity", "50%"],
+        DiskCapacity::Percent(50),
+        None
+    )]
+    #[case::explicit_bytes(
+        &[
+            "server",
+            "--disk-path",
+            "/var/cache/cachey",
+            "--disk-capacity",
+            "500GiB",
+            "--disk-index-memory",
+            "256MiB",
+        ],
+        DiskCapacity::Bytes(ByteSize::gib(500)),
+        Some(ByteSize::mib(256))
+    )]
+    fn cli_parses_disk_flags_and_preserves_explicit_backends(
+        #[case] argv: &[&str],
+        #[case] expected_capacity: DiskCapacity,
+        #[case] expected_index_memory: Option<ByteSize>,
+    ) {
+        let args = Args::try_parse_from(argv).unwrap();
+
+        let cfg = build_service_config(&args, [RegisteredBackend::new("custom", DummyBackend)]);
+        let disk = cfg.cache.disk_cache.expect("disk cache configured");
+        assert_eq!(disk.path, PathBuf::from("/var/cache/cachey"));
+        assert_eq!(disk.capacity, expected_capacity);
+        assert_eq!(disk.index_memory, expected_index_memory);
+        assert_eq!(
+            cfg.backends
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            ["custom"]
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn cancelling_prefetch_keeps_an_unrelated_get_alive() {
