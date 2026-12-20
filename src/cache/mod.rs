@@ -72,8 +72,8 @@ impl CacheLayout {
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
     pub memory_size: ByteSize,
-    /// Percentage of cache memory partitioned for [`Priority::High`] backends when both priority
-    /// classes are registered (1–99). Ignored when only one priority class exists.
+    /// Percentage of cache memory partitioned for [`Priority::High`] backends (1–99); only splits
+    /// memory when both priority classes are registered.
     pub high_priority_memory_percent: u8,
     pub disk_cache: Option<DiskCacheConfig>,
 }

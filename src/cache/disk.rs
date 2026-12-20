@@ -36,6 +36,8 @@ const WRITE_BUF_BYTES: usize = PAGE_SIZE as usize + 16 * 1024;
 pub(crate) const WRITE_QUEUE_MAX_BYTES: u64 = REGION_SIZE;
 const READ_QUEUE_MAX_LEN: usize = 128;
 const READ_QUEUE_HIGH_RESERVE: usize = 32;
+const HIGH_BURST_BEFORE_NORMAL: usize = 4;
+const DISK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const DISK_INDEX_SHARDS: usize = 64;
 const DISK_INDEX_SHARD_MASK: usize = DISK_INDEX_SHARDS - 1;
 pub(crate) const ESTIMATED_INDEX_BYTES_PER_ENTRY: u64 = 88;
@@ -62,6 +64,7 @@ fn zeroed_aligned_buf(len: usize) -> AlignedBuf {
 }
 
 fn read_aligned_exact_at(file: &File, offset: u64, len: usize) -> std::io::Result<AlignedBuf> {
+    debug_assert!(offset.is_multiple_of(IO_ALIGN as u64));
     debug_assert!(len > 0 && len.is_multiple_of(IO_ALIGN));
     let mut buf = AlignedBuf::with_capacity(IO_ALIGN, len);
     let mut done = 0usize;
@@ -218,10 +221,8 @@ impl DiskIndex {
     }
 
     fn insert(&self, hash128: [u64; 2], loc: SlotLocation) {
-        let prev = self.shards[Self::shard_idx(hash128)]
-            .write()
-            .insert(DiskKey(hash128), loc);
-        if prev.is_none() {
+        let mut shard = self.shards[Self::shard_idx(hash128)].write();
+        if shard.insert(DiskKey(hash128), loc).is_none() {
             self.entries.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -233,6 +234,15 @@ impl DiskIndex {
             .get(&key)
             .is_some_and(|loc| loc.region_id == region_id && loc.generation == generation)
         {
+            shard.remove(&key);
+            self.entries.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn remove_if_exact(&self, hash128: [u64; 2], expected: SlotLocation) {
+        let mut shard = self.shards[Self::shard_idx(hash128)].write();
+        let key = DiskKey(hash128);
+        if shard.get(&key).is_some_and(|loc| *loc == expected) {
             shard.remove(&key);
             self.entries.fetch_sub(1, Ordering::Relaxed);
         }
@@ -443,6 +453,7 @@ struct ReadJob {
 struct ReadQueueState {
     high: VecDeque<ReadJob>,
     normal: VecDeque<ReadJob>,
+    high_streak: usize,
     closed: bool,
 }
 
@@ -462,6 +473,7 @@ impl ReadQueue {
             state: Mutex::new(ReadQueueState {
                 high: VecDeque::new(),
                 normal: VecDeque::new(),
+                high_streak: 0,
                 closed: false,
             }),
             not_empty: Condvar::new(),
@@ -490,7 +502,22 @@ impl ReadQueue {
     fn pop_blocking(&self) -> Option<ReadJob> {
         let mut state = self.state.lock();
         loop {
-            if let Some(job) = state.high.pop_front().or_else(|| state.normal.pop_front()) {
+            let job = if !state.normal.is_empty()
+                && (state.high.is_empty() || state.high_streak >= HIGH_BURST_BEFORE_NORMAL)
+            {
+                state.high_streak = 0;
+                state.normal.pop_front()
+            } else if let Some(job) = state.high.pop_front() {
+                if state.normal.is_empty() {
+                    state.high_streak = 0;
+                } else {
+                    state.high_streak += 1;
+                }
+                Some(job)
+            } else {
+                None
+            };
+            if let Some(job) = job {
                 return Some(job);
             }
             if state.closed {
@@ -505,6 +532,7 @@ impl ReadQueue {
         state.closed = true;
         state.high.clear();
         state.normal.clear();
+        state.high_streak = 0;
         self.not_empty.notify_all();
     }
 }
@@ -564,14 +592,24 @@ impl DiskCache {
     ) -> eyre::Result<Self> {
         let max_entries =
             resolve_max_index_entries(memory_size, config.index_memory.map(|size| size.as_u64()))?;
-        std::fs::create_dir_all(&config.path)?;
+        std::fs::create_dir_all(&config.path).map_err(|err| {
+            eyre::Report::new(err).wrap_err(format!(
+                "failed to create disk cache directory {}",
+                config.path.display()
+            ))
+        })?;
         let capacity_bytes = match config.capacity {
             Some(size) => size.as_u64(),
             None => default_disk_capacity(&config.path)?,
         };
         let total_regions = validate_disk_capacity(capacity_bytes)?;
         let effective_capacity = total_regions as u64 * REGION_SIZE;
-        let file = tempfile::tempfile_in(&config.path)?;
+        let file = tempfile::tempfile_in(&config.path).map_err(|err| {
+            eyre::Report::new(err).wrap_err(format!(
+                "failed to create ephemeral disk cache file in {}",
+                config.path.display()
+            ))
+        })?;
         let direct_io = try_enable_direct_io(&file, &config.path);
         preallocate_ephemeral_file(&file, &config.path, effective_capacity)?;
 
@@ -664,7 +702,14 @@ impl DiskCache {
             self.shared.metrics.record_read(DiskReadOutcome::Shed);
             return None;
         }
-        rx.await.ok().flatten()
+        match tokio::time::timeout(DISK_READ_TIMEOUT, rx).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(_)) => None,
+            Err(_) => {
+                self.shared.metrics.record_read(DiskReadOutcome::Shed);
+                None
+            }
+        }
     }
 
     pub(crate) fn enqueue_evicted(&self, key: CacheKey, hash128: [u64; 2], value: CacheValue) {
@@ -675,7 +720,16 @@ impl DiskCache {
             let current_epoch = self.shared.current_epoch.load(Ordering::Acquire);
             let oldest_live = self.shared.oldest_live_epoch.load(Ordering::Acquire);
             let live_span = current_epoch.saturating_sub(oldest_live);
-            if live_span > 0 && origin_epoch <= oldest_live.saturating_add(live_span / 4) {
+            let capacity_bytes = self.shared.regions.len() as u64 * REGION_SIZE;
+            let near_capacity =
+                self.shared.used_bytes.load(Ordering::Relaxed) >= (capacity_bytes * 3) / 4;
+            let near_index_cap =
+                self.shared.index.entry_count() >= (self.shared.max_entries * 3) / 4;
+            let under_pressure = near_capacity || near_index_cap || oldest_live > 1;
+            if under_pressure
+                && live_span > 0
+                && origin_epoch <= oldest_live.saturating_add(live_span / 4)
+            {
                 true
             } else {
                 self.shared
@@ -731,7 +785,12 @@ impl Drop for DiskCache {
 }
 
 fn default_disk_capacity(path: &Path) -> eyre::Result<u64> {
-    let stat = rustix::fs::statvfs(path)?;
+    let stat = rustix::fs::statvfs(path).map_err(|err| {
+        eyre::Report::new(err).wrap_err(format!(
+            "failed to stat filesystem capacity for disk cache directory {}",
+            path.display()
+        ))
+    })?;
     let block_size = if stat.f_frsize > 0 {
         stat.f_frsize
     } else if stat.f_bsize > 0 {
@@ -747,17 +806,39 @@ fn default_disk_capacity(path: &Path) -> eyre::Result<u64> {
 fn try_enable_direct_io(file: &File, dir: &Path) -> bool {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
-    if let Err(err) = fcntl_getfl(file).and_then(|flags| fcntl_setfl(file, flags | OFlags::DIRECT))
-    {
+    let orig_flags = match fcntl_getfl(file) {
+        Ok(flags) => flags,
+        Err(err) => {
+            warn!(
+                ?dir,
+                %err,
+                "failed to read file flags for disk cache; falling back to buffered disk I/O"
+            );
+            return false;
+        }
+    };
+    if let Err(err) = fcntl_setfl(file, orig_flags | OFlags::DIRECT) {
         warn!(
             ?dir,
             %err,
-            "O_DIRECT unsupported on disk cache filesystem, falling back to buffered disk I/O"
+            "O_DIRECT unsupported on disk cache filesystem; falling back to buffered disk I/O"
         );
-        false
-    } else {
-        true
+        return false;
     }
+    let probe = zeroed_aligned_buf(IO_ALIGN);
+    let probe_res = file
+        .write_all_at(probe.as_slice(), 0)
+        .and_then(|()| read_aligned_exact_at(file, 0, IO_ALIGN).map(|_| ()));
+    if let Err(err) = probe_res {
+        warn!(
+            ?dir,
+            %err,
+            "4 KiB O_DIRECT probe failed; falling back to buffered disk I/O"
+        );
+        let _ = fcntl_setfl(file, orig_flags);
+        return false;
+    }
+    true
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -767,7 +848,9 @@ fn try_enable_direct_io(_file: &File, _dir: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn preallocate_ephemeral_file(file: &File, dir: &Path, len: u64) -> eyre::Result<()> {
-    match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, len) {
+    match rustix::io::retry_on_intr(|| {
+        rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, len)
+    }) {
         Ok(()) => Ok(()),
         Err(err)
             if err == rustix::io::Errno::OPNOTSUPP
@@ -974,9 +1057,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
                         let _ = reply.send(None);
                     }
                     Err(DecodeError::Corrupt) => {
-                        shared
-                            .index
-                            .remove_if_matches(hash128, loc.region_id, loc.generation);
+                        shared.index.remove_if_exact(hash128, loc);
                         warn!(
                             region = loc.region_id,
                             offset = loc.offset,
@@ -989,6 +1070,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
                 }
             }
             Err(err) => {
+                shared.index.remove_if_exact(hash128, loc);
                 warn!(
                     %err,
                     region = loc.region_id,
@@ -1022,6 +1104,7 @@ struct WriterState<'a> {
     filled_ring: VecDeque<u32>,
     free_regions: VecDeque<u32>,
     region_hashes: Vec<Vec<[u64; 2]>>,
+    total_region_hashes: u64,
     region_bytes: Vec<u64>,
 }
 
@@ -1040,6 +1123,7 @@ impl<'a> WriterState<'a> {
             filled_ring: VecDeque::with_capacity(total),
             free_regions: VecDeque::new(),
             region_hashes: (0..total).map(|_| Vec::new()).collect(),
+            total_region_hashes: 0,
             region_bytes: vec![0; total],
         }
     }
@@ -1064,7 +1148,9 @@ impl<'a> WriterState<'a> {
         let region = &self.shared.regions[region_idx];
 
         let old_gen = region.begin_reclaim_and_wait();
-        for hash128 in std::mem::take(&mut self.region_hashes[region_idx]) {
+        let hashes = std::mem::take(&mut self.region_hashes[region_idx]);
+        self.total_region_hashes -= hashes.len() as u64;
+        for hash128 in hashes {
             self.shared
                 .index
                 .remove_if_matches(hash128, oldest, old_gen);
@@ -1081,7 +1167,14 @@ impl<'a> WriterState<'a> {
     }
 
     fn enforce_index_cap(&mut self, incoming: u64) {
-        while self.shared.index.entry_count() + incoming > self.shared.max_entries {
+        while self
+            .shared
+            .index
+            .entry_count()
+            .max(self.total_region_hashes)
+            + incoming
+            > self.shared.max_entries
+        {
             let Some(reclaimed) = self.reclaim_oldest(DiskReclaimReason::IndexLimit) else {
                 break;
             };
@@ -1153,6 +1246,7 @@ impl<'a> WriterState<'a> {
                     };
                     self.shared.index.insert(entry.hash128, loc);
                     self.region_hashes[region_idx].push(entry.hash128);
+                    self.total_region_hashes += 1;
                     self.shared.metrics.record_write(if entry.reinserted {
                         DiskWriteOutcome::Reinserted
                     } else {
@@ -1252,7 +1346,7 @@ mod tests {
             Arc,
             atomic::{AtomicU64, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use bytes::Bytes;
@@ -1262,9 +1356,9 @@ mod tests {
 
     use super::{
         DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver, DiskReadOutcome,
-        DiskReclaimReason, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN,
-        MIN_INDEX_ENTRIES, REGION_SIZE, ReadJob, ReadQueue, RegionState, SlotLocation,
-        decode_entry, encode_entry, entry_encoded_len, resolve_max_index_entries,
+        DiskReclaimReason, DiskShared, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN,
+        MIN_INDEX_ENTRIES, REGION_SIZE, ReadJob, ReadQueue, RegionState, SlotLocation, WriteItem,
+        WriterState, decode_entry, encode_entry, entry_encoded_len, resolve_max_index_entries,
         zeroed_aligned_buf,
     };
     use crate::{
@@ -1490,11 +1584,23 @@ mod tests {
             hot_val
         );
 
-        // Fill regions 1, 2, and start region 3 (epochs 2, 3, 4) -> region 0 is in oldest 25%.
-        for i in 4..13u64 {
+        // Fill region 1 (2 of 4 regions = 50%): below pressure threshold, re-evicting hot_key
+        // skips rather than amplifying writes during cold warmup.
+        for i in 4..8u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
             disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
-            if i % 4 == 3 {
+        }
+        disk.flush().await;
+        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        disk.flush().await;
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.reinserted.load(Ordering::Relaxed), 0);
+
+        // Fill region 2 and start region 3 (>= 75% capacity) -> region 0 is in oldest 25%.
+        for i in 8..13u64 {
+            let (k, v) = make_entry(i, PAGE_SIZE as usize);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            if i == 11 {
                 disk.flush().await;
             }
         }
@@ -1607,6 +1713,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_physical_writes_stay_bounded_under_index_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let file = tempfile::tempfile_in(dir.path()).unwrap();
+        let regions = (0..4)
+            .map(|_| Arc::new(RegionState::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        regions[0].write_epoch.store(1, Ordering::Release);
+        let shared = DiskShared {
+            file,
+            index: DiskIndex::new(),
+            regions,
+            current_epoch: AtomicU64::new(1),
+            oldest_live_epoch: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(0),
+            max_entries: 40,
+            metrics: obs.clone(),
+        };
+
+        let mut writer = WriterState::new(&shared);
+        let (dup_k, dup_v) = make_entry(999, 512);
+        let dup_item = WriteItem {
+            encoded_len: entry_encoded_len(&dup_k, &dup_v),
+            hash128: hash_key_128(&dup_k),
+            key: dup_k,
+            value: dup_v,
+            reinserted: false,
+        };
+        for _ in 0..60 {
+            writer.stage_item(&dup_item);
+        }
+        writer.flush_staging();
+
+        assert_eq!(shared.index.entry_count(), 1);
+        assert!(writer.total_region_hashes <= 40);
+        assert!(obs.reclaims_index.load(Ordering::Relaxed) >= 1);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_reads_and_ring_wraparound_never_corrupt() {
         use std::sync::atomic::AtomicBool;
@@ -1676,7 +1822,12 @@ mod tests {
         }
         disk.flush().await;
 
+        let deadline = Instant::now() + Duration::from_secs(10);
         while post_reclaim_hits.load(Ordering::Relaxed) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for post-reclaim hits"
+            );
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         stop.store(true, Ordering::Release);
@@ -1838,6 +1989,11 @@ mod tests {
             val
         );
 
+        let stale_loc = disk
+            .shared
+            .index
+            .get(hash128)
+            .expect("indexed before corrupt");
         // Use a 4 KiB-aligned read/write so corruption injection works under O_DIRECT on Linux.
         let mut block = zeroed_aligned_buf(IO_ALIGN);
         disk.shared
@@ -1855,6 +2011,10 @@ mod tests {
 
         disk.enqueue_evicted(key.clone(), hash128, val.clone());
         disk.flush().await;
+
+        // A delayed corrupt report for the old offset must not evict the repaired entry in the
+        // same region and generation.
+        disk.shared.index.remove_if_exact(hash128, stale_loc);
         assert_eq!(
             disk.read(Priority::Normal, key.clone(), hash128)
                 .await
@@ -1874,7 +2034,27 @@ mod tests {
             let normal_max = max_len.saturating_sub(reserve_high).max(1);
             let mut model_high = VecDeque::new();
             let mut model_normal = VecDeque::new();
+            let mut model_high_streak = 0usize;
             let mut next_id = 0u64;
+
+            let pop_model =
+                |high: &mut VecDeque<u64>, normal: &mut VecDeque<u64>, streak: &mut usize| {
+                    if !normal.is_empty()
+                        && (high.is_empty() || *streak >= super::HIGH_BURST_BEFORE_NORMAL)
+                    {
+                        *streak = 0;
+                        normal.pop_front()
+                    } else if let Some(id) = high.pop_front() {
+                        if normal.is_empty() {
+                            *streak = 0;
+                        } else {
+                            *streak += 1;
+                        }
+                        Some(id)
+                    } else {
+                        None
+                    }
+                };
 
             let make_job = |id: u64| {
                 let (key, _) = make_entry(id, 64);
@@ -1920,7 +2100,7 @@ mod tests {
                     }
                     _ => {
                         if let Some(expected_id) =
-                            model_high.pop_front().or_else(|| model_normal.pop_front())
+                            pop_model(&mut model_high, &mut model_normal, &mut model_high_streak)
                         {
                             let popped = queue.pop_blocking().unwrap();
                             prop_assert_eq!(&*popped.key.object, format!("obj-{expected_id}"));
@@ -1930,7 +2110,7 @@ mod tests {
             }
 
             while let Some(expected_id) =
-                model_high.pop_front().or_else(|| model_normal.pop_front())
+                pop_model(&mut model_high, &mut model_normal, &mut model_high_streak)
             {
                 let popped = queue.pop_blocking().unwrap();
                 prop_assert_eq!(&*popped.key.object, format!("obj-{expected_id}"));
