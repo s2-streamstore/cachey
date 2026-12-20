@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/s2-streamstore/cachey/compare/0.15.0...0.16.0) - 2026-12-20
+
+### Added
+
+- [**breaking**] isolate backend priorities and RAM-only cache tiering ([#257](https://github.com/s2-streamstore/cachey/pull/257))
+
 ## [0.15.0](https://github.com/s2-streamstore/cachey/compare/0.14.2...0.15.0) - 2026-12-19
 
 ### Added
