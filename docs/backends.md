@@ -100,7 +100,7 @@ async fn serve(local: impl cachey::object_store::Backend) -> eyre::Result<()> {
 ```
 
 - `with_cache_tier(CacheTier::MemoryOnly)` keeps reads in memory only: misses skip disk and evicted entries are dropped. Set this for low-latency or short-lived backends such as S3 Express.
-- `with_priority(Priority::High)` gives the client an isolated memory partition (`--high-priority-memory-percent`, default `25%` when both priorities are registered) and reserved download/response headroom (`--high-priority-reserve-percent`, default `25%`), allowing `High` to burst into idle normal admission capacity and wake ahead of normal waiters.
+- `with_priority(Priority::High)` gives the client an isolated memory partition (`--high-priority-memory-percent`, default `60%` when both priorities are registered) and reserved download/response headroom (`--high-priority-reserve-percent`, default `25%`), allowing `High` to burst into idle normal admission capacity and wake ahead of normal waiters.
 - `Priority` and `CacheTier` are orthogonal: both priorities support `MemoryAndDisk` and `MemoryOnly`. When both use disk, disk capacity is shared while disk read queueing favors `Priority::High`. Backends with different `Priority` or `CacheTier` settings should use distinct object `kind`s.
 
 Unset timeout and hedge overrides inherit `ServiceConfig::download_limits` (including CLI flags passed to `server::run`). Invalid overrides are rejected by `CacheyService::new`.

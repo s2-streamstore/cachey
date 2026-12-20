@@ -20,10 +20,10 @@ pub(crate) use singleflight::{LookupOutcome, SingleflightError};
 
 use crate::{
     service::PAGE_SIZE,
-    types::{DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT, ObjectKey, ObjectKind, Priority, ReplicaName},
+    types::{ObjectKey, ObjectKind, Priority, ReplicaName},
 };
 
-pub const DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT: u8 = DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT;
+pub const DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT: u8 = 60;
 
 const TARGET_SHARD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SHARDS: usize = 16;

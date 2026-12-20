@@ -132,7 +132,7 @@ Options:
       --memory <MEMORY>
           Maximum memory to use for cache (e.g., "512MiB", "2GB", "1.5GiB") [default: 4GiB]
       --high-priority-memory-percent <HIGH_PRIORITY_MEMORY_PERCENT>
-          Percentage of cache memory partitioned for high-priority backends when both priority classes are registered (1-99) [default: 25]
+          Percentage of cache memory partitioned for high-priority backends when both priority classes are registered (1-99) [default: 60]
       --disk-path <DISK_PATH>
           Directory for ephemeral disk cache storage (cleared automatically on exit)
       --disk-capacity <DISK_CAPACITY>

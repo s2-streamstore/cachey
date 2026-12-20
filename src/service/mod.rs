@@ -2738,7 +2738,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::high_cache_partition(32, 2 * PAGE_SIZE, 4, 2 * PAGE_SIZE, "high-priority cache memory")]
+    #[case::normal_cache_partition(
+        32,
+        2 * PAGE_SIZE,
+        4,
+        2 * PAGE_SIZE,
+        "normal-priority cache memory"
+    )]
     #[case::normal_download_memory(
         64,
         PAGE_SIZE,
