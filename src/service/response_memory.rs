@@ -1,9 +1,6 @@
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -213,8 +210,6 @@ impl Drop for BudgetWaitGuard<'_> {
         let wakeups = {
             let mut state = self.admission.state.lock();
             state.remove_waiter(self.priority, self.id, self.bytes);
-            let idx = self.priority.index();
-            self.admission.waiting_count[idx].store(state.waiters[idx].len(), Ordering::Release);
             state.collect_wakeups(
                 self.admission.max_bytes,
                 self.admission.normal_max_bytes,
@@ -230,8 +225,6 @@ pub(crate) struct ResponseAdmission {
     max_bytes: u64,
     normal_max_bytes: u64,
     admission_timeout: Duration,
-    reserved_bytes: [AtomicU64; Priority::COUNT],
-    waiting_count: [AtomicUsize; Priority::COUNT],
     state: Mutex<BudgetState>,
 }
 
@@ -241,8 +234,6 @@ impl ResponseAdmission {
             max_bytes: limits.max_inflight_bytes,
             normal_max_bytes: limits.normal_max_bytes(),
             admission_timeout: limits.admission_timeout,
-            reserved_bytes: [AtomicU64::new(0), AtomicU64::new(0)],
-            waiting_count: [AtomicUsize::new(0), AtomicUsize::new(0)],
             state: Mutex::new(BudgetState::default()),
         })
     }
@@ -254,21 +245,25 @@ impl ResponseAdmission {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reserved_bytes(&self, priority: Priority) -> u64 {
-        self.reserved_bytes[priority.index()].load(Ordering::Relaxed)
+        self.state.lock().reserved_bytes[priority.index()]
     }
 
+    #[cfg(test)]
     pub(crate) fn waiting(&self, priority: Priority) -> usize {
-        self.waiting_count[priority.index()].load(Ordering::Acquire)
+        self.state.lock().waiters[priority.index()].len()
     }
 
     pub(crate) fn memory_stats(&self) -> [(Priority, u64, u64, usize); Priority::COUNT] {
+        let state = self.state.lock();
         Priority::ALL.map(|priority| {
+            let idx = priority.index();
             (
                 priority,
-                self.reserved_bytes(priority),
+                state.reserved_bytes[idx],
                 self.limit_bytes(priority),
-                self.waiting(priority),
+                state.waiters[idx].len(),
             )
         })
     }
@@ -304,17 +299,11 @@ impl ResponseAdmission {
     }
 
     pub(crate) fn is_saturated(&self, priority: Priority, bytes: u64) -> bool {
-        if priority == Priority::Normal && self.waiting(Priority::High) > 0 {
+        let state = self.state.lock();
+        if priority == Priority::Normal && !state.waiters[Priority::High.index()].is_empty() {
             return true;
         }
-        let normal = self.reserved_bytes[Priority::Normal.index()].load(Ordering::Acquire);
-        let high = self.reserved_bytes[Priority::High.index()].load(Ordering::Acquire);
-        let total_free = self.max_bytes.saturating_sub(normal.saturating_add(high));
-        let available = match priority {
-            Priority::High => total_free,
-            Priority::Normal => self.normal_max_bytes.saturating_sub(normal).min(total_free),
-        };
-        available < bytes
+        state.free_bytes(priority, self.max_bytes, self.normal_max_bytes) < bytes
     }
 
     fn new_permit(self: &Arc<Self>, priority: Priority, bytes: u64) -> ResponsePermit {
@@ -328,9 +317,7 @@ impl ResponseAdmission {
     fn release_bytes(&self, priority: Priority, bytes: u64) {
         let wakeups = {
             let mut state = self.state.lock();
-            let idx = priority.index();
-            state.reserved_bytes[idx] -= bytes;
-            self.reserved_bytes[idx].store(state.reserved_bytes[idx], Ordering::Release);
+            state.reserved_bytes[priority.index()] -= bytes;
             state.collect_wakeups(self.max_bytes, self.normal_max_bytes, None)
         };
         wake_all(wakeups);
@@ -348,8 +335,24 @@ impl ResponseAdmission {
         if !state.try_reserve(priority, bytes, self.max_bytes, self.normal_max_bytes) {
             return None;
         }
-        let idx = priority.index();
-        self.reserved_bytes[idx].store(state.reserved_bytes[idx], Ordering::Release);
+        drop(state);
+        Some(self.new_permit(priority, bytes))
+    }
+
+    fn try_acquire_prefetch(
+        self: &Arc<Self>,
+        priority: Priority,
+        bytes: u64,
+    ) -> Option<ResponsePermit> {
+        if bytes > self.limit_bytes(priority) {
+            return None;
+        }
+        let mut state = self.state.lock();
+        if !state.waiters[priority.index()].is_empty()
+            || !state.try_reserve(priority, bytes, self.max_bytes, self.normal_max_bytes)
+        {
+            return None;
+        }
         drop(state);
         Some(self.new_permit(priority, bytes))
     }
@@ -382,7 +385,6 @@ impl ResponseAdmission {
         let (waiter_id, notify) = {
             let mut state = self.state.lock();
             if state.try_reserve(priority, bytes, self.max_bytes, self.normal_max_bytes) {
-                self.reserved_bytes[idx].store(state.reserved_bytes[idx], Ordering::Release);
                 return Ok(self.new_permit(priority, bytes));
             }
             if Instant::now() >= deadline
@@ -400,7 +402,6 @@ impl ResponseAdmission {
                 bytes,
                 notify: Arc::clone(&notify),
             });
-            self.waiting_count[idx].store(state.waiters[idx].len(), Ordering::Release);
             (id, notify)
         };
         super::metrics::response_memory_wait(priority);
@@ -422,8 +423,6 @@ impl ResponseAdmission {
                 let mut state = self.state.lock();
                 if state.try_reserve(priority, bytes, self.max_bytes, self.normal_max_bytes) {
                     state.remove_waiter(priority, waiter_id, bytes);
-                    self.reserved_bytes[idx].store(state.reserved_bytes[idx], Ordering::Release);
-                    self.waiting_count[idx].store(state.waiters[idx].len(), Ordering::Release);
                     guard.active = false;
                     let wakeups = if priority == Priority::High
                         && state.waiters[Priority::High.index()].is_empty()
@@ -542,8 +541,9 @@ impl StreamBudget {
                 _budget: Arc::clone(self),
             });
         }
-        if self.admission.waiting(self.priority) == 0
-            && let Some(permit) = self.admission.try_acquire(self.priority, prefetch_bytes)
+        if let Some(permit) = self
+            .admission
+            .try_acquire_prefetch(self.priority, prefetch_bytes)
         {
             return StreamChunkPermit::Global(permit);
         }

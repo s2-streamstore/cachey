@@ -471,8 +471,8 @@ impl FetchPlan {
 }
 
 impl CacheyService {
-    /// Builds a cache service. Without a disk cache, cache fills run on the Tokio runtime active
-    /// when constructed.
+    /// Builds a cache service. Without a disk cache, hybrid cache fills run on the Tokio runtime
+    /// active when constructed; [`CacheTier::MemoryOnly`] fills run on the caller's Tokio runtime.
     pub async fn new(
         mut config: ServiceConfig,
         server_handle: axum_server::Handle<SocketAddr>,
