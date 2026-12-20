@@ -34,7 +34,7 @@ pub(crate) const REGION_SIZE: u64 = 4 * PAGE_SIZE + REGION_HEADROOM_BYTES;
 const _: () = assert!(REGION_SIZE.is_multiple_of(IO_ALIGN as u64));
 const MIN_REGIONS: usize = 2;
 const WRITE_BUF_BYTES: usize = PAGE_SIZE as usize + 16 * 1024;
-pub(crate) const WRITE_QUEUE_MAX_BYTES: u64 = REGION_SIZE;
+pub(crate) const WRITE_QUEUE_MAX_BYTES: u64 = 2 * REGION_SIZE;
 const READ_QUEUE_MAX_LEN: usize = 128;
 const READ_QUEUE_HIGH_RESERVE: usize = 32;
 const READ_MAX_INFLIGHT_BYTES: u64 = 256 * 1024 * 1024;
@@ -383,13 +383,18 @@ impl WriteQueue {
         }
     }
 
-    fn try_push(&self, item: WriteItem) -> bool {
+    fn try_push(&self, item: WriteItem, protected: bool) -> bool {
         let mut state = self.state.lock();
         if state.closed {
             return false;
         }
         let item_bytes = item.encoded_len as u64;
-        if !state.commands.is_empty() && state.queued_bytes + item_bytes > self.max_bytes {
+        let limit = if protected {
+            self.max_bytes
+        } else {
+            self.max_bytes / 2
+        };
+        if !state.commands.is_empty() && state.queued_bytes.saturating_add(item_bytes) > limit {
             return false;
         }
         state.queued_bytes += item_bytes;
@@ -791,7 +796,13 @@ impl DiskCache {
         }
     }
 
-    pub(crate) fn enqueue_evicted(&self, key: CacheKey, hash128: [u64; 2], value: CacheValue) {
+    pub(crate) fn enqueue_evicted(
+        &self,
+        key: CacheKey,
+        hash128: [u64; 2],
+        value: CacheValue,
+        from_main: bool,
+    ) {
         let reinserted = if let Some(origin_epoch) =
             self.shared.index.get(hash128).and_then(|loc| {
                 self.shared.regions[loc.region_id as usize].live_write_epoch(loc.generation)
@@ -820,6 +831,7 @@ impl DiskCache {
             false
         };
 
+        let protected = from_main || reinserted;
         let encoded_len = entry_encoded_len(&key, &value);
         let item = WriteItem {
             key,
@@ -828,7 +840,7 @@ impl DiskCache {
             reinserted,
             encoded_len,
         };
-        if !self.write_queue.try_push(item) {
+        if !self.write_queue.try_push(item, protected) {
             self.shared
                 .metrics
                 .record_write(DiskWriteOutcome::DroppedQueueFull);
@@ -1480,9 +1492,9 @@ mod tests {
     use super::{
         DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver, DiskReadOutcome,
         DiskReclaimReason, DiskShared, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN,
-        MIN_INDEX_ENTRIES, REGION_SIZE, ReadQueue, RegionState, SlotLocation, WriteItem,
-        WriterState, decode_entry, encode_entry, entry_encoded_len, resolve_max_index_entries,
-        zeroed_aligned_buf,
+        MIN_INDEX_ENTRIES, REGION_SIZE, ReadQueue, RegionState, SlotLocation, WriteCommand,
+        WriteItem, WriteQueue, WriterState, decode_entry, encode_entry, entry_encoded_len,
+        resolve_max_index_entries, zeroed_aligned_buf,
     };
     use crate::{
         cache::{
@@ -1499,6 +1511,7 @@ mod tests {
         written: AtomicU64,
         skipped_resident: AtomicU64,
         reinserted: AtomicU64,
+        dropped_queue_full: AtomicU64,
         hits: AtomicU64,
         misses: AtomicU64,
         corrupt: AtomicU64,
@@ -1524,7 +1537,10 @@ mod tests {
                 DiskWriteOutcome::Reinserted => {
                     self.reinserted.fetch_add(1, Ordering::Relaxed);
                 }
-                DiskWriteOutcome::DroppedQueueFull | DiskWriteOutcome::Error => {}
+                DiskWriteOutcome::DroppedQueueFull => {
+                    self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskWriteOutcome::Error => {}
             }
         }
 
@@ -1650,7 +1666,7 @@ mod tests {
             .collect();
 
         for (key, value) in &pages {
-            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone());
+            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone(), false);
         }
         disk.flush().await;
 
@@ -1687,7 +1703,7 @@ mod tests {
             .map(|i| make_entry(i, 4096 + (i as usize % 512)))
             .collect();
         for (key, value) in &entries {
-            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone());
+            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone(), false);
         }
         disk.flush().await;
 
@@ -1711,7 +1727,12 @@ mod tests {
             .expect("hit");
         assert_eq!(val, entries[0].1);
 
-        disk.enqueue_evicted(entries[0].0.clone(), hash_key_128(&entries[0].0), val);
+        disk.enqueue_evicted(
+            entries[0].0.clone(),
+            hash_key_128(&entries[0].0),
+            val,
+            false,
+        );
         disk.flush().await;
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 0);
@@ -1734,10 +1755,15 @@ mod tests {
         .unwrap();
 
         let (hot_key, hot_val) = make_entry(0, PAGE_SIZE as usize);
-        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        disk.enqueue_evicted(
+            hot_key.clone(),
+            hash_key_128(&hot_key),
+            hot_val.clone(),
+            false,
+        );
         for i in 1..4u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
         }
         disk.flush().await;
 
@@ -1751,10 +1777,15 @@ mod tests {
         // At 50% capacity (2 of 4 regions), re-evicting hot_key skips during cold warmup.
         for i in 4..8u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
         }
         disk.flush().await;
-        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        disk.enqueue_evicted(
+            hot_key.clone(),
+            hash_key_128(&hot_key),
+            hot_val.clone(),
+            false,
+        );
         disk.flush().await;
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 0);
@@ -1762,20 +1793,25 @@ mod tests {
         // Reaching >= 75% capacity activates oldest-quarter second-chance reinsertion.
         for i in 8..13u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
             if i == 11 {
                 disk.flush().await;
             }
         }
         disk.flush().await;
 
-        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        disk.enqueue_evicted(
+            hot_key.clone(),
+            hash_key_128(&hot_key),
+            hot_val.clone(),
+            false,
+        );
         disk.flush().await;
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
 
         for i in 13..18u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
             if i == 15 {
                 disk.flush().await;
             }
@@ -1819,7 +1855,7 @@ mod tests {
 
         for i in 0..30u64 {
             let (k, v) = make_entry(i, 512);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
         }
         disk.flush().await;
         assert_eq!(obs.reclaims_index.load(Ordering::Relaxed), 0);
@@ -1827,9 +1863,19 @@ mod tests {
         // Under index pressure the live ring spans only 2 epochs: region 0 is in the oldest 25%
         // of the live span (reinserted), while region 1 is fresh (skipped).
         let (hot_key, hot_val) = make_entry(0, 512);
-        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        disk.enqueue_evicted(
+            hot_key.clone(),
+            hash_key_128(&hot_key),
+            hot_val.clone(),
+            false,
+        );
         let (fresh_key, fresh_val) = make_entry(25, 512);
-        disk.enqueue_evicted(fresh_key.clone(), hash_key_128(&fresh_key), fresh_val);
+        disk.enqueue_evicted(
+            fresh_key.clone(),
+            hash_key_128(&fresh_key),
+            fresh_val,
+            false,
+        );
         disk.flush().await;
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
@@ -1838,7 +1884,7 @@ mod tests {
         // triggers IndexLimit reclaim of region 0 without yet reclaiming region 1.
         for i in 30..50u64 {
             let (k, v) = make_entry(i, 512);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
         }
         disk.flush().await;
 
@@ -1934,7 +1980,7 @@ mod tests {
         // Seed initial entries so concurrent readers observe real hits from the start.
         for id in 0..8u64 {
             let (k, v) = make_entry(id, 4 * 1024 * 1024);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
         }
         disk.flush().await;
 
@@ -1973,7 +2019,7 @@ mod tests {
         // readers run continuously across reclamation.
         for id in 8..64u64 {
             let (k, v) = make_entry(id, 4 * 1024 * 1024);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
             if id % 8 == 7 {
                 disk.flush().await;
             }
@@ -2138,7 +2184,7 @@ mod tests {
 
         let (key, val) = make_entry(7, 8192);
         let hash128 = hash_key_128(&key);
-        disk.enqueue_evicted(key.clone(), hash128, val.clone());
+        disk.enqueue_evicted(key.clone(), hash128, val.clone(), false);
         disk.flush().await;
         assert_eq!(
             disk.read(Priority::Normal, key.clone(), hash128)
@@ -2167,7 +2213,7 @@ mod tests {
         );
         assert_eq!(obs.corrupt.load(Ordering::Relaxed), 1);
 
-        disk.enqueue_evicted(key.clone(), hash128, val.clone());
+        disk.enqueue_evicted(key.clone(), hash128, val.clone(), false);
         disk.flush().await;
 
         // A delayed corrupt report for the old offset must not evict the repaired entry in the
@@ -2233,7 +2279,180 @@ mod tests {
         assert_eq!(state.inflight_high_bytes, 0);
     }
 
+    #[test]
+    fn enqueue_evicted_reserves_upper_write_queue_half_for_main_and_reinserts() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let file = tempfile::tempfile_in(dir.path()).unwrap();
+        let regions = (0..4)
+            .map(|_| Arc::new(RegionState::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        regions[0].write_epoch.store(1, Ordering::Release);
+
+        // Make all test entries identical in encoded length so 4 items fill 100% and 2 fill 50%.
+        let (reinsert_k, reinsert_v) = make_entry(10, 512);
+        let item_len = entry_encoded_len(&reinsert_k, &reinsert_v) as u64;
+
+        let shared = Arc::new(DiskShared {
+            file,
+            index: DiskIndex::new(),
+            regions,
+            current_epoch: AtomicU64::new(5),
+            oldest_live_epoch: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(3 * REGION_SIZE),
+            max_entries: 100,
+            metrics: obs.clone(),
+        });
+        shared.index.insert(
+            hash_key_128(&reinsert_k),
+            SlotLocation {
+                region_id: 0,
+                generation: 1,
+                offset: 0,
+                len: item_len as u32,
+            },
+        );
+
+        let disk = DiskCache {
+            shared,
+            write_queue: Arc::new(WriteQueue::new(4 * item_len)),
+            read_queue: Arc::new(ReadQueue::new(4, 0, u64::MAX, 0)),
+            workers: Vec::new(),
+        };
+
+        // Two small-queue evictions fill the unprotected 50% cap; a third is dropped.
+        for id in [11u64, 12] {
+            let (k, v) = make_entry(id, 512);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+        }
+        assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 0);
+
+        let (dropped_small_k, dropped_small_v) = make_entry(13, 512);
+        disk.enqueue_evicted(
+            dropped_small_k.clone(),
+            hash_key_128(&dropped_small_k),
+            dropped_small_v,
+            false,
+        );
+        assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 1);
+
+        // A main eviction and an oldest-quarter reinsert (even with from_main=false) both fit in
+        // the reserved upper half, then a further main eviction drops at 100%.
+        let (main_k, main_v) = make_entry(14, 512);
+        disk.enqueue_evicted(main_k.clone(), hash_key_128(&main_k), main_v, true);
+        disk.enqueue_evicted(
+            reinsert_k.clone(),
+            hash_key_128(&reinsert_k),
+            reinsert_v,
+            false,
+        );
+        assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 1);
+
+        let (overflow_main_k, overflow_main_v) = make_entry(15, 512);
+        disk.enqueue_evicted(
+            overflow_main_k.clone(),
+            hash_key_128(&overflow_main_k),
+            overflow_main_v,
+            true,
+        );
+        assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 2);
+
+        let mut queued = Vec::new();
+        while let Some(WriteCommand::Entry(item)) = disk.write_queue.try_pop() {
+            queued.push((item.key.object.to_string(), item.reinserted));
+        }
+        assert_eq!(
+            queued,
+            vec![
+                ("obj-11".to_owned(), false),
+                ("obj-12".to_owned(), false),
+                ("obj-14".to_owned(), false),
+                ("obj-10".to_owned(), true),
+            ]
+        );
+    }
+
     proptest! {
+        #[test]
+        fn prop_write_queue_reserves_upper_half_for_protected_items(
+            max_bytes in 64u64..=1024,
+            ops in collection::vec((0u8..3, 60usize..=400), 1..200),
+        ) {
+            let queue = WriteQueue::new(max_bytes);
+            let mut model_queue = VecDeque::<(u64, u64)>::new();
+            let mut model_bytes = 0u64;
+            let mut next_id = 0u64;
+
+            for (op, item_len) in ops {
+                match op {
+                    0 | 1 => {
+                        let protected = op == 1;
+                        next_id += 1;
+                        let (key, value) = make_entry(next_id, 1);
+                        let item = WriteItem {
+                            hash128: hash_key_128(&key),
+                            key,
+                            value,
+                            reinserted: false,
+                            encoded_len: item_len,
+                        };
+                        let limit = if protected { max_bytes } else { max_bytes / 2 };
+                        let expected_ok = model_queue.is_empty()
+                            || model_bytes.saturating_add(item_len as u64) <= limit;
+                        prop_assert_eq!(queue.try_push(item, protected), expected_ok);
+                        if expected_ok {
+                            model_bytes += item_len as u64;
+                            model_queue.push_back((next_id, item_len as u64));
+                        }
+                    }
+                    _ => {
+                        let expected = model_queue.pop_front();
+                        match (queue.try_pop(), expected) {
+                            (Some(WriteCommand::Entry(item)), Some((expected_id, expected_len))) => {
+                                model_bytes -= expected_len;
+                                prop_assert_eq!(&*item.key.object, format!("obj-{expected_id}"));
+                                prop_assert_eq!(item.encoded_len as u64, expected_len);
+                            }
+                            (None, None) => {}
+                            (actual, expected) => {
+                                prop_assert!(
+                                    false,
+                                    "pop mismatch: actual={} expected={expected:?}",
+                                    actual.is_some()
+                                );
+                            }
+                        }
+                    }
+                }
+                prop_assert_eq!(queue.state.lock().queued_bytes, model_bytes);
+            }
+
+            while let Some((expected_id, expected_len)) = model_queue.pop_front() {
+                let Some(WriteCommand::Entry(item)) = queue.try_pop() else {
+                    prop_assert!(false, "expected queued entry");
+                    unreachable!();
+                };
+                model_bytes -= expected_len;
+                prop_assert_eq!(&*item.key.object, format!("obj-{expected_id}"));
+                prop_assert_eq!(queue.state.lock().queued_bytes, model_bytes);
+            }
+            prop_assert!(queue.try_pop().is_none());
+            prop_assert_eq!(model_bytes, 0);
+            prop_assert_eq!(queue.state.lock().queued_bytes, 0);
+
+            queue.close();
+            let (key, value) = make_entry(next_id + 1, 1);
+            let item = WriteItem {
+                hash128: hash_key_128(&key),
+                key,
+                value,
+                reinserted: false,
+                encoded_len: 64,
+            };
+            prop_assert!(!queue.try_push(item, true));
+        }
+
         #[test]
         fn prop_read_queue_prioritizes_high_and_enforces_reserve(
             max_len in 1usize..=16,

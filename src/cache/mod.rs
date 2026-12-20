@@ -473,7 +473,12 @@ fn dispatch_evictions<V: CacheEntry>(
         if !item.disk_eligible {
             continue;
         }
-        disk.enqueue_evicted(item.key, item.hash128, item.value.cache_value().clone());
+        disk.enqueue_evicted(
+            item.key,
+            item.hash128,
+            item.value.cache_value().clone(),
+            item.from_main,
+        );
     }
 }
 
@@ -1016,7 +1021,7 @@ mod tests {
         )
         .unwrap();
 
-        let count = WRITE_QUEUE_MAX_BYTES / PAGE_SIZE;
+        let count = (WRITE_QUEUE_MAX_BYTES / 2) / PAGE_SIZE;
         let pages: Vec<_> = (0..count)
             .map(|id| page_entry("segments", id, id as u8, PAGE_SIZE as usize))
             .collect();

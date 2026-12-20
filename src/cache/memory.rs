@@ -59,6 +59,7 @@ pub(crate) struct Evicted<K, V> {
     pub(crate) hash128: [u64; 2],
     pub(crate) value: Arc<V>,
     pub(crate) disk_eligible: bool,
+    pub(crate) from_main: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +196,7 @@ where
                 hash128: entry.hash128,
                 value: entry.value,
                 disk_eligible: entry.disk_eligible,
+                from_main: false,
             });
             return;
         }
@@ -223,6 +225,7 @@ where
                 hash128: entry.hash128,
                 value: entry.value,
                 disk_eligible: entry.disk_eligible,
+                from_main: true,
             });
             return;
         }
@@ -316,6 +319,7 @@ where
                 hash128: entry.hash128,
                 value: entry.value,
                 disk_eligible: entry.disk_eligible,
+                from_main: entry.queue == QueueKind::Main,
             });
         }
         self.small.clear();
@@ -503,12 +507,40 @@ mod tests {
         let evicted = cache.insert(11, Arc::new(110), meta(11, 100));
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].key, 1);
+        assert!(!evicted[0].from_main);
 
         cache.insert(1, Arc::new(10), meta(1, 100));
         for cold in 12..40 {
             cache.insert(cold, Arc::new(cold), meta(cold, 100));
         }
         assert_eq!(cache.get(&1, meta(1, 100).hash64).as_deref(), Some(&10));
+    }
+
+    #[test]
+    fn evicted_from_main_distinguishes_small_and_main_queues() {
+        let cache: MemoryCache<u64, u64> = MemoryCache::new(200, 200, 1);
+
+        let m1 = meta(1, 100);
+        cache.insert(1, Arc::new(1), m1);
+        assert_eq!(cache.get(&1, m1.hash64).as_deref(), Some(&1));
+        cache.insert(2, Arc::new(2), meta(2, 100));
+
+        // Key 1 promotes to main; unaccessed key 2 is evicted from small into ghost.
+        let evicted = cache.insert(3, Arc::new(3), meta(3, 100));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, 2);
+        assert!(!evicted[0].from_main);
+
+        // Key 2 returns via ghost directly into main; key 3 is evicted from small.
+        let evicted = cache.insert(2, Arc::new(2), meta(2, 100));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, 3);
+        assert!(!evicted[0].from_main);
+
+        // Full-capacity insert drains main, evicting both promoted key 1 and ghost-hit key 2.
+        let evicted = cache.insert(4, Arc::new(4), meta(4, 200));
+        let summary: Vec<(u64, bool)> = evicted.iter().map(|e| (e.key, e.from_main)).collect();
+        assert_eq!(summary, vec![(1, true), (2, true)]);
     }
 
     proptest! {
