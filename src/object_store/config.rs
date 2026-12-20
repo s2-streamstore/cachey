@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::{retry::RetryConfig, timeout::TimeoutConfig};
 
+use crate::types::{DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT, normal_priority_cap};
+
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadLimits {
     /// Shared timeout for a download's copies to one replica, from first admission through
@@ -16,6 +18,9 @@ pub struct DownloadLimits {
     pub max_inflight_requests: u32,
     /// Requested body bytes reserved by active backend requests, separate from the cache.
     pub max_inflight_bytes: u64,
+    /// Percentage of download capacity reserved for [`Priority::High`](crate::types::Priority::High)
+    /// backends when both priority classes are registered (0–99).
+    pub high_priority_reserve_percent: u8,
 }
 
 impl Default for DownloadLimits {
@@ -26,6 +31,7 @@ impl Default for DownloadLimits {
             hedge_budget_percent: 5,
             max_inflight_requests: 1024,
             max_inflight_bytes: 1024 * 1024 * 1024,
+            high_priority_reserve_percent: DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT,
         }
     }
 }
@@ -99,16 +105,29 @@ impl DownloadLimits {
         }
     }
 
+    pub(crate) fn normal_max_bytes(self) -> u64 {
+        normal_priority_cap(self.max_inflight_bytes, self.high_priority_reserve_percent)
+    }
+
+    pub(crate) fn normal_max_requests(self) -> u32 {
+        normal_priority_cap(
+            u64::from(self.max_inflight_requests),
+            self.high_priority_reserve_percent,
+        ) as u32
+    }
+
     pub(crate) fn validate(self) -> eyre::Result<()> {
         eyre::ensure!(
-            self.max_inflight_requests > 0
-                && self.max_inflight_requests as usize <= tokio::sync::Semaphore::MAX_PERMITS,
-            "max_inflight_requests must fit a positive semaphore capacity"
+            self.max_inflight_requests > 0,
+            "max_inflight_requests must be positive"
         );
         eyre::ensure!(
-            self.max_inflight_bytes > 0
-                && self.max_inflight_bytes <= tokio::sync::Semaphore::MAX_PERMITS as u64,
-            "max_inflight_bytes must fit a positive semaphore capacity"
+            self.max_inflight_bytes > 0 && i64::try_from(self.max_inflight_bytes).is_ok(),
+            "max_inflight_bytes must be positive and fit in a signed 64-bit integer"
+        );
+        eyre::ensure!(
+            self.high_priority_reserve_percent < 100,
+            "high_priority_reserve_percent must be between 0 and 99"
         );
         self.policy().validate()
     }

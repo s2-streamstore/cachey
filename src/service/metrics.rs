@@ -3,15 +3,15 @@ use std::{sync::LazyLock, time::Duration};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use prometheus::{
-    Encoder, GaugeVec, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
+    Encoder, GaugeVec, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     TextEncoder, exponential_buckets, register_gauge_vec, register_gauge_vec_with_registry,
-    register_histogram_vec, register_int_counter, register_int_counter_vec,
-    register_int_counter_vec_with_registry, register_int_gauge,
+    register_histogram_vec, register_int_counter_vec, register_int_counter_vec_with_registry,
+    register_int_gauge, register_int_gauge_vec,
 };
 
 use crate::{
     object_store::{Hedge, Predictions, QUANTILES, REPORTED_SIZES, ReplicaMetrics},
-    types::{ObjectKind, ReplicaName},
+    types::{ObjectKind, Priority, ReplicaName},
 };
 
 static SIZE_LABELS: LazyLock<[String; 4]> =
@@ -348,65 +348,89 @@ pub fn set_connection_count(count: usize) {
     CONNECTION_COUNT.set(count as i64);
 }
 
-static RESPONSE_MEMORY_WAITS: LazyLock<IntCounter> = LazyLock::new(|| {
-    register_int_counter!(
+static RESPONSE_MEMORY_WAITS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "cachey_response_memory_waits_total",
-        "Number of times a request queued waiting for response memory"
+        "Number of times a request queued waiting for response memory",
+        &["priority"]
     )
     .unwrap()
 });
 
-pub fn response_memory_wait() {
-    RESPONSE_MEMORY_WAITS.inc();
+pub fn response_memory_wait(priority: Priority) {
+    RESPONSE_MEMORY_WAITS
+        .with_label_values(&[priority.as_label()])
+        .inc();
 }
 
-pub fn observe_response_memory(reserved_bytes: u64, limit_bytes: u64, waiting: usize) {
-    static RESERVED_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
-        register_int_gauge!(
+pub fn observe_response_memory(stats: &[(Priority, u64, u64, usize)]) {
+    static RESERVED_BYTES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        register_int_gauge_vec!(
             "cachey_response_memory_bytes",
-            "Current body bytes reserved by active HTTP responses"
+            "Current body bytes reserved by active HTTP responses",
+            &["priority"]
         )
         .unwrap()
     });
-    static LIMIT_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
-        register_int_gauge!(
+    static LIMIT_BYTES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        register_int_gauge_vec!(
             "cachey_response_memory_limit_bytes",
-            "Configured response memory limit in bytes"
+            "Effective response memory limit in bytes per priority (do not sum across priorities)",
+            &["priority"]
         )
         .unwrap()
     });
-    static WAITING: LazyLock<IntGauge> = LazyLock::new(|| {
-        register_int_gauge!(
+    static WAITING: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        register_int_gauge_vec!(
             "cachey_response_memory_waiting",
-            "Current number of requests waiting for response memory"
+            "Current number of requests waiting for response memory",
+            &["priority"]
         )
         .unwrap()
     });
 
-    let _ = &*RESPONSE_MEMORY_WAITS;
-    RESERVED_BYTES.set(i64::try_from(reserved_bytes).unwrap_or(i64::MAX));
-    LIMIT_BYTES.set(i64::try_from(limit_bytes).unwrap_or(i64::MAX));
-    WAITING.set(i64::try_from(waiting).unwrap_or(i64::MAX));
+    for &(priority, reserved_bytes, limit_bytes, waiting) in stats {
+        let label = [priority.as_label()];
+        let _ = RESPONSE_MEMORY_WAITS.with_label_values(&label);
+        RESERVED_BYTES
+            .with_label_values(&label)
+            .set(i64::try_from(reserved_bytes).unwrap_or(i64::MAX));
+        LIMIT_BYTES
+            .with_label_values(&label)
+            .set(i64::try_from(limit_bytes).unwrap_or(i64::MAX));
+        WAITING
+            .with_label_values(&label)
+            .set(i64::try_from(waiting).unwrap_or(i64::MAX));
+    }
 }
 
-pub fn observe_download_memory(reserved_bytes: u64, limit_bytes: u64) {
-    static RESERVED_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
-        register_int_gauge!(
+pub fn observe_download_memory(stats: &[(Priority, u64, u64)]) {
+    static RESERVED_BYTES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        register_int_gauge_vec!(
             "cachey_download_memory_bytes",
-            "Current body bytes reserved by active object-storage downloads"
+            "Current body bytes reserved by active object-storage downloads",
+            &["priority"]
         )
         .unwrap()
     });
-    static LIMIT_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
-        register_int_gauge!(
+    static LIMIT_BYTES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        register_int_gauge_vec!(
             "cachey_download_memory_limit_bytes",
-            "Configured download memory limit in bytes"
+            "Effective download memory limit in bytes per priority (do not sum across priorities)",
+            &["priority"]
         )
         .unwrap()
     });
 
-    RESERVED_BYTES.set(i64::try_from(reserved_bytes).unwrap_or(i64::MAX));
-    LIMIT_BYTES.set(i64::try_from(limit_bytes).unwrap_or(i64::MAX));
+    for &(priority, reserved_bytes, limit_bytes) in stats {
+        let label = [priority.as_label()];
+        RESERVED_BYTES
+            .with_label_values(&label)
+            .set(i64::try_from(reserved_bytes).unwrap_or(i64::MAX));
+        LIMIT_BYTES
+            .with_label_values(&label)
+            .set(i64::try_from(limit_bytes).unwrap_or(i64::MAX));
+    }
 }
 
 pub fn first_chunk_latency(kind: &ObjectKind, hit: bool, latency: Duration) {

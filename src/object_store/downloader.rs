@@ -17,7 +17,7 @@ use crate::{
         stats::{LatencyModel, Outcome, ProbePermit, ReplicaStats, RequestTimeline},
     },
     service::{MAX_OBJECT_SIZE, SlidingThroughput},
-    types::{ObjectKey, ReplicaList, ReplicaName},
+    types::{ObjectKey, Priority, ReplicaList, ReplicaName},
 };
 
 mod replicas;
@@ -343,7 +343,7 @@ impl ReplicaOperation<'_> {
             self.scheduler
                 .shared
                 .admission
-                .acquire(self.bytes, latest_start, allowance)
+                .acquire(self.scheduler.priority, self.bytes, latest_start, allowance)
                 .await?
         };
         let now = Instant::now();
@@ -426,9 +426,11 @@ impl<B> Clone for Downloader<B> {
 impl<B: Backend> Downloader<B> {
     pub fn new(
         backend: B,
-        limits: DownloadLimits,
+        mut limits: DownloadLimits,
         throughput: Arc<Mutex<SlidingThroughput>>,
     ) -> eyre::Result<Self> {
+        limits.validate()?;
+        limits.high_priority_reserve_percent = 0;
         Ok(Self {
             backend: Arc::new(backend),
             scheduler: DownloadResources::new(limits, throughput)?.scheduler(),
@@ -465,7 +467,9 @@ impl<B: Backend> Downloader<B> {
     }
 
     #[cfg(test)]
-    pub(super) fn with_test_limits(mut self, limits: DownloadLimits) -> eyre::Result<Self> {
+    pub(super) fn with_test_limits(mut self, mut limits: DownloadLimits) -> eyre::Result<Self> {
+        limits.validate()?;
+        limits.high_priority_reserve_percent = 0;
         let resources = DownloadResources::new(limits, self.scheduler.shared.throughput.clone())?;
         self.scheduler.policy = resources.default_policy;
         self.scheduler.attempt_budget = resources.attempt_budget.clone();
@@ -482,7 +486,7 @@ impl<B: Backend> Downloader<B> {
 #[derive(Debug)]
 pub(crate) struct DownloadResources {
     default_policy: DownloadPolicy,
-    admission: DownloadAdmission,
+    admission: Arc<DownloadAdmission>,
     attempt_budget: AttemptBudget,
     throughput: Arc<Mutex<SlidingThroughput>>,
 }
@@ -493,6 +497,17 @@ impl DownloadResources {
         throughput: Arc<Mutex<SlidingThroughput>>,
     ) -> eyre::Result<Arc<Self>> {
         limits.validate()?;
+        eyre::ensure!(
+            limits.normal_max_requests() >= 1,
+            "normal-priority download concurrency ({}) must allow at least 1 request after {}% high-priority reserve",
+            limits.normal_max_requests(),
+            limits.high_priority_reserve_percent,
+        );
+        eyre::ensure!(
+            limits.normal_max_bytes() > 0,
+            "normal-priority download memory must be positive after {}% high-priority reserve",
+            limits.high_priority_reserve_percent,
+        );
         Ok(Arc::new(Self {
             default_policy: limits.policy(),
             admission: DownloadAdmission::new(limits),
@@ -501,8 +516,8 @@ impl DownloadResources {
         }))
     }
 
-    pub(crate) fn download_memory(&self) -> (u64, u64) {
-        (self.admission.reserved_bytes(), self.admission.max_bytes())
+    pub(crate) fn download_memory(&self) -> [(Priority, u64, u64); Priority::COUNT] {
+        self.admission.memory_stats()
     }
 
     /// Each registered client learns its own replica health and latency.
@@ -510,6 +525,7 @@ impl DownloadResources {
         DownloadScheduler {
             shared: self.clone(),
             policy: self.default_policy,
+            priority: Priority::Normal,
             attempt_budget: self.attempt_budget.clone(),
             stats: ReplicaStats::default(),
         }
@@ -518,12 +534,14 @@ impl DownloadResources {
     pub(crate) fn scheduler_with_overrides(
         self: &Arc<Self>,
         overrides: DownloadPolicyOverrides,
+        priority: Priority,
     ) -> eyre::Result<DownloadScheduler> {
         let policy = overrides.apply(self.default_policy);
         policy.validate()?;
         Ok(DownloadScheduler {
             shared: self.clone(),
             policy,
+            priority,
             attempt_budget: self
                 .attempt_budget
                 .with_hedge_budget(policy.hedge_budget_percent),
@@ -536,6 +554,7 @@ impl DownloadResources {
 pub(crate) struct DownloadScheduler {
     shared: Arc<DownloadResources>,
     policy: DownloadPolicy,
+    priority: Priority,
     attempt_budget: AttemptBudget,
     stats: ReplicaStats,
 }
@@ -656,13 +675,13 @@ mod tests {
             stats::{LatencyModel, Outcome, Sample},
         },
         service::{MAX_OBJECT_SIZE, SlidingThroughput},
-        types::{ObjectKey, ReplicaList, ReplicaName},
+        types::{ObjectKey, Priority, ReplicaList, ReplicaName},
     };
 
     type S3Downloader = Downloader<aws_sdk_s3::Client>;
 
     impl<B> Downloader<B> {
-        fn admission(&self) -> &super::DownloadAdmission {
+        fn admission(&self) -> &Arc<super::DownloadAdmission> {
             &self.scheduler.shared.admission
         }
 
@@ -1271,8 +1290,16 @@ mod tests {
                     })
                 );
             }
-            let _first = downloader.admission().try_acquire(4).unwrap();
-            assert!(downloader.admission().try_acquire(4).is_some());
+            let _first = downloader
+                .admission()
+                .try_acquire(Priority::Normal, 4)
+                .unwrap();
+            assert!(
+                downloader
+                    .admission()
+                    .try_acquire(Priority::Normal, 4)
+                    .is_some()
+            );
         }
     }
 
@@ -1329,7 +1356,10 @@ mod tests {
             let (output, admitted_during_peer) =
                 tokio::join!(fetch(&downloader, &["bucket"]), async {
                     sleep(Duration::from_millis(150)).await;
-                    downloader.admission().try_acquire(4).is_some()
+                    downloader
+                        .admission()
+                        .try_acquire(Priority::Normal, 4)
+                        .is_some()
                 });
             assert!(output.hedged);
             assert_eq!(output.latency, Duration::from_millis(elapsed_ms));
@@ -1414,7 +1444,12 @@ mod tests {
                 sleep(Duration::from_millis(1)).await;
                 downloader
                     .admission()
-                    .acquire(4, start + Duration::from_secs(60), Duration::from_secs(60))
+                    .acquire(
+                        Priority::Normal,
+                        4,
+                        start + Duration::from_secs(60),
+                        Duration::from_secs(60),
+                    )
                     .await
                     .unwrap()
             },
@@ -1743,11 +1778,8 @@ mod tests {
                 },
             ),
         ] {
-            let resources = DownloadResources::new(
-                DownloadLimits::default(),
-                Arc::new(Mutex::new(SlidingThroughput::default())),
-            )
-            .unwrap();
+            let resources =
+                DownloadResources::new(DownloadLimits::default(), Arc::default()).unwrap();
             let s3 = Downloader {
                 backend: Arc::new(DelayedTestBackend {
                     delays: HashMap::from([
@@ -1761,6 +1793,11 @@ mod tests {
                 scheduler: resources.scheduler(),
             };
             let native_calls = Arc::new(Mutex::new(HashMap::new()));
+            let native_overrides = DownloadPolicyOverrides {
+                replica_timeout: Some(Duration::from_millis(250)),
+                download_timeout: native_download_timeout,
+                hedge_budget_percent: None,
+            };
             let native = Downloader {
                 backend: Arc::new(DelayedTestBackend {
                     delays: HashMap::from([
@@ -1772,11 +1809,7 @@ mod tests {
                     fail_local_after: None,
                 }),
                 scheduler: resources
-                    .scheduler_with_overrides(DownloadPolicyOverrides {
-                        replica_timeout: Some(Duration::from_millis(250)),
-                        download_timeout: native_download_timeout,
-                        hedge_budget_percent: None,
-                    })
+                    .scheduler_with_overrides(native_overrides, Priority::Normal)
                     .unwrap(),
             };
 
@@ -2666,7 +2699,12 @@ mod tests {
         assert!(output.hedged);
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
-        assert!(downloader.admission().try_acquire(4).is_some());
+        assert!(
+            downloader
+                .admission()
+                .try_acquire(Priority::Normal, 4)
+                .is_some()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2823,7 +2861,10 @@ mod tests {
                 ..DownloadLimits::default()
             })
             .unwrap();
-        let permit = downloader.admission().try_acquire(4).unwrap();
+        let permit = downloader
+            .admission()
+            .try_acquire(Priority::Normal, 4)
+            .unwrap();
         let result = fetch_with_config(&downloader, &["local"], &S3RequestConfig::default()).await;
         assert!(matches!(result, Err(DownloadError::AdmissionTimeout)));
         let result = super::ReplicaOperation {
@@ -2846,7 +2887,12 @@ mod tests {
         assert!(!local.deprioritized);
         assert_eq!(local.consecutive_failures, 0);
         assert!(local.error_rate.abs() < f64::EPSILON);
-        assert!(downloader.admission().try_acquire(4).is_some());
+        assert!(
+            downloader
+                .admission()
+                .try_acquire(Priority::Normal, 4)
+                .is_some()
+        );
     }
     #[tokio::test(start_paused = true)]
     async fn widespread_overload_limits_extra_attempts_but_keeps_initial_reads() {
@@ -2936,7 +2982,10 @@ mod tests {
         record_outcome(&downloader, "local", Outcome::Failure);
         advance(Duration::from_secs(37)).await;
 
-        let occupied = downloader.admission().try_acquire(4).unwrap();
+        let occupied = downloader
+            .admission()
+            .try_acquire(Priority::Normal, 4)
+            .unwrap();
         assert_eq!(
             fetch(&downloader, &["local", "peer"])
                 .await
@@ -3211,7 +3260,12 @@ mod tests {
                 sleep(Duration::from_millis(1)).await;
                 let permit = downloader
                     .admission()
-                    .acquire(4, start + download_timeout, download_timeout)
+                    .acquire(
+                        Priority::Normal,
+                        4,
+                        start + download_timeout,
+                        download_timeout,
+                    )
                     .await
                     .unwrap();
                 sleep(download_timeout).await;
@@ -3231,7 +3285,12 @@ mod tests {
             }
             assert_eq!(script.requests.load(Ordering::SeqCst), 1);
             assert_eq!(script.active.load(Ordering::SeqCst), 0);
-            assert!(downloader.admission().try_acquire(4).is_some());
+            assert!(
+                downloader
+                    .admission()
+                    .try_acquire(Priority::Normal, 4)
+                    .is_some()
+            );
         }
     }
 
@@ -3258,7 +3317,10 @@ mod tests {
             for replica in ["bucket", "peer"] {
                 seed_latency(&downloader, replica, latency);
             }
-            let _held = downloader.admission().try_acquire(4).unwrap();
+            let _held = downloader
+                .admission()
+                .try_acquire(Priority::Normal, 4)
+                .unwrap();
             let far = tokio::time::Instant::now() + Duration::from_secs(60);
             let read = async {
                 sleep(Duration::from_millis(100)).await;
@@ -3274,7 +3336,7 @@ mod tests {
             let (result, elapsed) = tokio::select! {
                 biased;
                 read = read => read,
-                _ = downloader.admission().acquire(4, far, Duration::from_secs(60)) => {
+                _ = downloader.admission().acquire(Priority::Normal, 4, far, Duration::from_secs(60)) => {
                     unreachable!("the only slot stays held")
                 }
             };
@@ -3299,7 +3361,10 @@ mod tests {
                 })
                 .unwrap();
             seed_latency(&downloader, "bucket", tail_ms);
-            let held = downloader.admission().try_acquire(4).unwrap();
+            let held = downloader
+                .admission()
+                .try_acquire(Priority::Normal, 4)
+                .unwrap();
             let start = tokio::time::Instant::now();
             let result =
                 fetch_with_config(&downloader, &["bucket"], &S3RequestConfig::default()).await;
@@ -3617,7 +3682,12 @@ mod tests {
                 sleep(Duration::from_millis(1)).await;
                 let permit = downloader
                     .admission()
-                    .acquire(4, start + download_timeout, download_timeout)
+                    .acquire(
+                        Priority::Normal,
+                        4,
+                        start + download_timeout,
+                        download_timeout,
+                    )
                     .await
                     .unwrap();
                 sleep(download_timeout).await;
@@ -3659,6 +3729,7 @@ mod tests {
                 max_inflight_requests: 1,
                 max_inflight_bytes: 4,
                 hedge_budget_percent: 0,
+                ..DownloadLimits::default()
             })
             .unwrap();
         for replica in ["local", "peer"] {

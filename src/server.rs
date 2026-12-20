@@ -16,6 +16,7 @@ use crate::{
     cache::{CacheConfig, DiskCacheConfig, DiskCacheKind},
     object_store::DownloadLimits,
     service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ResponseLimits, ServiceConfig},
+    types::DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT,
 };
 
 const MAX_CONCURRENT_STREAMS: u32 = 1024;
@@ -91,6 +92,15 @@ struct Args {
     #[arg(long, value_parser = parse_bytes)]
     max_response_memory: Option<ByteSize>,
 
+    /// Percentage of download and response admission capacity reserved for high-priority
+    /// backends when both priority classes are registered (0-99).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT,
+        value_parser = clap::value_parser!(u8).range(0..=99)
+    )]
+    high_priority_reserve_percent: u8,
+
     /// TLS configuration (defaults to plain HTTP if not specified).
     #[command(flatten)]
     tls: TlsConfig,
@@ -146,6 +156,7 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
             download_timeout: Duration::from_millis(args.download_timeout_ms),
             hedge_budget_percent: args.hedge_budget_percent,
             max_inflight_bytes: args.max_download_memory.as_u64(),
+            high_priority_reserve_percent: args.high_priority_reserve_percent,
             ..DownloadLimits::default()
         },
         response_limits: ResponseLimits {
@@ -153,6 +164,7 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
                 .max_response_memory
                 .unwrap_or(args.max_download_memory)
                 .as_u64(),
+            high_priority_reserve_percent: args.high_priority_reserve_percent,
             ..ResponseLimits::default()
         },
     };

@@ -26,14 +26,15 @@ mod throughput;
 pub use metrics::EntryRequestType;
 pub use response_memory::ResponseLimits;
 use response_memory::{
-    ResponseAdmission, ResponsePermit, SharedLeaseSlot, StreamBudget, StreamChunkPermit,
-    wrap_guarded, wrap_shared_bytes,
+    ResponseAdmission, ResponseMemoryUtilization, ResponsePermit, SharedLeaseSlot, StreamBudget,
+    StreamChunkPermit, wrap_guarded, wrap_shared_bytes,
 };
 pub use throughput::SlidingThroughput;
 mod routes;
 
+pub use crate::{cache::CacheTier, types::Priority};
 use crate::{
-    cache::{CacheConfig, CacheKey, CacheValue, build_hybrid_cache},
+    cache::{CacheConfig, CacheKey, CacheValue, build_hybrid_cache, get_or_fetch_entry},
     object_store::{
         DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, PreparedRead,
     },
@@ -282,6 +283,8 @@ struct BackendClient {
     name: String,
     backend: Arc<dyn ErasedBackend>,
     scheduler: DownloadScheduler,
+    cache_tier: CacheTier,
+    priority: Priority,
     metrics: metrics::ReplicaCollectors,
 }
 
@@ -358,7 +361,7 @@ impl MultiPageFetch {
             Some(
                 service
                     .response_admission
-                    .acquire_stream_budget(budget_bytes)
+                    .acquire_stream_budget(self.executor.client.priority, budget_bytes)
                     .await?,
             )
         } else {
@@ -468,21 +471,44 @@ impl FetchPlan {
 }
 
 impl CacheyService {
-    /// Builds a cache service. Without a disk cache, cache fills run on the Tokio runtime active
-    /// when constructed.
+    /// Builds a cache service. Without a disk cache, hybrid cache fills run on the Tokio runtime
+    /// active when constructed; [`CacheTier::MemoryOnly`] fills run on the caller's Tokio runtime.
     pub async fn new(
-        config: ServiceConfig,
+        mut config: ServiceConfig,
         server_handle: axum_server::Handle<SocketAddr>,
     ) -> Result<Self> {
-        eyre::ensure!(
-            config.download_limits.max_inflight_bytes >= PAGE_SIZE,
-            "download memory must hold at least one cache page ({PAGE_SIZE} bytes)"
-        );
-        config.response_limits.validate()?;
         eyre::ensure!(
             !config.backends.is_empty(),
             "At least one backend is required"
         );
+        config.download_limits.validate()?;
+        config.response_limits.validate()?;
+
+        let has_high_priority = config
+            .backends
+            .iter()
+            .any(|backend| backend.priority == Priority::High);
+        let has_normal_priority = config
+            .backends
+            .iter()
+            .any(|backend| backend.priority == Priority::Normal);
+        if !(has_high_priority && has_normal_priority) {
+            config.download_limits.high_priority_reserve_percent = 0;
+            config.response_limits.high_priority_reserve_percent = 0;
+        }
+
+        eyre::ensure!(
+            config.download_limits.max_inflight_bytes >= PAGE_SIZE,
+            "download memory must hold at least one cache page ({PAGE_SIZE} bytes)"
+        );
+        let normal_download_bytes = config.download_limits.normal_max_bytes();
+        eyre::ensure!(
+            normal_download_bytes >= PAGE_SIZE,
+            "normal-priority download memory ({normal_download_bytes} bytes, after {}% high-priority reserve) must hold at least one cache page ({PAGE_SIZE} bytes)",
+            config.download_limits.high_priority_reserve_percent,
+        );
+        config.response_limits.validate_effective()?;
+
         let ingress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let egress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let resources = DownloadResources::new(config.download_limits, ingress_throughput.clone())?;
@@ -499,6 +525,8 @@ impl CacheyService {
                 name,
                 backend,
                 download_policy,
+                cache_tier,
+                priority,
                 metrics,
             } = registration;
             eyre::ensure!(
@@ -506,7 +534,7 @@ impl CacheyService {
                 "Duplicate backend name '{name}'"
             );
             let scheduler = resources
-                .scheduler_with_overrides(download_policy)
+                .scheduler_with_overrides(download_policy, priority)
                 .map_err(|error| {
                     eyre::eyre!("Invalid download limits for backend '{name}': {error}")
                 })?;
@@ -515,6 +543,8 @@ impl CacheyService {
                 name,
                 backend,
                 scheduler,
+                cache_tier,
+                priority,
             }));
             if let Some(registry) = metrics.into_inner() {
                 backends.metrics.push(registry);
@@ -558,14 +588,8 @@ impl CacheyService {
         }
 
         metrics::set_connection_count(self.server_handle.connection_count());
-        let (download_reserved, download_limit) =
-            self.backends.download_resources.download_memory();
-        metrics::observe_download_memory(download_reserved, download_limit);
-        metrics::observe_response_memory(
-            self.response_admission.reserved_bytes(),
-            self.response_admission.max_bytes(),
-            self.response_admission.waiting(),
-        );
+        metrics::observe_download_memory(&self.backends.download_resources.download_memory());
+        metrics::observe_response_memory(&self.response_admission.memory_stats());
         metrics::gather(&self.backends.metrics)
     }
 
@@ -711,18 +735,19 @@ fn try_bind_immediate(
     cached: &CachedEntry,
     slice: &ValidatedSlice,
     admission: &Arc<ResponseAdmission>,
+    priority: Priority,
 ) -> Option<Bytes> {
     let entry_len = cached.value.data.len();
     let slice_len = slice.len();
     if should_copy_slice(slice_len, entry_len) {
-        if let Some(permit) = admission.try_acquire(slice_len as u64) {
+        if let Some(permit) = admission.try_acquire(priority, slice_len as u64) {
             return Some(permit.wrap_bytes(slice.copy_from(&cached.value.data)));
         }
         return try_bind_existing_lease(cached, slice);
     }
     let lease = cached
         .egress_lease
-        .get_or_try_acquire(admission, entry_len)?;
+        .get_or_try_acquire(admission, priority, entry_len)?;
     Some(wrap_shared_bytes(
         lease,
         slice.slice_from(&cached.value.data),
@@ -822,22 +847,21 @@ async fn fetch_via_cache(
     metrics::entry_request_count(&cache_key.kind, EntryRequestType::Access);
 
     let fetched_by_current_request = Arc::new(AtomicBool::new(false));
-    let entry = cache
-        .get_or_fetch(cache_key, {
-            let fetched_by_current_request = Arc::clone(&fetched_by_current_request);
-            let executor = Arc::clone(executor);
-            let range = cache_key.range.clone();
-            move || async move {
-                fetched_by_current_request.store(true, Ordering::Relaxed);
-                executor.download_entry(&range).await.map(CachedEntry::new)
-            }
-        })
-        .await
-        .map_err(|err| {
-            err.downcast_ref::<ServiceError>()
-                .cloned()
-                .unwrap_or(ServiceError::Cache(err))
-        })?;
+    let entry = get_or_fetch_entry(cache, cache_key, executor.client.cache_tier, {
+        let fetched_by_current_request = Arc::clone(&fetched_by_current_request);
+        let executor = Arc::clone(executor);
+        let range = cache_key.range.clone();
+        move || async move {
+            fetched_by_current_request.store(true, Ordering::Relaxed);
+            executor.download_entry(&range).await.map(CachedEntry::new)
+        }
+    })
+    .await
+    .map_err(|err| {
+        err.downcast_ref::<ServiceError>()
+            .cloned()
+            .unwrap_or(ServiceError::Cache(err))
+    })?;
 
     let cached_at = record_entry_success(
         &entry.key().kind,
@@ -911,6 +935,7 @@ enum WaitForEntry {
 
 async fn wait_for_permit_or_lease(
     service: &CacheyService,
+    priority: Priority,
     lookup: EntryLookup<'_>,
     mut entry: foyer::HybridCacheEntry<CacheKey, CachedEntry>,
     mut slice: ValidatedSlice,
@@ -945,7 +970,7 @@ async fn wait_for_permit_or_lease(
             tokio::select! {
                 biased;
                 () = &mut notified => None,
-                permit = admission.acquire_until(needed_bytes, deadline) => Some(permit?),
+                permit = admission.acquire_until(priority, needed_bytes, deadline) => Some(permit?),
             }
         };
         if let Some(permit) = acquired {
@@ -953,7 +978,9 @@ async fn wait_for_permit_or_lease(
         }
 
         let Some(next_entry) = service.cache.memory().get(lookup.key) else {
-            let permit = admission.acquire_until(needed_bytes, deadline).await?;
+            let permit = admission
+                .acquire_until(priority, needed_bytes, deadline)
+                .await?;
             return Ok(WaitForEntry::Permit(permit, lease_notify));
         };
         let cached = next_entry.value();
@@ -979,6 +1006,7 @@ async fn fetch_single_reserved(
     cache_key: CacheKey,
 ) -> Result<Chunk, ServiceError> {
     let admission = &service.response_admission;
+    let priority = executor.client.priority;
     let lookup = EntryLookup {
         key: &cache_key,
         byterange: &executor.request.byterange,
@@ -986,7 +1014,7 @@ async fn fetch_single_reserved(
     };
     let gate_bytes = page_budget_bytes(&cache_key.range, lookup.byterange, lookup.object_size);
 
-    let (entry, metric_state) = if !admission.is_saturated(gate_bytes) {
+    let (entry, metric_state) = if !admission.is_saturated(priority, gate_bytes) {
         let (entry, cached_at) = fetch_via_cache(&service.cache, &cache_key, &executor).await?;
         (entry, EntryMetricState::Recorded(cached_at))
     } else if let Some(entry) = service.cache.memory().get(&cache_key) {
@@ -1003,13 +1031,15 @@ async fn fetch_single_reserved(
             return Err(err);
         }
     };
-    if let Some(data) = try_bind_immediate(cached, &slice, admission) {
+    if let Some(data) = try_bind_immediate(cached, &slice, admission, priority) {
         let cached_at = metric_state.resolve(&cache_key.kind, cached.value.cached_at);
         return Ok(build_chunk(&cached.value, data, slice.range, cached_at));
     }
 
     let (permit, prior_notify) =
-        match wait_for_permit_or_lease(service, lookup, entry, slice, metric_state).await? {
+        match wait_for_permit_or_lease(service, priority, lookup, entry, slice, metric_state)
+            .await?
+        {
             WaitForEntry::Shared(chunk) => return Ok(chunk),
             WaitForEntry::Permit(permit, prior_notify) => (permit, prior_notify),
         };
@@ -1076,11 +1106,11 @@ mod tests {
         ResponseLimits, ServiceConfig, ServiceError, metrics, pagerange,
     };
     use crate::{
-        cache::{CacheConfig, CacheKey, CacheValue},
+        cache::{CacheConfig, CacheKey, CacheTier, CacheValue},
         object_store::{
             Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, ReadRequest,
         },
-        types::{ObjectKey, ObjectKind, ReplicaList, ReplicaName},
+        types::{ObjectKey, ObjectKind, Priority, ReplicaList, ReplicaName},
     };
 
     #[derive(Debug, Clone)]
@@ -2664,6 +2694,13 @@ mod tests {
                 },
                 "exceeds the clock's supported range",
             ),
+            (
+                ResponseLimits {
+                    high_priority_reserve_percent: 100,
+                    ..ResponseLimits::default()
+                },
+                "between 0 and 99",
+            ),
         ] {
             let result = CacheyService::new(
                 ServiceConfig {
@@ -2682,6 +2719,380 @@ mod tests {
             assert!(
                 result.is_err_and(|error| error.to_string().contains(expected)),
                 "{response_limits:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn service_validates_high_priority_reserve_only_when_both_priorities_exist() {
+        let build = |backends, download_limits, response_limits| {
+            CacheyService::new(
+                ServiceConfig {
+                    backends,
+                    cache: CacheConfig {
+                        memory_size: ByteSize::mib(16),
+                        disk_cache: None,
+                        metrics_registry: None,
+                    },
+                    download_limits,
+                    response_limits,
+                },
+                axum_server::Handle::new(),
+            )
+        };
+
+        // Single-priority services keep 100% of capacity even with a 25% reserve.
+        for backends in [
+            vec![RegisteredBackend::new("s3", TestBackend::default())],
+            vec![
+                RegisteredBackend::new("native", TestBackend::default())
+                    .with_priority(Priority::High),
+            ],
+        ] {
+            build(
+                backends,
+                DownloadLimits {
+                    max_inflight_requests: 1,
+                    max_inflight_bytes: PAGE_SIZE,
+                    ..DownloadLimits::default()
+                },
+                ResponseLimits {
+                    max_inflight_bytes: PAGE_SIZE,
+                    ..ResponseLimits::default()
+                },
+            )
+            .await
+            .expect("single-priority service keeps full capacity");
+        }
+
+        let invalid_download_reserve = build(
+            vec![RegisteredBackend::new("s3", TestBackend::default())],
+            DownloadLimits {
+                high_priority_reserve_percent: 100,
+                ..DownloadLimits::default()
+            },
+            ResponseLimits::default(),
+        )
+        .await;
+        assert!(
+            invalid_download_reserve
+                .is_err_and(|error| error.to_string().contains("between 0 and 99"))
+        );
+
+        // Mixed-priority services require normal-priority share to fit at least one page/request.
+        for (download_bytes, download_requests, response_bytes, expected) in [
+            (
+                PAGE_SIZE,
+                4,
+                2 * PAGE_SIZE,
+                "normal-priority download memory",
+            ),
+            (
+                2 * PAGE_SIZE,
+                1,
+                2 * PAGE_SIZE,
+                "normal-priority download concurrency",
+            ),
+            (
+                2 * PAGE_SIZE,
+                4,
+                PAGE_SIZE,
+                "normal-priority response memory",
+            ),
+        ] {
+            let result = build(
+                vec![
+                    RegisteredBackend::new("s3", TestBackend::default()),
+                    RegisteredBackend::new("native", TestBackend::default())
+                        .with_priority(Priority::High),
+                ],
+                DownloadLimits {
+                    max_inflight_requests: download_requests,
+                    max_inflight_bytes: download_bytes,
+                    high_priority_reserve_percent: 25,
+                    ..DownloadLimits::default()
+                },
+                ResponseLimits {
+                    max_inflight_bytes: response_bytes,
+                    high_priority_reserve_percent: 25,
+                    ..ResponseLimits::default()
+                },
+            )
+            .await;
+            assert!(
+                result.is_err_and(|error| error.to_string().contains(expected)),
+                "expected {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn high_priority_backend_downloads_while_normal_backend_saturates_its_share() {
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let blocked_calls = Arc::new(AtomicUsize::new(0));
+        let (high_backend, high_calls) = ScriptedDelayBackend::new([Duration::ZERO]);
+        let service = CacheyService::new(
+            ServiceConfig {
+                backends: vec![
+                    RegisteredBackend::new(
+                        "s3",
+                        GatedBackend {
+                            entered: Arc::clone(&entered),
+                            release: Arc::clone(&release),
+                            calls: Arc::new(AtomicUsize::new(0)),
+                        },
+                    ),
+                    RegisteredBackend::new(
+                        "s3_short",
+                        GatedBackend {
+                            entered: Arc::new(tokio::sync::Notify::new()),
+                            release: Arc::new(tokio::sync::Notify::new()),
+                            calls: Arc::clone(&blocked_calls),
+                        },
+                    )
+                    .with_download_timeout(Duration::from_millis(40))
+                    .with_replica_timeout(Duration::from_millis(40)),
+                    RegisteredBackend::new("native", high_backend).with_priority(Priority::High),
+                ],
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(16),
+                    disk_cache: None,
+                    metrics_registry: None,
+                },
+                download_limits: DownloadLimits {
+                    max_inflight_requests: 2,
+                    max_inflight_bytes: 2 * PAGE_SIZE,
+                    high_priority_reserve_percent: 50,
+                    ..DownloadLimits::default()
+                },
+                response_limits: ResponseLimits {
+                    max_inflight_bytes: 2 * PAGE_SIZE,
+                    high_priority_reserve_percent: 50,
+                    ..ResponseLimits::default()
+                },
+            },
+            axum_server::Handle::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut s3_req = exact_fetch_request(Some("s3"), "dl-isolation", "bulk-page", &["r1"]);
+        s3_req.byterange = 0..PAGE_SIZE;
+        s3_req.object_size = None;
+        s3_req.exact = false;
+        let s3_task = tokio::spawn(
+            service
+                .clone()
+                .get(s3_req, NonZeroUsize::MIN)
+                .try_collect::<Vec<_>>(),
+        );
+        entered.notified().await;
+
+        let high = service
+            .clone()
+            .get(
+                exact_fetch_request(Some("native"), "dl-isolation", "ll-chunk", &["r1"]),
+                NonZeroUsize::MIN,
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("high-priority backend downloads despite normal saturation");
+        assert_eq!((high.len(), high_calls.load(Ordering::Relaxed)), (1, 1));
+
+        let blocked = service
+            .clone()
+            .get(
+                exact_fetch_request(Some("s3_short"), "dl-isolation", "bulk-second", &["r1"]),
+                NonZeroUsize::MIN,
+            )
+            .try_collect::<Vec<_>>()
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(ServiceError::Download(DownloadError::AdmissionTimeout))
+        ));
+        assert_eq!(blocked_calls.load(Ordering::Relaxed), 0);
+
+        release.notify_one();
+        s3_task
+            .await
+            .unwrap()
+            .expect("normal download completes after release");
+    }
+
+    #[tokio::test]
+    async fn ram_only_backend_skips_disk_reads_eviction_and_close_flush() {
+        use crate::cache::{DiskCacheConfig, DiskCacheKind};
+
+        let disk_dir = tempfile::tempdir().unwrap();
+        let make_service = |backends| {
+            CacheyService::new(
+                ServiceConfig {
+                    backends,
+                    cache: CacheConfig {
+                        memory_size: ByteSize::mib(32),
+                        disk_cache: Some(DiskCacheConfig {
+                            path: disk_dir.path().to_owned(),
+                            kind: DiskCacheKind::FileSystem,
+                            capacity: Some(ByteSize::mib(512)),
+                            iouring: false,
+                        }),
+                        metrics_registry: None,
+                    },
+                    download_limits: DownloadLimits {
+                        hedge_budget_percent: 0,
+                        ..DownloadLimits::default()
+                    },
+                    response_limits: ResponseLimits::default(),
+                },
+                axum_server::Handle::new(),
+            )
+        };
+        let (s3_backend, s3_calls) = ScriptedDelayBackend::new([]);
+        let (express_backend, express_calls) = ScriptedDelayBackend::new([]);
+        let service = make_service(vec![
+            RegisteredBackend::new("s3", s3_backend),
+            RegisteredBackend::new("s3_express", express_backend)
+                .with_cache_tier(CacheTier::MemoryOnly)
+                .with_priority(Priority::High),
+        ])
+        .await
+        .unwrap();
+        let fetch = |svc: &CacheyService, backend, kind, key| {
+            let req = exact_fetch_request(Some(backend), kind, key, &["r1"]);
+            svc.clone()
+                .get(req, NonZeroUsize::MIN)
+                .try_collect::<Vec<_>>()
+        };
+
+        // RAM-only entries hit memory while resident, and do not write to disk on eviction.
+        for _ in 0..2 {
+            assert_eq!(
+                fetch(&service, "s3_express", "ram-tier", "ram-key")
+                    .await
+                    .unwrap()[0]
+                    .data,
+                &b"data"[..]
+            );
+        }
+        assert_eq!(express_calls.load(Ordering::Relaxed), 1);
+        service.cache.memory().evict_all();
+        service.cache.storage().wait().await;
+        fetch(&service, "s3", "ram-tier", "ram-key").await.unwrap();
+        assert_eq!(s3_calls.load(Ordering::Relaxed), 1);
+
+        // Hybrid backend persists on eviction; RAM-only backend skips disk lookup for the same key.
+        fetch(&service, "s3", "shared-tier", "disk-key")
+            .await
+            .unwrap();
+        assert_eq!(s3_calls.load(Ordering::Relaxed), 2);
+        service.cache.memory().evict_all();
+        service.cache.storage().wait().await;
+        fetch(&service, "s3_express", "shared-tier", "disk-key")
+            .await
+            .unwrap();
+        assert_eq!(express_calls.load(Ordering::Relaxed), 2);
+        let metrics_bytes = service.metrics_text().unwrap();
+        let metrics_text = std::str::from_utf8(&metrics_bytes).unwrap();
+        assert!(!metrics_text.contains("kind=\"ram-tier\",type=\"cache_hit_disk\""));
+        assert!(!metrics_text.contains("kind=\"shared-tier\",type=\"cache_hit_disk\""));
+
+        // Resident RAM-only entry is not flushed on close, while the evicted hybrid entry recovers.
+        fetch(&service, "s3_express", "ram-tier", "close-key")
+            .await
+            .unwrap();
+        service.cache.close().await.unwrap();
+        let (reopen_s3, reopen_calls) = ScriptedDelayBackend::new([]);
+        let reopened = make_service(vec![RegisteredBackend::new("s3", reopen_s3)])
+            .await
+            .unwrap();
+        fetch(&reopened, "s3", "shared-tier", "disk-key")
+            .await
+            .unwrap();
+        assert_eq!(reopen_calls.load(Ordering::Relaxed), 0);
+        fetch(&reopened, "s3", "ram-tier", "close-key")
+            .await
+            .unwrap();
+        assert_eq!(reopen_calls.load(Ordering::Relaxed), 1);
+        reopened.cache.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_tier_concurrent_fetches_coalesce_in_both_orders() {
+        for (leader, follower, key) in [
+            ("s3_express", "s3", "mem-first"),
+            ("s3", "s3_express", "disk-first"),
+        ] {
+            let (entered, release) = (
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let (s3_calls, express_calls) =
+                (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let service = CacheyService::new(
+                ServiceConfig {
+                    backends: vec![
+                        RegisteredBackend::new(
+                            "s3",
+                            GatedBackend {
+                                entered: Arc::clone(&entered),
+                                release: Arc::clone(&release),
+                                calls: Arc::clone(&s3_calls),
+                            },
+                        ),
+                        RegisteredBackend::new(
+                            "s3_express",
+                            GatedBackend {
+                                entered: Arc::clone(&entered),
+                                release: Arc::clone(&release),
+                                calls: Arc::clone(&express_calls),
+                            },
+                        )
+                        .with_cache_tier(CacheTier::MemoryOnly),
+                    ],
+                    cache: CacheConfig {
+                        memory_size: ByteSize::mib(16),
+                        disk_cache: None,
+                        metrics_registry: None,
+                    },
+                    download_limits: DownloadLimits::default(),
+                    response_limits: ResponseLimits::default(),
+                },
+                axum_server::Handle::new(),
+            )
+            .await
+            .unwrap();
+
+            let leader_task = tokio::spawn(
+                service
+                    .clone()
+                    .get(
+                        exact_fetch_request(Some(leader), "coalesce-tier", key, &["r1"]),
+                        NonZeroUsize::MIN,
+                    )
+                    .try_collect::<Vec<_>>(),
+            );
+            entered.notified().await;
+            let mut follower = Box::pin(
+                service
+                    .clone()
+                    .get(
+                        exact_fetch_request(Some(follower), "coalesce-tier", key, &["r1"]),
+                        NonZeroUsize::MIN,
+                    )
+                    .try_collect::<Vec<_>>(),
+            );
+            assert!(futures::poll!(follower.as_mut()).is_pending());
+            release.notify_one();
+
+            assert_eq!(leader_task.await.unwrap().unwrap()[0].data, &b"data"[..]);
+            assert_eq!(follower.await.unwrap()[0].data, &b"data"[..]);
+            assert_eq!(
+                s3_calls.load(Ordering::Relaxed) + express_calls.load(Ordering::Relaxed),
+                1
             );
         }
     }

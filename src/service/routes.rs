@@ -31,8 +31,8 @@ use tracing::{debug, instrument, warn};
 use crate::{
     object_store::DownloadError,
     service::{
-        CacheyService, Chunk, FetchPlan, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError,
-        SlidingThroughput, metrics,
+        CacheyService, Chunk, FetchPlan, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE,
+        ResponseMemoryUtilization, ServiceError, SlidingThroughput, metrics,
     },
     types::{ObjectKey, ObjectKind, ReplicaList, ReplicaName},
 };
@@ -512,8 +512,7 @@ pub async fn metrics(
 pub struct StatusBody {
     pub egress_throughput_10s_bps: f64,
     pub ingress_throughput_10s_bps: f64,
-    pub response_memory_bytes: u64,
-    pub response_memory_limit_bytes: u64,
+    pub response_memory_utilization: ResponseMemoryUtilization,
 }
 
 pub async fn stats(State(service): State<CacheyService>) -> impl IntoResponse {
@@ -521,8 +520,7 @@ pub async fn stats(State(service): State<CacheyService>) -> impl IntoResponse {
     Json(StatusBody {
         egress_throughput_10s_bps: service.egress_throughput_bps(LOOKBACK),
         ingress_throughput_10s_bps: service.ingress_throughput_bps(LOOKBACK),
-        response_memory_bytes: service.response_admission.reserved_bytes(),
-        response_memory_limit_bytes: service.response_admission.max_bytes(),
+        response_memory_utilization: service.response_admission.utilization(),
     })
 }
 

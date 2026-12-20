@@ -286,6 +286,7 @@ impl Scenario {
             hedge_budget_percent: self.hedge_percent,
             max_inflight_requests: self.max_inflight_requests,
             max_inflight_bytes: self.max_inflight_bytes,
+            ..DownloadLimits::default()
         }
     }
 

@@ -105,13 +105,16 @@ Hedges and retries use separate budgets shared across all registered clients and
 | `--download-timeout-ms` | 10,000 ms per download |
 | `--max-download-memory` | 1 GiB of reserved body bytes |
 | `--max-response-memory` | Same as `--max-download-memory` (1 GiB by default) |
+| `--high-priority-reserve-percent` | 25% reserved for `Priority::High` backends when both priority classes are registered |
 | `--hedge-budget-percent` | 5% |
 
-Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can override `replica_timeout`, `download_timeout`, and `hedge_budget_percent` per backend via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, and `RegisteredBackend::with_hedge_budget_percent`.
+Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
 
 ### Capacity reservations
 
 Each active copy reserves its expected bytes—16 MiB for a page read, or an exact range's length, clamped to `C0-Object-Size` when provided—separate from cache capacity and total process memory. By default, 64 full 16 MiB pages fit. Active copies are also capped at 1,024, so reads under 1 MiB reach the request cap before the memory cap. Admission trusts `C0-Object-Size`, so an understated size lets a read hold up to the rest of its range beyond its reservation.
+
+When both `Priority::Normal` and `Priority::High` backends are registered, `Normal` downloads and HTTP responses are capped at `100% - high_priority_reserve_percent` of each budget while `High` requests can use up to `100%` (guaranteeing unstealable headroom for `High` while letting it burst into idle `Normal` capacity). Waiter queues and download wait-time estimators are tracked per priority, `High` waiters wake before `Normal`, and while any `High` waiter is queued, `Normal` yields (including fast-failing `Normal` single-page response misses with HTTP `503` so clients retry another pod rather than launching new backend downloads). When only one priority class is registered, it gets `100%` of capacity.
 
 Active HTTP `GET` responses separately reserve body bytes under `--max-response-memory` until their frames finish writing or are cancelled, including responses backed by cached entries. Concurrent readers of the same entry share one reservation, small sub-range slices copy out instead of holding a full page, and multi-page streams reuse a per-stream reservation across pages. When response memory is exhausted, requests fail with HTTP `503` immediately or after waiting up to the response admission timeout (1 s in the CLI, or `ResponseLimits::admission_timeout` in Rust). `HEAD` requests and Rust `CacheyService::get` callers do not reserve response memory.
 
@@ -146,13 +149,13 @@ The `cachey_replica_*` series identify each replica by its `backend` and `replic
 | `cachey_replica_hedge_delay_seconds` | Early hedge delay by `phase` (`first_byte` or `body`) and `bytes` |
 | `cachey_hedges_total` | Started early hedges of successful downloads by `phase`, `target` (`primary` or `peer`), and `outcome` (`won` or `lost`) |
 | `cachey_download_latency_seconds` | Successful download latency, including admission, retries, and fallback |
-| `cachey_download_memory_bytes` | Current body bytes reserved by active object-storage downloads |
-| `cachey_download_memory_limit_bytes` | Configured download memory limit in bytes (`--max-download-memory`) |
+| `cachey_download_memory_bytes` | Current body bytes reserved by active object-storage downloads by `priority` (`normal` or `high`) |
+| `cachey_download_memory_limit_bytes` | Effective download memory cap in bytes by `priority` (`normal` or `high`) |
 | `cachey_first_chunk_latency_seconds` | Handler time to first chunk, including response-memory admission, cache lookup, and coalescing |
-| `cachey_response_memory_bytes` | Current body bytes reserved by active HTTP responses |
-| `cachey_response_memory_limit_bytes` | Configured response memory limit in bytes (`--max-response-memory`) |
-| `cachey_response_memory_waiting` | Current number of requests waiting for response memory |
-| `cachey_response_memory_waits_total` | Number of times a request queued waiting for response memory |
+| `cachey_response_memory_bytes` | Current body bytes reserved by active HTTP responses by `priority` (`normal` or `high`) |
+| `cachey_response_memory_limit_bytes` | Effective response memory cap in bytes by `priority` (`normal` or `high`) |
+| `cachey_response_memory_waiting` | Current number of requests waiting for response memory by `priority` (`normal` or `high`) |
+| `cachey_response_memory_waits_total` | Number of times a request queued waiting for response memory by `priority` (`normal` or `high`) |
 | `cachey_fetch_requests_total` | Fetch requests by `kind`, `method`, and `status` (including `failed:{init\|later}:overloaded` and `failed:init:response_overloaded`) |
 
 - **Latency metrics** report the request model (`phase="request"`). The first-byte and body models provide the delays in `cachey_replica_hedge_delay_seconds`. Latency gauges appear once the model has measurements and cover sizes up to the largest retained sample. Latencies exclude transmission to the client.
