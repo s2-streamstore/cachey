@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub const DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT: u8 = 60;
+pub const DEFAULT_DISK_CAPACITY_PERCENT: u8 = 80;
 
 const TARGET_SHARD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SHARDS: usize = 16;
@@ -99,8 +100,16 @@ impl CacheConfig {
             "cache memory must hold at least one cache page ({PAGE_SIZE} bytes)"
         );
         if let Some(disk_cfg) = &self.disk_cache {
-            if let Some(capacity) = disk_cfg.capacity {
-                disk::validate_disk_capacity(capacity.as_u64())?;
+            match disk_cfg.capacity {
+                DiskCapacity::Percent(pct) => {
+                    eyre::ensure!(
+                        (1..100).contains(&pct),
+                        "disk capacity percentage ({pct}%) must be between 1 and 99"
+                    );
+                }
+                DiskCapacity::Bytes(size) => {
+                    disk::validate_disk_capacity(size.as_u64())?;
+                }
             }
             disk::resolve_max_index_entries(
                 self.memory_size.as_u64(),
@@ -145,10 +154,47 @@ impl CacheConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskCapacity {
+    /// Percentage of available filesystem space (1–99).
+    Percent(u8),
+    /// Fixed capacity in bytes.
+    Bytes(ByteSize),
+}
+
+impl Default for DiskCapacity {
+    fn default() -> Self {
+        Self::Percent(DEFAULT_DISK_CAPACITY_PERCENT)
+    }
+}
+
+impl std::str::FromStr for DiskCapacity {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if let Some(pct) = trimmed.strip_suffix('%') {
+            let value = pct
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| format!("Invalid disk capacity percentage: {s}. Expected 1%-99%"))?;
+            if !(1..100).contains(&value) {
+                return Err(format!(
+                    "Invalid disk capacity percentage: {s}. Expected 1%-99%"
+                ));
+            }
+            return Ok(Self::Percent(value));
+        }
+        trimmed.parse::<ByteSize>().map(Self::Bytes).map_err(|e| {
+            format!("Invalid disk capacity: {e}. Use a percentage like '80%' or size like '100GiB'")
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskCacheConfig {
     pub path: PathBuf,
-    pub capacity: Option<ByteSize>,
+    pub capacity: DiskCapacity,
     /// Maximum memory for the in-RAM disk cache index, separate from [`CacheConfig::memory_size`].
     /// Defaults to 4% of [`CacheConfig::memory_size`].
     pub index_memory: Option<ByteSize>,
@@ -670,7 +716,7 @@ mod tests {
 
     use super::{
         Cache, CacheConfig, CacheKey, CacheLayout, CacheTier, CacheValue, DiskCacheConfig,
-        LookupOutcome,
+        DiskCapacity, LookupOutcome,
         disk::{REGION_SIZE, WRITE_QUEUE_MAX_BYTES},
         hash_key,
     };
@@ -803,7 +849,7 @@ mod tests {
                 high_priority_memory_percent: 25,
                 disk_cache: Some(DiskCacheConfig {
                     path: dir.path().to_owned(),
-                    capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                    capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
             },
@@ -841,7 +887,7 @@ mod tests {
                 high_priority_memory_percent: 25,
                 disk_cache: Some(DiskCacheConfig {
                     path: dir.path().to_owned(),
-                    capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                    capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
             },
@@ -911,7 +957,7 @@ mod tests {
                 high_priority_memory_percent: 25,
                 disk_cache: Some(DiskCacheConfig {
                     path: dir.path().to_owned(),
-                    capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                    capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
             },
@@ -959,7 +1005,7 @@ mod tests {
                 high_priority_memory_percent: 25,
                 disk_cache: Some(DiskCacheConfig {
                     path: dir.path().to_owned(),
-                    capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                    capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
             },

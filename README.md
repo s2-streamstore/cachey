@@ -136,7 +136,7 @@ Options:
       --disk-path <DISK_PATH>
           Directory for ephemeral disk cache storage (cleared automatically on exit)
       --disk-capacity <DISK_CAPACITY>
-          Maximum disk cache capacity (e.g., "100GiB") [default: up to 80% of available space]
+          Maximum disk cache capacity as a percentage of available space or byte size (e.g., "80%", "100GiB") [default: 80%]
       --disk-index-memory <DISK_INDEX_MEMORY>
           Maximum memory for the in-RAM disk cache index, separate from --memory (e.g., "256MiB") [default: 4% of --memory]
       --replica-timeout-ms <REPLICA_TIMEOUT_MS>

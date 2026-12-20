@@ -2904,7 +2904,7 @@ mod tests {
 
     #[tokio::test]
     async fn service_wires_priority_cache_tiers_metrics_and_ephemeral_disk() {
-        use crate::cache::DiskCacheConfig;
+        use crate::cache::{DiskCacheConfig, DiskCapacity};
 
         let disk_dir = tempfile::tempdir().unwrap();
         let make_service = |backends| {
@@ -2916,7 +2916,7 @@ mod tests {
                         high_priority_memory_percent: 25,
                         disk_cache: Some(DiskCacheConfig {
                             path: disk_dir.path().to_owned(),
-                            capacity: Some(ByteSize::mib(256)),
+                            capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
                             index_memory: None,
                         }),
                     },

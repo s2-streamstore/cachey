@@ -22,7 +22,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use super::{CacheKey, CacheValue, DiskCacheConfig, memory::IdentityBuildHasher};
+use super::{CacheKey, CacheValue, DiskCacheConfig, DiskCapacity, memory::IdentityBuildHasher};
 use crate::{
     service::{MAX_OBJECT_SIZE, PAGE_SIZE},
     types::{ObjectKey, ObjectKind, Priority, ReplicaName},
@@ -674,8 +674,8 @@ impl DiskCache {
         })?;
         remove_legacy_foyer_files(&config.path);
         let capacity_bytes = match config.capacity {
-            Some(size) => size.as_u64(),
-            None => default_disk_capacity(&config.path)?,
+            DiskCapacity::Bytes(size) => size.as_u64(),
+            DiskCapacity::Percent(percent) => percent_disk_capacity(&config.path, percent)?,
         };
         let total_regions = validate_disk_capacity(capacity_bytes)?;
         let effective_capacity = total_regions as u64 * REGION_SIZE;
@@ -900,7 +900,11 @@ fn remove_legacy_foyer_files(dir: &Path) {
     }
 }
 
-fn default_disk_capacity(path: &Path) -> eyre::Result<u64> {
+fn percent_disk_capacity(path: &Path, percent: u8) -> eyre::Result<u64> {
+    eyre::ensure!(
+        (1..100).contains(&percent),
+        "disk capacity percentage ({percent}%) must be between 1 and 99"
+    );
     let stat = rustix::fs::statvfs(path).map_err(|err| {
         eyre::Report::new(err).wrap_err(format!(
             "failed to stat filesystem capacity for disk cache directory {}",
@@ -914,8 +918,9 @@ fn default_disk_capacity(path: &Path) -> eyre::Result<u64> {
     } else {
         4096
     };
-    let avail_bytes = stat.f_bavail.saturating_mul(block_size);
-    Ok((avail_bytes / 5).saturating_mul(4))
+    let avail_bytes = u128::from(stat.f_bavail).saturating_mul(u128::from(block_size));
+    let cap = (avail_bytes * u128::from(percent)) / 100;
+    Ok(u64::try_from(cap).unwrap_or(u64::MAX))
 }
 
 #[cfg(target_os = "linux")]
@@ -1480,7 +1485,10 @@ mod tests {
         zeroed_aligned_buf,
     };
     use crate::{
-        cache::{CacheKey, CacheValue, DiskCacheConfig, hash_key_128, memory::IdentityBuildHasher},
+        cache::{
+            CacheKey, CacheValue, DiskCacheConfig, DiskCapacity, hash_key_128,
+            memory::IdentityBuildHasher,
+        },
         service::PAGE_SIZE,
         types::{ObjectKey, ObjectKind, Priority, ReplicaName},
     };
@@ -1586,7 +1594,7 @@ mod tests {
         let _disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
-                capacity: Some(ByteSize::b(2 * REGION_SIZE)),
+                capacity: DiskCapacity::Bytes(ByteSize::b(2 * REGION_SIZE)),
                 index_memory: None,
             },
             256 * 1024 * 1024,
@@ -1612,7 +1620,7 @@ mod tests {
         let disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
-                capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                 index_memory: None,
             },
             256 * 1024 * 1024,
@@ -1666,7 +1674,7 @@ mod tests {
         let disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
-                capacity: Some(ByteSize::b(4 * REGION_SIZE)),
+                capacity: DiskCapacity::Bytes(ByteSize::b(4 * REGION_SIZE)),
                 index_memory: None,
             },
             256 * 1024 * 1024,
@@ -1716,7 +1724,7 @@ mod tests {
         let disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
-                capacity: Some(ByteSize::b(4 * REGION_SIZE)),
+                capacity: DiskCapacity::Bytes(ByteSize::b(4 * REGION_SIZE)),
                 index_memory: None,
             },
             256 * 1024 * 1024,
@@ -1800,7 +1808,7 @@ mod tests {
         let disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
-                capacity: Some(ByteSize::b(4 * REGION_SIZE)),
+                capacity: DiskCapacity::Bytes(ByteSize::b(4 * REGION_SIZE)),
                 index_memory: Some(ByteSize::b(40 * ESTIMATED_INDEX_BYTES_PER_ENTRY)),
             },
             256 * 1024 * 1024,
@@ -1913,7 +1921,7 @@ mod tests {
             DiskCache::open(
                 &DiskCacheConfig {
                     path: dir.path().to_owned(),
-                    capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                    capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 },
                 256 * 1024 * 1024,
@@ -2119,7 +2127,7 @@ mod tests {
         let disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
-                capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                 index_memory: None,
             },
             256 * 1024 * 1024,

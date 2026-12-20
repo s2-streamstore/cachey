@@ -13,7 +13,7 @@ use clap::{Args as ArgGroup, Parser};
 use tracing::{debug, info, warn};
 
 use crate::{
-    cache::{CacheConfig, DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT, DiskCacheConfig},
+    cache::{CacheConfig, DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT, DiskCacheConfig, DiskCapacity},
     object_store::DownloadLimits,
     service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ResponseLimits, ServiceConfig},
     types::DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT,
@@ -31,9 +31,10 @@ struct DiskCacheGroup {
     #[arg(long)]
     disk_path: Option<PathBuf>,
 
-    /// Maximum disk cache capacity (e.g., "100GiB") [default: up to 80% of available space]
-    #[arg(long, value_parser = parse_bytes, requires = "disk_path")]
-    disk_capacity: Option<ByteSize>,
+    /// Maximum disk cache capacity as a percentage of available space or byte size (e.g., "80%",
+    /// "100GiB") [default: 80%]
+    #[arg(long, requires = "disk_path")]
+    disk_capacity: Option<DiskCapacity>,
 
     /// Maximum memory for the in-RAM disk cache index, separate from --memory (e.g., "256MiB")
     /// [default: 4% of --memory]
@@ -186,7 +187,7 @@ fn build_service_config(
         .as_ref()
         .map(|path| DiskCacheConfig {
             path: path.clone(),
-            capacity: args.disk_cache.disk_capacity,
+            capacity: args.disk_cache.disk_capacity.unwrap_or_default(),
             index_memory: args.disk_cache.disk_index_memory,
         });
 
@@ -362,6 +363,7 @@ mod tests {
 
     use super::{Args, MAX_CONCURRENT_STREAMS, build_service_config, http_server};
     use crate::{
+        cache::{DEFAULT_DISK_CAPACITY_PERCENT, DiskCapacity},
         object_store::{Backend, DownloadError, ObjectPiece, ReadRequest},
         service::RegisteredBackend,
         types::ReplicaName,
@@ -388,14 +390,28 @@ mod tests {
 
     #[rstest]
     #[case::disk_capacity_without_path(&["server", "--disk-capacity", "100GiB"])]
+    #[case::disk_capacity_percent_without_path(&["server", "--disk-capacity", "50%"])]
+    #[case::disk_capacity_zero_percent(&["server", "--disk-path", "/cache", "--disk-capacity", "0%"])]
+    #[case::disk_capacity_hundred_percent(&["server", "--disk-path", "/cache", "--disk-capacity", "100%"])]
+    #[case::disk_capacity_bad_percent(&["server", "--disk-path", "/cache", "--disk-capacity", "abc%"])]
     #[case::disk_index_memory_without_path(&["server", "--disk-index-memory", "256MiB"])]
-    fn cli_rejects_dependent_disk_flags_without_disk_path(#[case] argv: &[&str]) {
+    fn cli_rejects_invalid_disk_flags(#[case] argv: &[&str]) {
         assert!(Args::try_parse_from(argv).is_err());
     }
 
-    #[test]
-    fn cli_parses_disk_flags_and_preserves_explicit_backends() {
-        let args = Args::try_parse_from([
+    #[rstest]
+    #[case::default_percent(
+        &["server", "--disk-path", "/var/cache/cachey"],
+        DiskCapacity::Percent(DEFAULT_DISK_CAPACITY_PERCENT),
+        None
+    )]
+    #[case::explicit_percent(
+        &["server", "--disk-path", "/var/cache/cachey", "--disk-capacity", "50%"],
+        DiskCapacity::Percent(50),
+        None
+    )]
+    #[case::explicit_bytes(
+        &[
             "server",
             "--disk-path",
             "/var/cache/cachey",
@@ -403,14 +419,22 @@ mod tests {
             "500GiB",
             "--disk-index-memory",
             "256MiB",
-        ])
-        .unwrap();
+        ],
+        DiskCapacity::Bytes(ByteSize::gib(500)),
+        Some(ByteSize::mib(256))
+    )]
+    fn cli_parses_disk_flags_and_preserves_explicit_backends(
+        #[case] argv: &[&str],
+        #[case] expected_capacity: DiskCapacity,
+        #[case] expected_index_memory: Option<ByteSize>,
+    ) {
+        let args = Args::try_parse_from(argv).unwrap();
 
         let cfg = build_service_config(&args, [RegisteredBackend::new("custom", DummyBackend)]);
         let disk = cfg.cache.disk_cache.expect("disk cache configured");
         assert_eq!(disk.path, PathBuf::from("/var/cache/cachey"));
-        assert_eq!(disk.capacity, Some(ByteSize::gib(500)));
-        assert_eq!(disk.index_memory, Some(ByteSize::mib(256)));
+        assert_eq!(disk.capacity, expected_capacity);
+        assert_eq!(disk.index_memory, expected_index_memory);
         assert_eq!(
             cfg.backends
                 .iter()

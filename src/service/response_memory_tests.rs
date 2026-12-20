@@ -19,7 +19,7 @@ use super::{
     ServiceConfig, metrics,
 };
 use crate::{
-    cache::{CacheConfig, DiskCacheConfig},
+    cache::{CacheConfig, DiskCacheConfig, DiskCapacity},
     object_store::{Backend, DownloadError, DownloadLimits, ObjectPiece, ReadRequest},
     types::ReplicaName,
 };
@@ -1314,7 +1314,7 @@ async fn http2_disk_cache_hit_reserves_and_releases_response_memory() {
             memory_size: ByteSize::mib(32),
             disk_cache: Some(DiskCacheConfig {
                 path: dir.path().to_path_buf(),
-                capacity: Some(ByteSize::mib(256)),
+                capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
                 index_memory: None,
             }),
             ..CacheConfig::default()
