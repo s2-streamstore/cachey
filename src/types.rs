@@ -6,6 +6,40 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 pub type PageId = u16;
 
+pub const DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT: u8 = 25;
+
+pub(crate) fn normal_priority_cap(max: u64, reserve_percent: u8) -> u64 {
+    ((u128::from(max) * u128::from(100u8.saturating_sub(reserve_percent))) / 100) as u64
+}
+
+/// Admission priority for a registered backend's downloads and HTTP responses.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Priority {
+    #[default]
+    Normal,
+    High,
+}
+
+impl Priority {
+    pub(crate) const COUNT: usize = 2;
+
+    pub(crate) const ALL: [Self; Self::COUNT] = [Self::Normal, Self::High];
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Normal => 0,
+            Self::High => 1,
+        }
+    }
+
+    pub(crate) const fn as_label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+}
+
 /// Name of a copy within a storage backend, such as an S3 bucket.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReplicaName(CompactString);

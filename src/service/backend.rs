@@ -7,11 +7,12 @@ use futures::future::BoxFuture;
 
 use super::ServiceError;
 use crate::{
+    cache::CacheTier,
     object_store::{
         Backend, DownloadError, DownloadPolicyOverrides, ObjectPiece, PreparedRead, ReadAttempt,
         resolve_replicas,
     },
-    types::ReplicaList,
+    types::{Priority, ReplicaList},
 };
 
 /// A configured storage client selected by `C0-Backend`. Names must match
@@ -22,6 +23,8 @@ pub struct RegisteredBackend {
     pub(crate) name: String,
     pub(super) backend: Arc<dyn ErasedBackend>,
     pub(super) download_policy: DownloadPolicyOverrides,
+    pub(super) cache_tier: CacheTier,
+    pub(super) priority: Priority,
     pub(super) metrics: OnceLock<prometheus::Registry>,
 }
 
@@ -34,8 +37,35 @@ impl RegisteredBackend {
                 default: Default::default(),
             }),
             download_policy: DownloadPolicyOverrides::default(),
+            cache_tier: CacheTier::MemoryAndDisk,
+            priority: Priority::Normal,
             metrics: OnceLock::new(),
         }
+    }
+
+    /// Select which cache storage tiers this backend may use. [`CacheTier::MemoryOnly`] skips
+    /// disk lookup on misses and drops evicted entries instead of writing them to disk.
+    /// Defaults to [`CacheTier::MemoryAndDisk`].
+    ///
+    /// Backends with different cache tiers should use distinct object `kind`s; shared keys
+    /// coalesce in-flight fetches and inherit the leader's cache tier.
+    #[must_use]
+    pub fn with_cache_tier(mut self, tier: CacheTier) -> Self {
+        self.cache_tier = tier;
+        self
+    }
+
+    /// Set the admission priority for this backend's downloads and HTTP responses.
+    /// [`Priority::High`] backends retain reserved headroom that [`Priority::Normal`] backends
+    /// cannot claim, can burst into idle normal capacity, and wake ahead of normal waiters.
+    /// Defaults to [`Priority::Normal`].
+    ///
+    /// Backends with different priorities should use distinct object `kind`s; shared keys
+    /// coalesce in-flight fetches and share response leases under the first attaching priority.
+    #[must_use]
+    pub fn with_priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
     }
 
     /// Override [`DownloadLimits::replica_timeout`](crate::object_store::DownloadLimits::replica_timeout)

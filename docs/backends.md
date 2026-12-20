@@ -59,22 +59,32 @@ Direct callers of `Downloader::download` also get one resolution per distinct na
 
 Each registered client tracks replica health, latency estimates and metrics across all kinds that use it. All registrations and downloader clones in a service share admission limits, throughput accounting and the [hedge and retry budgets](replica-reads.md#attempt-budgets).
 
-To tighten timeouts or change hedging for a specific client without affecting `s3` or other clients, override `replica_timeout`, `download_timeout` or `hedge_budget_percent` on `RegisteredBackend` before starting the service:
+To tighten timeouts, change hedging, keep entries RAM-only, or assign high admission priority for a specific client without affecting `s3` or other clients, configure `RegisteredBackend` before starting the service:
 
 ```rust
 use std::time::Duration;
 
-use cachey::{server, service::RegisteredBackend};
+use cachey::{
+    server,
+    service::{CacheTier, Priority, RegisteredBackend},
+};
 
 async fn serve(local: impl cachey::object_store::Backend) -> eyre::Result<()> {
-    let backend = RegisteredBackend::new("local", local)
+    // `server::run` registers the default `s3` client (`Priority::Normal`, `CacheTier::MemoryAndDisk`).
+    let low_latency = RegisteredBackend::new("local", local)
         .with_replica_timeout(Duration::from_millis(250))
-        .with_download_timeout(Duration::from_secs(2));
-    server::run([backend]).await
+        .with_download_timeout(Duration::from_secs(2))
+        .with_cache_tier(CacheTier::MemoryOnly)
+        .with_priority(Priority::High);
+    server::run([low_latency]).await
 }
 ```
 
-Unset overrides inherit `ServiceConfig::download_limits` (including CLI flags passed to `server::run`). Invalid overrides are rejected by `CacheyService::new`.
+- `with_cache_tier(CacheTier::MemoryOnly)` keeps the client's reads in RAM only: misses skip disk lookup and evicted entries are dropped instead of written to the disk cache.
+- `with_priority(Priority::High)` caps `Priority::Normal` download and response budgets at `100% - high_priority_reserve_percent` (`--high-priority-reserve-percent`, default `25%` when both priority classes are registered) while allowing `High` to burst into idle normal capacity and wake ahead of normal waiters.
+- Backends with different `Priority` or `CacheTier` settings should use distinct object `kind`s: cache keys do not include backend or class, so sharing a key across classes shares in-flight fetches, cache tiering, and response-memory leases.
+
+Unset timeout and hedge overrides inherit `ServiceConfig::download_limits` (including CLI flags passed to `server::run`). Invalid overrides are rejected by `CacheyService::new`.
 
 Replica metrics include both `backend` and `replica` labels, so clients with identically named replicas report separate series. The limit of two active hedges per replica name applies across clients.
 

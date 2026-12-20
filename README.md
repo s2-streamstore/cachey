@@ -117,7 +117,7 @@ C0-Status: 1048576-16777215; us-west-videos; 1704067200
 
 ### Monitoring
 
-`GET /stats` returns throughput and response-memory stats as JSON for load balancing and health checking.
+`GET /stats` returns throughput and per-priority response-memory utilization ratios as JSON for load balancing and health checking.
 
 `GET /metrics` returns a more comprehensive set of metrics in Prometheus text format.
 
@@ -149,6 +149,8 @@ Options:
           Body memory reserved by active downloads, separate from the cache [default: 1GiB]
       --max-response-memory <MAX_RESPONSE_MEMORY>
           Body memory reserved by active HTTP responses, separate from the cache [default: same as --max-download-memory]
+      --high-priority-reserve-percent <HIGH_PRIORITY_RESERVE_PERCENT>
+          Percentage of download and response admission capacity reserved for high-priority backends when both priority classes are registered (0-99) [default: 25]
       --tls-self
           Use a self-signed certificate for TLS
       --tls-cert <TLS_CERT>

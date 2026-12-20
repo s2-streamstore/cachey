@@ -14,7 +14,10 @@ use bytes::Bytes;
 use bytesize::ByteSize;
 use http_body_util::BodyExt as _;
 
-use super::{CacheyService, PAGE_SIZE, RegisteredBackend, ResponseLimits, ServiceConfig, metrics};
+use super::{
+    CacheTier, CacheyService, PAGE_SIZE, Priority, RegisteredBackend, ResponseLimits,
+    ServiceConfig, metrics,
+};
 use crate::{
     cache::{CacheConfig, DiskCacheConfig, DiskCacheKind},
     object_store::{Backend, DownloadError, DownloadLimits, ObjectPiece, ReadRequest},
@@ -281,11 +284,15 @@ async fn connect_http2_client(
 
 async fn wait_for_reserved_bytes(service: &CacheyService, expected: u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while service.response_admission.reserved_bytes() != expected {
+    let total = || {
+        service.response_admission.reserved_bytes(Priority::Normal)
+            + service.response_admission.reserved_bytes(Priority::High)
+    };
+    while total() != expected {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for reserved_bytes == {expected}, got {}",
-            service.response_admission.reserved_bytes()
+            total()
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -312,6 +319,21 @@ async fn wait_for_entry_access(kind: &str, expected: u64) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+fn response_memory_waits(service: &CacheyService, priority: Priority) -> u64 {
+    let snapshot = service.metrics_text().unwrap();
+    let prefix = format!(
+        "cachey_response_memory_waits_total{{priority=\"{}\"}} ",
+        priority.as_label()
+    );
+    std::str::from_utf8(&snapshot)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 async fn fetch_stats_json(addr: SocketAddr) -> serde_json::Value {
@@ -342,6 +364,7 @@ async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -383,12 +406,12 @@ async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
     let metrics_bytes = service.metrics_text().unwrap();
     let metrics_text = std::str::from_utf8(&metrics_bytes).unwrap();
     for expected in [
-        format!("cachey_response_memory_bytes {PAGE_SIZE}\n"),
-        format!("cachey_response_memory_limit_bytes {PAGE_SIZE}\n"),
-        "cachey_response_memory_waits_total ".to_owned(),
-        "cachey_download_memory_bytes 0\n".to_owned(),
+        format!("cachey_response_memory_bytes{{priority=\"normal\"}} {PAGE_SIZE}\n"),
+        format!("cachey_response_memory_limit_bytes{{priority=\"normal\"}} {PAGE_SIZE}\n"),
+        "cachey_response_memory_waits_total{priority=\"normal\"} ".to_owned(),
+        "cachey_download_memory_bytes{priority=\"normal\"} 0\n".to_owned(),
         format!(
-            "cachey_download_memory_limit_bytes {}\n",
+            "cachey_download_memory_limit_bytes{{priority=\"normal\"}} {}\n",
             DownloadLimits::default().max_inflight_bytes
         ),
         "cachey_fetch_requests_total{kind=\"h2-slow-bound\",method=\"GET\",status=\"failed:init:response_overloaded\"} 2\n".to_owned(),
@@ -400,15 +423,18 @@ async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
     }
 
     let stats = fetch_stats_json(addr).await;
-    assert_eq!(stats["response_memory_bytes"], PAGE_SIZE);
-    assert_eq!(stats["response_memory_limit_bytes"], PAGE_SIZE);
+    assert_eq!(stats["response_memory_utilization"]["normal"], 1.0);
+    assert_eq!(stats["response_memory_utilization"]["high"], 1.0);
 
     let head = client
         .send_request(make_req(http::Method::HEAD, "seg-2"))
         .await
         .unwrap();
     assert_eq!(head.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        PAGE_SIZE
+    );
 
     let b0 = r0.into_body().collect().await.unwrap().to_bytes();
     let b1 = r1.into_body().collect().await.unwrap().to_bytes();
@@ -417,8 +443,8 @@ async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
     wait_for_reserved_bytes(&service, 0).await;
 
     let stats = fetch_stats_json(addr).await;
-    assert_eq!(stats["response_memory_bytes"], 0);
-    assert_eq!(stats["response_memory_limit_bytes"], PAGE_SIZE);
+    assert_eq!(stats["response_memory_utilization"]["normal"], 0.0);
+    assert_eq!(stats["response_memory_utilization"]["high"], 0.0);
 
     for idx in [2usize, 3] {
         let resp = client
@@ -449,6 +475,7 @@ async fn http2_client_reset_releases_response_memory() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -491,6 +518,7 @@ async fn http2_shared_hot_entry_deduplicates_response_memory() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -508,12 +536,18 @@ async fn http2_shared_hot_entry_deduplicates_response_memory() {
     let hot_2 = client.send_request(make_req("hot")).await.unwrap();
     assert_eq!(hot_1.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(hot_2.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        PAGE_SIZE
+    );
 
     service.cache.memory().evict_all();
     assert_eq!(hot_0.into_body().collect().await.unwrap().to_bytes(), data0);
     assert_eq!(hot_1.into_body().collect().await.unwrap().to_bytes(), data0);
-    assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        PAGE_SIZE
+    );
 
     assert_eq!(hot_2.into_body().collect().await.unwrap().to_bytes(), data0);
     wait_for_reserved_bytes(&service, seg_size as u64).await;
@@ -538,6 +572,7 @@ async fn http2_small_slice_detaches_from_large_page_and_charges_slice_size() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -588,6 +623,7 @@ async fn http2_saturated_small_slice_falls_back_to_existing_entry_lease() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -615,7 +651,10 @@ async fn http2_saturated_small_slice_falls_back_to_existing_entry_lease() {
     assert_eq!(full_dup.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(med_slice.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(small_slice.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        PAGE_SIZE
+    );
 
     assert_eq!(
         small_slice.into_body().collect().await.unwrap().to_bytes(),
@@ -653,6 +692,7 @@ async fn http2_multi_page_stream_completes_within_single_page_response_budget() 
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(60),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -673,7 +713,7 @@ async fn http2_multi_page_stream_completes_within_single_page_response_budget() 
 
     // Hold page 0 unread past admission_timeout so page 1 exercises StreamBudget's local slot.
     tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(service.response_admission.reserved_bytes() <= PAGE_SIZE);
+    assert!(service.response_admission.reserved_bytes(Priority::Normal) <= PAGE_SIZE);
 
     let collected = resp.into_body().collect().await.unwrap();
     let trailers = collected
@@ -701,6 +741,7 @@ async fn http2_multi_page_queued_request_does_not_enqueue_follow_up_page() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(250),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -730,14 +771,14 @@ async fn http2_multi_page_queued_request_does_not_enqueue_follow_up_page() {
     ));
     let (multi_resp, observed_waiting) = tokio::join!(multi_fut, async {
         let enter_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while service.response_admission.waiting() == 0 {
+        while service.response_admission.waiting(Priority::Normal) == 0 {
             assert!(tokio::time::Instant::now() < enter_deadline);
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let mut max_waiting = service.response_admission.waiting();
+        let mut max_waiting = service.response_admission.waiting(Priority::Normal);
         let sample_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
         while tokio::time::Instant::now() < sample_deadline {
-            max_waiting = max_waiting.max(service.response_admission.waiting());
+            max_waiting = max_waiting.max(service.response_admission.waiting(Priority::Normal));
             if max_waiting > 1 {
                 break;
             }
@@ -750,7 +791,7 @@ async fn http2_multi_page_queued_request_does_not_enqueue_follow_up_page() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(observed_waiting, 1);
-    assert_eq!(service.response_admission.waiting(), 0);
+    assert_eq!(service.response_admission.waiting(Priority::Normal), 0);
 
     drop(blocker);
     wait_for_reserved_bytes(&service, 0).await;
@@ -774,6 +815,7 @@ async fn http2_multi_page_stream_does_not_hang_behind_stalled_streams() {
         ResponseLimits {
             max_inflight_bytes: 2 * PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -791,7 +833,7 @@ async fn http2_multi_page_stream_does_not_hang_behind_stalled_streams() {
     assert_eq!(stream_b.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(stream_y.status(), StatusCode::PARTIAL_CONTENT);
     wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
-    assert_eq!(service.response_admission.waiting(), 0);
+    assert_eq!(service.response_admission.waiting(Priority::Normal), 0);
 
     let stream_x = client.send_request(req("x", obj_len - 1)).await.unwrap();
     assert_eq!(stream_x.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -811,6 +853,7 @@ async fn http2_multi_page_stream_does_not_hang_behind_stalled_streams() {
         ResponseLimits {
             max_inflight_bytes: 3 * PAGE_SIZE + tail_len,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -864,6 +907,7 @@ async fn http2_small_cross_page_slice_copies_instead_of_pinning_existing_page_le
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE + budget_extra,
             admission_timeout: Duration::from_millis(200),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -938,6 +982,7 @@ async fn http2_stalled_small_cross_page_reads_bound_prefetched_backing_pages() {
         ResponseLimits {
             max_inflight_bytes: 2 * PAGE_SIZE,
             admission_timeout: Duration::from_millis(200),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -965,7 +1010,7 @@ async fn http2_stalled_small_cross_page_reads_bound_prefetched_backing_pages() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(p1_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
-        service.response_admission.reserved_bytes(),
+        service.response_admission.reserved_bytes(Priority::Normal),
         PAGE_SIZE + 5 * 4
     );
 
@@ -1011,6 +1056,7 @@ async fn http2_coalesced_misses_share_single_exact_lease_without_holding_respons
         ResponseLimits {
             max_inflight_bytes: 2 * PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1043,16 +1089,21 @@ async fn http2_coalesced_misses_share_single_exact_lease_without_holding_respons
             // Hold the backend past admission_timeout so coalesced misses prove zero response
             // bytes are reserved during downloads.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+            assert_eq!(
+                service.response_admission.reserved_bytes(Priority::Normal),
+                PAGE_SIZE
+            );
             let active_metrics = service.metrics_text().unwrap();
             let active_text = std::str::from_utf8(&active_metrics).unwrap();
             assert!(
-                active_text.contains(&format!("cachey_download_memory_bytes {PAGE_SIZE}\n")),
+                active_text.contains(&format!(
+                    "cachey_download_memory_bytes{{priority=\"normal\"}} {PAGE_SIZE}\n"
+                )),
                 "{active_text}"
             );
             assert!(
                 active_text.contains(&format!(
-                    "cachey_download_memory_limit_bytes {}\n",
+                    "cachey_download_memory_limit_bytes{{priority=\"normal\"}} {}\n",
                     DownloadLimits::default().max_inflight_bytes
                 )),
                 "{active_text}"
@@ -1071,7 +1122,7 @@ async fn http2_coalesced_misses_share_single_exact_lease_without_holding_respons
     let settled_metrics = service.metrics_text().unwrap();
     let settled_text = std::str::from_utf8(&settled_metrics).unwrap();
     assert!(
-        settled_text.contains("cachey_download_memory_bytes 0\n"),
+        settled_text.contains("cachey_download_memory_bytes{priority=\"normal\"} 0\n"),
         "{settled_text}"
     );
 
@@ -1107,6 +1158,7 @@ async fn http2_cancelled_leader_hands_off_to_follower_without_leak() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_secs(2),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1117,7 +1169,10 @@ async fn http2_cancelled_leader_hands_off_to_follower_without_leak() {
     let leader_req = h2_get_req(addr, "h2-cancel", "obj", 0, seg_size - 1, Some(seg_size));
     let leader_task = tokio::spawn(async move { client_leader.send_request(leader_req).await });
     entered.notified().await;
-    assert_eq!(service.response_admission.reserved_bytes(), 0);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        0
+    );
 
     let follower_fut = client_follower.send_request(h2_get_req(
         addr,
@@ -1178,6 +1233,7 @@ async fn http2_conflicting_object_size_between_leader_and_follower() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_secs(2),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1274,6 +1330,7 @@ async fn http2_disk_cache_hit_reserves_and_releases_response_memory() {
         response_limits: ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_secs(1),
+            ..ResponseLimits::default()
         },
     })
     .await;
@@ -1324,6 +1381,7 @@ async fn http2_error_responses_never_leak_response_memory() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_millis(80),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1393,7 +1451,10 @@ async fn http2_error_responses_never_leak_response_memory() {
             .status(),
         StatusCode::CONFLICT
     );
-    assert_eq!(service.response_admission.reserved_bytes(), PAGE_SIZE);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        PAGE_SIZE
+    );
 
     drop(blocker);
     wait_for_reserved_bytes(&service, 0).await;
@@ -1411,6 +1472,7 @@ async fn http1_and_exact_reads_reserve_and_release_response_memory() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_secs(1),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1466,6 +1528,7 @@ async fn http2_evicted_while_waiting_refetches_and_releases_response_memory() {
         ResponseLimits {
             max_inflight_bytes: PAGE_SIZE,
             admission_timeout: Duration::from_secs(2),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1508,7 +1571,7 @@ async fn http2_evicted_while_waiting_refetches_and_releases_response_memory() {
     let waiting_get = c2.send_request(h2_get_req(addr, kind, "target", 0, target_size - 1, None));
     let (resp, ()) = tokio::join!(waiting_get, async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while service.response_admission.waiting() == 0 {
+        while service.response_admission.waiting(Priority::Normal) == 0 {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1542,6 +1605,7 @@ async fn http2_queued_waiters_wake_when_sibling_attaches_shared_lease() {
         ResponseLimits {
             max_inflight_bytes: 2 * PAGE_SIZE,
             admission_timeout: Duration::from_secs(2),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1570,27 +1634,18 @@ async fn http2_queued_waiters_wake_when_sibling_attaches_shared_lease() {
     assert_eq!(b1.status(), StatusCode::PARTIAL_CONTENT);
     wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
 
-    let waits_metric = || -> u64 {
-        let snapshot = service.metrics_text().unwrap();
-        let text = std::str::from_utf8(&snapshot).unwrap();
-        text.lines()
-            .find_map(|line| line.strip_prefix("cachey_response_memory_waits_total "))
-            .unwrap()
-            .parse()
-            .unwrap()
-    };
-    let waits_before = waits_metric();
+    let waits_before = response_memory_waits(&service, Priority::Normal);
 
     let (mut c1, mut c2) = (client.clone(), client);
     let h1_fut = c1.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
     let h2_fut = c2.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
     let (h1, h2, ()) = tokio::join!(h1_fut, h2_fut, async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while service.response_admission.waiting() < 2 {
+        while service.response_admission.waiting(Priority::Normal) < 2 {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(service.response_admission.waiting(), 2);
+        assert_eq!(service.response_admission.waiting(Priority::Normal), 2);
         drop(b0);
     });
 
@@ -1598,9 +1653,12 @@ async fn http2_queued_waiters_wake_when_sibling_attaches_shared_lease() {
     let h2 = h2.unwrap();
     assert_eq!(h1.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(h2.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(service.response_admission.waiting(), 0);
-    assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
-    assert!(waits_metric() >= waits_before + 2);
+    assert_eq!(service.response_admission.waiting(Priority::Normal), 0);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        2 * PAGE_SIZE
+    );
+    assert!(response_memory_waits(&service, Priority::Normal) >= waits_before + 2);
 
     for resp in [h1, h2] {
         assert_eq!(
@@ -1628,6 +1686,7 @@ async fn http2_evicted_queued_waiters_wake_when_sibling_refetches_and_attaches_l
         ResponseLimits {
             max_inflight_bytes: 2 * PAGE_SIZE,
             admission_timeout: Duration::from_secs(2),
+            ..ResponseLimits::default()
         },
     )
     .await;
@@ -1661,7 +1720,7 @@ async fn http2_evicted_queued_waiters_wake_when_sibling_refetches_and_attaches_l
     let h2_fut = c2.send_request(h2_get_req(addr, kind, "hot", 0, end, None));
     let (h1, h2, ()) = tokio::join!(h1_fut, h2_fut, async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while service.response_admission.waiting() < 2 {
+        while service.response_admission.waiting(Priority::Normal) < 2 {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1674,8 +1733,11 @@ async fn http2_evicted_queued_waiters_wake_when_sibling_refetches_and_attaches_l
     assert_eq!(h1.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(h2.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
-    assert_eq!(service.response_admission.waiting(), 0);
-    assert_eq!(service.response_admission.reserved_bytes(), 2 * PAGE_SIZE);
+    assert_eq!(service.response_admission.waiting(Priority::Normal), 0);
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::Normal),
+        2 * PAGE_SIZE
+    );
 
     for resp in [h1, h2] {
         assert_eq!(
@@ -1684,6 +1746,115 @@ async fn http2_evicted_queued_waiters_wake_when_sibling_refetches_and_attaches_l
         );
     }
     drop(b1);
+    wait_for_reserved_bytes(&service, 0).await;
+
+    driver.abort();
+    server_handle.shutdown();
+}
+
+#[tokio::test]
+async fn http2_high_priority_backend_isolated_from_normal_saturation_and_reports_stats_and_metrics()
+{
+    let page_len = PAGE_SIZE as usize;
+    let page = |byte: u8| Bytes::from(vec![byte; page_len]);
+    let (s3, s3_calls) = MapBackend::new((0u8..4).map(|i| (format!("bulk-{i}"), page(i + 1))));
+    let (native, native_calls) =
+        MapBackend::new((0u8..5).map(|i| (format!("ll-{i}"), page(i + 10))));
+    let (n_cap, h_cap) = (3 * PAGE_SIZE, 4 * PAGE_SIZE);
+    let (service, addr, server_handle) = spawn_http2_service_with_config(ServiceConfig {
+        backends: vec![
+            RegisteredBackend::new("s3", s3),
+            RegisteredBackend::new("native", native)
+                .with_cache_tier(CacheTier::MemoryOnly)
+                .with_priority(Priority::High),
+        ],
+        cache: CacheConfig {
+            memory_size: ByteSize::gib(1),
+            disk_cache: None,
+            metrics_registry: None,
+        },
+        download_limits: DownloadLimits {
+            hedge_budget_percent: 0,
+            max_inflight_bytes: h_cap,
+            high_priority_reserve_percent: 25,
+            ..DownloadLimits::default()
+        },
+        response_limits: ResponseLimits {
+            max_inflight_bytes: h_cap,
+            admission_timeout: Duration::from_millis(80),
+            high_priority_reserve_percent: 25,
+        },
+    })
+    .await;
+    let (mut client, driver) = connect_http2_client(addr, 16 * 1024, 65_535).await;
+    let req = |backend: &str, key: &str| {
+        let mut r = h2_get_req(addr, "prio-test", key, 0, page_len - 1, Some(page_len));
+        r.headers_mut()
+            .insert("c0-backend", backend.parse().unwrap());
+        r
+    };
+    let util = || async { fetch_stats_json(addr).await["response_memory_utilization"].clone() };
+    let full = serde_json::json!({ "normal": 1.0, "high": 1.0 });
+
+    let mut bulk = Vec::new();
+    for i in 0..3 {
+        let resp = client
+            .send_request(req("s3", &format!("bulk-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        bulk.push(resp);
+    }
+    wait_for_reserved_bytes(&service, n_cap).await;
+    assert_eq!(s3_calls.load(Ordering::Relaxed), 3);
+    let rej = client.send_request(req("s3", "bulk-3")).await.unwrap();
+    assert_eq!(rej.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        util().await,
+        serde_json::json!({ "normal": 1.0, "high": 0.75 })
+    );
+
+    let m = service.metrics_text().unwrap();
+    let text = std::str::from_utf8(&m).unwrap();
+    for expected in [
+        format!("cachey_response_memory_bytes{{priority=\"normal\"}} {n_cap}\n"),
+        format!("cachey_response_memory_limit_bytes{{priority=\"normal\"}} {n_cap}\n"),
+        "cachey_response_memory_bytes{priority=\"high\"} 0\n".to_owned(),
+        format!("cachey_response_memory_limit_bytes{{priority=\"high\"}} {h_cap}\n"),
+        format!("cachey_download_memory_limit_bytes{{priority=\"normal\"}} {n_cap}\n"),
+        format!("cachey_download_memory_limit_bytes{{priority=\"high\"}} {h_cap}\n"),
+    ] {
+        assert!(text.contains(&expected), "missing {expected:?}");
+    }
+
+    let ll0 = client.send_request(req("native", "ll-0")).await.unwrap();
+    assert_eq!(ll0.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(native_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(util().await, full);
+
+    drop((bulk, ll0));
+    wait_for_reserved_bytes(&service, 0).await;
+
+    let mut ll_burst = Vec::new();
+    for i in 1..=4 {
+        let resp = client
+            .send_request(req("native", &format!("ll-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        ll_burst.push(resp);
+    }
+    assert_eq!(
+        service.response_admission.reserved_bytes(Priority::High),
+        h_cap
+    );
+    let waits_before = response_memory_waits(&service, Priority::High);
+    // `ll-0` is cached in RAM with no active lease, so it enters the High wait queue and times out.
+    let rej_h = client.send_request(req("native", "ll-0")).await.unwrap();
+    assert_eq!(rej_h.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response_memory_waits(&service, Priority::High) > waits_before);
+    assert_eq!(util().await, full);
+    drop(ll_burst);
     wait_for_reserved_bytes(&service, 0).await;
 
     driver.abort();

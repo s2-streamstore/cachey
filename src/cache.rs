@@ -10,7 +10,8 @@ use bytesize::ByteSize;
 use compact_str::CompactString;
 use foyer::{
     BlockEngineConfig, Code, DeviceBuilder, FileDeviceBuilder, FsDeviceBuilder, HybridCache,
-    HybridCacheBuilder, HybridCachePolicy, IoEngineConfig,
+    HybridCacheBuilder, HybridCacheEntry, HybridCachePolicy, HybridCacheProperties, IoEngineConfig,
+    Location,
 };
 use mixtrics::registry::prometheus_0_14::PrometheusMetricsRegistry;
 
@@ -32,6 +33,20 @@ const DISK_BLOB_INDEX_BYTES: usize = 4 * 1024;
 
 /// Full pages per disk block, the unit foyer reclaims. The block fits exactly this many.
 const DISK_BLOCK_PAGES: usize = 4;
+
+const DISK_FLUSHERS: usize = 1;
+const DISK_RECLAIMERS: usize = 2;
+const DISK_CLEAN_BLOCK_THRESHOLD: usize = 4;
+
+/// Storage tiers a backend may use within the cache.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CacheTier {
+    /// Use memory and the disk cache (when configured).
+    #[default]
+    MemoryAndDisk,
+    /// Keep entries in memory only: misses skip disk lookup and evicted entries are dropped.
+    MemoryOnly,
+}
 
 #[derive(Debug)]
 pub struct CacheConfig {
@@ -68,7 +83,9 @@ pub(crate) async fn build_hybrid_cache<V>(
 where
     V: foyer::StorageValue,
 {
-    let mut builder = HybridCacheBuilder::new().with_policy(HybridCachePolicy::WriteOnEviction);
+    let mut builder = HybridCacheBuilder::new()
+        .with_policy(HybridCachePolicy::WriteOnEviction)
+        .with_flush_on_close(false);
 
     if let Some(registry) = config.metrics_registry {
         builder = builder.with_metrics_registry(Box::new(PrometheusMetricsRegistry::new(registry)));
@@ -116,10 +133,18 @@ where
                 fs_device.build()?
             }
         };
+        let block_size = DISK_BLOB_INDEX_BYTES + DISK_BLOCK_PAGES * DISK_PAGE_ENTRY_BYTES;
+        let blocks = device.capacity() / block_size;
+        let max_clean_threshold = (blocks / 2).saturating_sub(DISK_FLUSHERS).max(1);
+        let clean_block_threshold = DISK_CLEAN_BLOCK_THRESHOLD.min(max_clean_threshold);
+        let reclaimers = DISK_RECLAIMERS.min(clean_block_threshold);
         let write_buffer_bytes = DISK_WRITE_BUFFER_PAGES * DISK_PAGE_ENTRY_BYTES;
         let engine = BlockEngineConfig::new(device)
-            .with_block_size(DISK_BLOB_INDEX_BYTES + DISK_BLOCK_PAGES * DISK_PAGE_ENTRY_BYTES)
+            .with_block_size(block_size)
             .with_blob_index_size(DISK_BLOB_INDEX_BYTES)
+            .with_flushers(DISK_FLUSHERS)
+            .with_reclaimers(reclaimers)
+            .with_clean_block_threshold(clean_block_threshold)
             .with_buffer_pool_size(write_buffer_bytes)
             .with_submit_queue_size_threshold(write_buffer_bytes);
         builder = builder
@@ -138,6 +163,50 @@ fn io_engine_config(iouring: bool) -> Box<dyn IoEngineConfig> {
     #[cfg(not(target_os = "linux"))]
     let _ = iouring; // Suppress unused warning.
     foyer::PsyncIoEngineConfig::new().boxed()
+}
+
+pub(crate) async fn get_or_fetch_entry<V, F, Fut, E>(
+    cache: &HybridCache<CacheKey, V>,
+    key: &CacheKey,
+    tier: CacheTier,
+    fetch: F,
+) -> foyer::Result<HybridCacheEntry<CacheKey, V>>
+where
+    V: foyer::StorageValue,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<V, E>> + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match tier {
+        CacheTier::MemoryAndDisk => {
+            cache
+                .get_or_fetch(key, move || async move {
+                    fetch().await.map(|value| {
+                        (
+                            value,
+                            HybridCacheProperties::default().with_location(Location::Default),
+                        )
+                    })
+                })
+                .await
+        }
+        // Safe alongside `cache.get_or_fetch`: Cachey never calls `HybridCache::get()`, so
+        // every in-flight leader carries its own required fetch builder and never downcasts
+        // a follower's erased fetch context.
+        CacheTier::MemoryOnly => {
+            cache
+                .memory()
+                .get_or_fetch(key, move || async move {
+                    fetch().await.map(|value| {
+                        (
+                            value,
+                            HybridCacheProperties::default().with_location(Location::InMem),
+                        )
+                    })
+                })
+                .await
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

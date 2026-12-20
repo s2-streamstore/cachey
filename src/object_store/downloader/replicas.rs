@@ -436,7 +436,10 @@ impl Followups<'_> {
         // Hedges, retries, and overload copies never queue for admission, so a copy
         // cannot spend a credit and then run out of time before it starts.
         let admission = if (early || retrying || overloaded) && self.backup_admission.is_none() {
-            let Some(permit) = shared.admission.try_acquire(self.request.bytes) else {
+            let Some(permit) = shared
+                .admission
+                .try_acquire(scheduler.priority, self.request.bytes)
+            else {
                 if overloaded && !retrying && matches!(trigger, Trigger::Fallback) {
                     self.states.record(index, DownloadError::AdmissionTimeout);
                 }
@@ -602,8 +605,8 @@ impl DownloadScheduler {
         let (mut index, mut probe) = routing.primary(remaining);
         let reservations = probe.as_ref().and_then(|_| {
             Some((
-                self.shared.admission.try_acquire(bytes)?,
-                self.shared.admission.try_acquire(bytes)?,
+                self.shared.admission.try_acquire(self.priority, bytes)?,
+                self.shared.admission.try_acquire(self.priority, bytes)?,
             ))
         });
         if probe.is_some() && reservations.is_none() {
