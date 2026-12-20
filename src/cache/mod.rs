@@ -72,8 +72,8 @@ impl CacheLayout {
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
     pub memory_size: ByteSize,
-    /// Percentage of cache memory statically partitioned for [`Priority::High`] backends when
-    /// both priority classes are registered (1–99). Ignored when only one priority class exists.
+    /// Percentage of cache memory partitioned for [`Priority::High`] backends when both priority
+    /// classes are registered (1–99). Ignored when only one priority class exists.
     pub high_priority_memory_percent: u8,
     pub disk_cache: Option<DiskCacheConfig>,
 }
@@ -149,9 +149,8 @@ impl CacheConfig {
 pub struct DiskCacheConfig {
     pub path: PathBuf,
     pub capacity: Option<ByteSize>,
-    /// Maximum memory for the in-RAM disk cache index (separate from
-    /// [`CacheConfig::memory_size`]). Defaults to 4% of [`CacheConfig::memory_size`] (with a floor
-    /// of 65,536 entries).
+    /// Maximum memory for the in-RAM disk cache index, separate from [`CacheConfig::memory_size`].
+    /// Defaults to 4% of [`CacheConfig::memory_size`].
     pub index_memory: Option<ByteSize>,
 }
 

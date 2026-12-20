@@ -245,8 +245,8 @@ pub enum ServiceError {
 /// A read of a byte range of one object.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
-    /// A kind identifies an immutable object key space across replicas, backend implementations
-    /// and server restarts. Changing that key space requires a new kind or clearing the cache.
+    /// Identifies an immutable object key space across replicas and backends. Changing that key
+    /// space while running requires a new kind or a server restart.
     pub kind: ObjectKind,
     /// `C0-Backend` names a configured storage client for cache fills. Defaults to `s3`.
     pub backend: Option<http::HeaderValue>,
@@ -463,8 +463,7 @@ impl FetchPlan {
 }
 
 impl CacheyService {
-    /// Builds a cache service with statically partitioned in-memory caching and an optional
-    /// ephemeral disk cache.
+    /// Builds a cache service.
     pub fn new(
         mut config: ServiceConfig,
         server_handle: axum_server::Handle<SocketAddr>,
@@ -551,7 +550,7 @@ impl CacheyService {
     }
 
     /// Returns the Prometheus text served at `/metrics`, including the default registry,
-    /// this service's replica metrics and each registered backend's metrics.
+    /// this service's replica and cache metrics, and each registered backend's metrics.
     pub fn metrics_text(&self) -> prometheus::Result<Bytes> {
         for client in &self.backends.clients {
             client.scheduler.observe_replica_metrics(|replica, stats| {

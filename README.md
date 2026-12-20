@@ -3,7 +3,7 @@
 High-performance read-through cache for object storage.
 
 - Simple HTTP API – `/fetch` requires a `Range` header with start and end offsets
-- Sharded S3-FIFO in-memory cache with static normal/high-priority partitioning and optional ephemeral `O_DIRECT` NVMe disk cache
+- Hybrid memory + ephemeral disk cache
 - Designed for caching immutable blobs
 - Supports S3-compatible storage out of the box and [custom backends in Rust](docs/backends.md#implementing-a-custom-client)
 - Fixed page size (16 MiB) – maps requested byte range to page-aligned lookups
@@ -26,7 +26,7 @@ HEAD|GET /fetch/{kind}/{object}
 - `kind` (up to 64 bytes) identifies the cache namespace. If you omit the replica headers, Cachey also uses `kind` as the S3 bucket name.
 - `object` is the S3 object key.
 
-Cachey keys entries by kind, object and byte range. Every replica must return the same bytes for a given key. The disk cache is ephemeral and does not persist across restarts; if you replace objects under existing keys while running, use a new kind or restart the server.
+Cachey keys entries by kind, object and byte range. Every replica must return the same bytes for a given key. Cached entries do not persist across restarts; if you replace objects under existing keys while running, use a new kind or restart the server.
 
 | Header | Required | Description |
 |--------|----------|-------------|
@@ -132,7 +132,7 @@ Options:
       --memory <MEMORY>
           Maximum memory to use for cache (e.g., "512MiB", "2GB", "1.5GiB") [default: 4GiB]
       --high-priority-memory-percent <HIGH_PRIORITY_MEMORY_PERCENT>
-          Percentage of cache memory statically partitioned for high-priority backends when both priority classes are registered (1-99) [default: 25]
+          Percentage of cache memory partitioned for high-priority backends when both priority classes are registered (1-99) [default: 25]
       --disk-path <DISK_PATH>
           Directory for ephemeral disk cache storage (cleared automatically on exit)
       --disk-capacity <DISK_CAPACITY>
@@ -164,10 +164,6 @@ Options:
   -V, --version
           Print version
 ```
-
-`--disk-index-memory` defaults to 4% of `--memory` (with a 65,536-entry floor); active disk I/O also uses transient buffers outside `--memory` (up to ~64 MiB write queue, 16 MiB write staging, and up to 8 × 16 MiB in-flight read buffers).
-
-When embedding Cachey with multiple backends, `Priority` and `CacheTier` are orthogonal: RAM is statically partitioned by priority while any priorities using `CacheTier::MemoryAndDisk` share the ephemeral NVMe disk ring with disk read queueing favoring `Priority::High`. Low-latency or short-lived backends (such as S3 Express) should set `CacheTier::MemoryOnly` to bypass disk; see [docs/backends.md](docs/backends.md).
 
 ## Development
 

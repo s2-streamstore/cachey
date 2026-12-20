@@ -66,8 +66,8 @@ struct Args {
     #[arg(long, value_parser = parse_bytes, default_value = "4GiB")]
     memory: ByteSize,
 
-    /// Percentage of cache memory statically partitioned for high-priority backends when both
-    /// priority classes are registered (1-99).
+    /// Percentage of cache memory partitioned for high-priority backends when both priority
+    /// classes are registered (1-99).
     #[arg(
         long,
         default_value_t = DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT,
