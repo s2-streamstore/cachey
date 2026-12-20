@@ -873,7 +873,8 @@ fn remove_legacy_foyer_files(dir: &Path) {
         let name = entry.file_name();
         let is_legacy_foyer = name
             .to_str()
-            .is_some_and(|s| s.starts_with(LEGACY_FOYER_FILE_PREFIX))
+            .and_then(|s| s.strip_prefix(LEGACY_FOYER_FILE_PREFIX))
+            .is_some_and(|rest| rest.len() >= 8 && rest.bytes().all(|b| b.is_ascii_digit()))
             && entry.file_type().is_ok_and(|ft| ft.is_file());
         if is_legacy_foyer {
             match std::fs::remove_file(entry.path()) {
@@ -1568,11 +1569,17 @@ mod tests {
         let foyer_a = dir.path().join("foyer-storage-direct-fs-00000000");
         let foyer_b = dir.path().join("foyer-storage-direct-fs-00000001");
         let keep_file = dir.path().join("keep.dat");
-        let keep_dir = dir.path().join("foyer-storage-direct-fs-subdir");
-        let keep_symlink = dir.path().join("foyer-storage-direct-fs-link");
+        let keep_bak = dir.path().join("foyer-storage-direct-fs-00000000.bak");
+        let keep_nonnumeric = dir.path().join("foyer-storage-direct-fs-notes");
+        let keep_short = dir.path().join("foyer-storage-direct-fs-123");
+        let keep_dir = dir.path().join("foyer-storage-direct-fs-00000002");
+        let keep_symlink = dir.path().join("foyer-storage-direct-fs-00000003");
         std::fs::write(&foyer_a, b"old-foyer-a").unwrap();
         std::fs::write(&foyer_b, b"old-foyer-b").unwrap();
         std::fs::write(&keep_file, b"keep").unwrap();
+        std::fs::write(&keep_bak, b"backup").unwrap();
+        std::fs::write(&keep_nonnumeric, b"notes").unwrap();
+        std::fs::write(&keep_short, b"short").unwrap();
         std::fs::create_dir(&keep_dir).unwrap();
         std::os::unix::fs::symlink(&keep_file, &keep_symlink).unwrap();
 
@@ -1591,6 +1598,9 @@ mod tests {
         assert!(!foyer_a.exists());
         assert!(!foyer_b.exists());
         assert!(keep_file.exists());
+        assert!(keep_bak.exists());
+        assert!(keep_nonnumeric.exists());
+        assert!(keep_short.exists());
         assert!(keep_dir.exists());
         assert!(keep_symlink.symlink_metadata().is_ok());
     }
