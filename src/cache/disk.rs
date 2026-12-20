@@ -50,6 +50,7 @@ const SMALL_READ_COPY_LIMIT: usize = 64 * 1024;
 
 const DISK_MAGIC: [u8; 4] = *b"C0D1";
 const ENTRY_HEADER_LEN: usize = 60;
+const LEGACY_FOYER_FILE_PREFIX: &str = "foyer-storage-direct-fs-";
 
 const GEN_MASK: u64 = 0x0000_0000_FFFF_FFFF;
 const READER_SHIFT: u32 = 32;
@@ -671,16 +672,7 @@ impl DiskCache {
                 config.path.display()
             ))
         })?;
-        if std::fs::read_dir(&config.path)
-            .ok()
-            .and_then(|mut entries| entries.next())
-            .is_some()
-        {
-            warn!(
-                path = ?config.path,
-                "disk cache directory is non-empty; existing files are unused by the ephemeral disk cache and reduce available space"
-            );
-        }
+        remove_legacy_foyer_files(&config.path);
         let capacity_bytes = match config.capacity {
             Some(size) => size.as_u64(),
             None => default_disk_capacity(&config.path)?,
@@ -868,6 +860,42 @@ impl Drop for DiskCache {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
+    }
+}
+
+fn remove_legacy_foyer_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut removed = 0u64;
+    let mut other_entries = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_legacy_foyer = name
+            .to_str()
+            .is_some_and(|s| s.starts_with(LEGACY_FOYER_FILE_PREFIX))
+            && entry.file_type().is_ok_and(|ft| ft.is_file());
+        if is_legacy_foyer {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    warn!(path = ?entry.path(), %err, "failed to remove legacy foyer cache file");
+                    other_entries = true;
+                }
+            }
+        } else {
+            other_entries = true;
+        }
+    }
+    if removed > 0 {
+        info!(path = ?dir, removed, "removed legacy foyer disk cache files");
+    }
+    if other_entries {
+        warn!(
+            path = ?dir,
+            "disk cache directory is non-empty; existing files are unused by the ephemeral disk cache and reduce available space"
+        );
     }
 }
 
@@ -1532,6 +1560,39 @@ mod tests {
             cached_at: 1_700_000_123,
         };
         (key, value)
+    }
+
+    #[test]
+    fn open_removes_legacy_foyer_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let foyer_a = dir.path().join("foyer-storage-direct-fs-00000000");
+        let foyer_b = dir.path().join("foyer-storage-direct-fs-00000001");
+        let keep_file = dir.path().join("keep.dat");
+        let keep_dir = dir.path().join("foyer-storage-direct-fs-subdir");
+        let keep_symlink = dir.path().join("foyer-storage-direct-fs-link");
+        std::fs::write(&foyer_a, b"old-foyer-a").unwrap();
+        std::fs::write(&foyer_b, b"old-foyer-b").unwrap();
+        std::fs::write(&keep_file, b"keep").unwrap();
+        std::fs::create_dir(&keep_dir).unwrap();
+        std::os::unix::fs::symlink(&keep_file, &keep_symlink).unwrap();
+
+        let _disk = DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.path().to_owned(),
+                capacity: Some(ByteSize::b(2 * REGION_SIZE)),
+                index_memory: None,
+            },
+            256 * 1024 * 1024,
+            false,
+            Arc::new(TestObserver::default()),
+        )
+        .unwrap();
+
+        assert!(!foyer_a.exists());
+        assert!(!foyer_b.exists());
+        assert!(keep_file.exists());
+        assert!(keep_dir.exists());
+        assert!(keep_symlink.symlink_metadata().is_ok());
     }
 
     #[tokio::test]
