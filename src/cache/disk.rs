@@ -362,6 +362,16 @@ impl RegionState {
         (self.state.load(Ordering::Acquire) & GEN_MASK) as u32
     }
 
+    fn live_write_epoch(&self, expected_gen: u32) -> Option<u64> {
+        let epoch = self.write_epoch.load(Ordering::Acquire);
+        let state = self.state.load(Ordering::Acquire);
+        if (state & RECLAIMING_BIT) == 0 && (state & GEN_MASK) as u32 == expected_gen {
+            Some(epoch)
+        } else {
+            None
+        }
+    }
+
     fn try_pin(self: &Arc<Self>, expected_gen: u32) -> Option<RegionPin> {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
@@ -423,7 +433,7 @@ struct WriteItem {
     hash128: [u64; 2],
     value: CacheValue,
     reinserted: bool,
-    queued_bytes: u64,
+    encoded_len: usize,
 }
 
 enum WriteCommand {
@@ -462,10 +472,11 @@ impl WriteQueue {
         if state.closed {
             return false;
         }
-        if !state.commands.is_empty() && state.queued_bytes + item.queued_bytes > self.max_bytes {
+        let item_bytes = item.encoded_len as u64;
+        if !state.commands.is_empty() && state.queued_bytes + item_bytes > self.max_bytes {
             return false;
         }
-        state.queued_bytes += item.queued_bytes;
+        state.queued_bytes += item_bytes;
         state.commands.push_back(WriteCommand::Entry(item));
         self.not_empty.notify_one();
         true
@@ -487,7 +498,7 @@ impl WriteQueue {
         loop {
             if let Some(cmd) = state.commands.pop_front() {
                 match cmd {
-                    WriteCommand::Entry(ref item) => state.queued_bytes -= item.queued_bytes,
+                    WriteCommand::Entry(ref item) => state.queued_bytes -= item.encoded_len as u64,
                     #[cfg(test)]
                     WriteCommand::Flush(_) => {}
                 }
@@ -504,7 +515,7 @@ impl WriteQueue {
         let mut state = self.state.lock();
         let cmd = state.commands.pop_front()?;
         match cmd {
-            WriteCommand::Entry(ref item) => state.queued_bytes -= item.queued_bytes,
+            WriteCommand::Entry(ref item) => state.queued_bytes -= item.encoded_len as u64,
             #[cfg(test)]
             WriteCommand::Flush(_) => {}
         }
@@ -753,36 +764,32 @@ impl DiskCache {
     }
 
     pub(crate) fn enqueue_evicted(&self, key: CacheKey, hash128: [u64; 2], value: CacheValue) {
-        let reinserted = match self.shared.index.get(hash128) {
-            None => false,
-            Some(loc) => {
-                let region = &self.shared.regions[loc.region_id as usize];
-                if region.generation() == loc.generation {
-                    let origin_epoch = region.write_epoch.load(Ordering::Acquire);
-                    let current_epoch = self.shared.current_epoch.load(Ordering::Acquire);
-                    let oldest_live = self.shared.oldest_live_epoch.load(Ordering::Acquire);
-                    let live_span = current_epoch.saturating_sub(oldest_live);
-                    if live_span > 0 && origin_epoch <= oldest_live.saturating_add(live_span / 4) {
-                        true
-                    } else {
-                        self.shared
-                            .metrics
-                            .record_write(DiskWriteOutcome::SkippedResident);
-                        return;
-                    }
-                } else {
-                    false
-                }
+        let reinserted = if let Some(origin_epoch) =
+            self.shared.index.get(hash128).and_then(|loc| {
+                self.shared.regions[loc.region_id as usize].live_write_epoch(loc.generation)
+            }) {
+            let current_epoch = self.shared.current_epoch.load(Ordering::Acquire);
+            let oldest_live = self.shared.oldest_live_epoch.load(Ordering::Acquire);
+            let live_span = current_epoch.saturating_sub(oldest_live);
+            if live_span > 0 && origin_epoch <= oldest_live.saturating_add(live_span / 4) {
+                true
+            } else {
+                self.shared
+                    .metrics
+                    .record_write(DiskWriteOutcome::SkippedResident);
+                return;
             }
+        } else {
+            false
         };
 
-        let queued_bytes = entry_encoded_len(&key, &value) as u64;
+        let encoded_len = entry_encoded_len(&key, &value);
         let item = WriteItem {
             key,
             hash128,
             value,
             reinserted,
-            queued_bytes,
+            encoded_len,
         };
         if !self.write_queue.try_push(item) {
             self.shared
@@ -1303,7 +1310,7 @@ impl<'a> WriterState<'a> {
     }
 
     fn stage_item(&mut self, item: &WriteItem) {
-        let entry_len = entry_encoded_len(&item.key, &item.value);
+        let entry_len = item.encoded_len;
         if entry_len > WRITE_BUF_BYTES {
             debug!(entry_len, "entry exceeds write buffer; skipping disk write");
             self.shared.metrics.record_write(DiskWriteOutcome::Error);
@@ -1843,11 +1850,14 @@ mod tests {
             !reclaim_done.load(Ordering::Acquire),
             "reclaim must wait while pin is held"
         );
+        assert_eq!(region.live_write_epoch(1), None);
         drop(pin);
 
         let next_gen = reclaimer.join().unwrap();
         assert!(reclaim_done.load(Ordering::Acquire));
         assert_eq!(next_gen, 2);
+        assert_eq!(region.live_write_epoch(1), None);
+        assert_eq!(region.live_write_epoch(2), Some(2));
         assert!(region.try_pin(1).is_none());
         assert!(region.try_pin(2).is_some());
     }
@@ -1958,13 +1968,14 @@ mod tests {
             val
         );
 
-        let mut corrupt_byte = [0u8; 1];
+        // Use a 4 KiB-aligned read/write so corruption injection works under O_DIRECT on Linux.
+        let mut block = AlignedBuf::new_zeroed(IO_ALIGN);
         disk.shared
             .file
-            .read_exact_at(&mut corrupt_byte, 128)
+            .read_exact_at(block.as_mut_slice(), 0)
             .unwrap();
-        corrupt_byte[0] ^= 0xFF;
-        disk.shared.file.write_all_at(&corrupt_byte, 128).unwrap();
+        block.as_mut_slice()[128] ^= 0xFF;
+        disk.shared.file.write_all_at(block.as_slice(), 0).unwrap();
         assert!(
             disk.read(Priority::Normal, key.clone(), hash128)
                 .await

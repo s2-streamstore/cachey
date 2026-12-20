@@ -156,32 +156,30 @@ pub struct DiskCacheConfig {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct CacheKey {
-    pub kind: ObjectKind,
-    pub object: ObjectKey,
+pub(crate) struct CacheKey {
+    pub(crate) kind: ObjectKind,
+    pub(crate) object: ObjectKey,
     /// The requested byte range; the entry's data stops early at the object's end.
-    pub range: Range<u64>,
+    pub(crate) range: Range<u64>,
 }
 
 impl CacheKey {
-    #[must_use]
-    pub fn estimated_size(&self) -> usize {
+    fn estimated_size(&self) -> usize {
         size_of::<Self>() + self.kind.len() + self.object.len()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CacheValue {
-    pub replica: ReplicaName,
-    pub mtime: u32,
-    pub data: Bytes,
-    pub object_size: u64,
-    pub cached_at: u32,
+pub(crate) struct CacheValue {
+    pub(crate) replica: ReplicaName,
+    pub(crate) mtime: u32,
+    pub(crate) data: Bytes,
+    pub(crate) object_size: u64,
+    pub(crate) cached_at: u32,
 }
 
 impl CacheValue {
-    #[must_use]
-    pub fn estimated_size(&self) -> usize {
+    fn estimated_size(&self) -> usize {
         size_of::<Self>() + self.replica.len() + self.data.len()
     }
 }
@@ -495,11 +493,16 @@ where
         })
     }
 
-    fn partition(&self, priority: Priority) -> &Partition<V, E> {
+    fn partition_opt(&self, priority: Priority) -> Option<&Partition<V, E>> {
         match priority {
-            Priority::Normal => self.normal.as_ref().expect("normal partition registered"),
-            Priority::High => self.high.as_ref().expect("high partition registered"),
+            Priority::Normal => self.normal.as_ref(),
+            Priority::High => self.high.as_ref(),
         }
+    }
+
+    fn partition(&self, priority: Priority) -> &Partition<V, E> {
+        self.partition_opt(priority)
+            .expect("priority partition registered")
     }
 
     pub(crate) fn get_memory(&self, priority: Priority, key: &CacheKey) -> Option<Arc<V>> {
@@ -573,16 +576,11 @@ where
         for priority in Priority::ALL {
             let label = [priority.as_label()];
             let _ = self.metrics.memory_evictions.with_label_values(&label);
-            let (bytes, limit_bytes, entries) = match priority {
-                Priority::Normal => self.normal.as_ref().map_or((0, 0, 0), |p| {
+            let (bytes, limit_bytes, entries) =
+                self.partition_opt(priority).map_or((0, 0, 0), |p| {
                     let s = p.memory.stats();
                     (s.bytes, s.limit_bytes, s.entries)
-                }),
-                Priority::High => self.high.as_ref().map_or((0, 0, 0), |p| {
-                    let s = p.memory.stats();
-                    (s.bytes, s.limit_bytes, s.entries)
-                }),
-            };
+                });
             self.metrics
                 .memory_bytes
                 .with_label_values(&label)
@@ -643,11 +641,8 @@ where
 
     #[cfg(test)]
     pub(crate) fn evict_all_memory(&self) {
-        for (priority, partition) in [
-            (Priority::Normal, self.normal.as_ref()),
-            (Priority::High, self.high.as_ref()),
-        ] {
-            if let Some(partition) = partition {
+        for priority in Priority::ALL {
+            if let Some(partition) = self.partition_opt(priority) {
                 let evicted = partition.memory.evict_all();
                 dispatch_evictions(priority, evicted, partition.disk.as_deref(), &self.metrics);
             }

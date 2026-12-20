@@ -43,8 +43,6 @@ pub(crate) struct MemoryStats {
     pub(crate) bytes: u64,
     pub(crate) limit_bytes: u64,
     pub(crate) entries: u64,
-    #[cfg(test)]
-    pub(crate) evictions: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -311,10 +309,8 @@ where
     }
 
     #[cfg(test)]
-    fn evict_all(&mut self, evicted: &mut Vec<Evicted<K, V>>) -> u64 {
-        let mut count = 0;
+    fn evict_all(&mut self, evicted: &mut Vec<Evicted<K, V>>) {
         for (key_arc, entry) in self.map.drain() {
-            count += 1;
             evicted.push(Evicted {
                 key: Arc::unwrap_or_clone(key_arc),
                 hash128: entry.hash128,
@@ -327,7 +323,6 @@ where
         self.ghost.clear();
         self.small_bytes = 0;
         self.main_bytes = 0;
-        count
     }
 }
 
@@ -341,8 +336,6 @@ pub(crate) struct MemoryCache<K, V> {
     shards: Box<[ShardSlot<K, V>]>,
     shard_mask: usize,
     limit_bytes: u64,
-    #[cfg(test)]
-    evictions: AtomicU64,
 }
 
 impl<K, V> MemoryCache<K, V>
@@ -368,8 +361,6 @@ where
             shards,
             shard_mask: shard_count - 1,
             limit_bytes: capacity_bytes,
-            #[cfg(test)]
-            evictions: AtomicU64::new(0),
         }
     }
 
@@ -412,11 +403,6 @@ where
             replaced
         };
         drop(replaced);
-        #[cfg(test)]
-        if !evicted.is_empty() {
-            self.evictions
-                .fetch_add(evicted.len() as u64, Ordering::Relaxed);
-        }
         evicted
     }
 
@@ -431,8 +417,6 @@ where
             bytes,
             limit_bytes: self.limit_bytes,
             entries,
-            #[cfg(test)]
-            evictions: self.evictions.load(Ordering::Relaxed),
         }
     }
 
@@ -440,16 +424,10 @@ where
     pub(crate) fn evict_all(&self) -> Vec<Evicted<K, V>> {
         let mut evicted = Vec::new();
         for slot in &self.shards {
-            let count = {
-                let mut shard = slot.shard.write();
-                let count = shard.evict_all(&mut evicted);
-                slot.bytes.store(0, Ordering::Relaxed);
-                slot.entries.store(0, Ordering::Relaxed);
-                count
-            };
-            if count > 0 {
-                self.evictions.fetch_add(count, Ordering::Relaxed);
-            }
+            let mut shard = slot.shard.write();
+            shard.evict_all(&mut evicted);
+            slot.bytes.store(0, Ordering::Relaxed);
+            slot.entries.store(0, Ordering::Relaxed);
         }
         evicted
     }
@@ -599,7 +577,6 @@ mod tests {
             let cache: MemoryCache<u64, u64> = MemoryCache::new(CAP, SHARD_CAP, 4);
             let mut latest = HashMap::<u64, u64>::new();
             let mut seq = 0u64;
-            let mut total_evicted = 0u64;
 
             for (is_get, key, weight) in ops {
                 let m = meta(key, weight);
@@ -621,13 +598,10 @@ mod tests {
                             prop_assert_eq!(Some(*item.value), latest.get(&item.key).copied());
                         }
                         latest.insert(key, seq);
-                        total_evicted += evicted.len() as u64;
                     }
                 }
 
-                let stats = cache.stats();
-                prop_assert!(stats.bytes <= CAP);
-                prop_assert_eq!(stats.evictions, total_evicted);
+                prop_assert!(cache.stats().bytes <= CAP);
             }
 
             let mut shard_bytes = 0u64;
@@ -646,12 +620,12 @@ mod tests {
             prop_assert_eq!(cache.stats().entries, shard_entries);
 
             let drained = cache.evict_all();
+            prop_assert_eq!(drained.len() as u64, shard_entries);
             for item in &drained {
                 prop_assert_eq!(Some(*item.value), latest.get(&item.key).copied());
             }
             prop_assert_eq!(cache.stats().bytes, 0);
             prop_assert_eq!(cache.stats().entries, 0);
-            prop_assert_eq!(cache.stats().evictions, total_evicted + drained.len() as u64);
         }
     }
 }
