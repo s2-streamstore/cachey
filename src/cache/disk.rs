@@ -35,6 +35,7 @@ const _: () = assert!(REGION_SIZE.is_multiple_of(IO_ALIGN as u64));
 const MIN_REGIONS: usize = 2;
 const WRITE_BUF_BYTES: usize = PAGE_SIZE as usize + 16 * 1024;
 pub(crate) const WRITE_QUEUE_MAX_BYTES: u64 = 2 * REGION_SIZE;
+const WRITE_QUEUE_SHRINK_THRESHOLD: usize = 1024;
 const READ_QUEUE_MAX_LEN: usize = 128;
 const READ_QUEUE_HIGH_RESERVE: usize = 32;
 const READ_MAX_INFLIGHT_BYTES: u64 = 256 * 1024 * 1024;
@@ -383,12 +384,29 @@ impl WriteQueue {
         }
     }
 
+    fn item_bytes(item: &WriteItem) -> u64 {
+        item.encoded_len as u64 + size_of::<WriteCommand>() as u64
+    }
+
+    fn pop_locked(state: &mut WriteQueueState) -> Option<WriteCommand> {
+        let cmd = state.commands.pop_front()?;
+        match cmd {
+            WriteCommand::Entry(ref item) => state.queued_bytes -= Self::item_bytes(item),
+            #[cfg(test)]
+            WriteCommand::Flush(_) => {}
+        }
+        if state.commands.is_empty() && state.commands.capacity() > WRITE_QUEUE_SHRINK_THRESHOLD {
+            state.commands.shrink_to(WRITE_QUEUE_SHRINK_THRESHOLD);
+        }
+        Some(cmd)
+    }
+
     fn try_push(&self, item: WriteItem, protected: bool) -> bool {
         let mut state = self.state.lock();
         if state.closed {
             return false;
         }
-        let item_bytes = item.encoded_len as u64;
+        let item_bytes = Self::item_bytes(&item);
         let limit = if protected {
             self.max_bytes
         } else {
@@ -417,12 +435,7 @@ impl WriteQueue {
     fn pop_blocking(&self) -> Option<WriteCommand> {
         let mut state = self.state.lock();
         loop {
-            if let Some(cmd) = state.commands.pop_front() {
-                match cmd {
-                    WriteCommand::Entry(ref item) => state.queued_bytes -= item.encoded_len as u64,
-                    #[cfg(test)]
-                    WriteCommand::Flush(_) => {}
-                }
+            if let Some(cmd) = Self::pop_locked(&mut state) {
                 return Some(cmd);
             }
             if state.closed {
@@ -434,13 +447,7 @@ impl WriteQueue {
 
     fn try_pop(&self) -> Option<WriteCommand> {
         let mut state = self.state.lock();
-        let cmd = state.commands.pop_front()?;
-        match cmd {
-            WriteCommand::Entry(ref item) => state.queued_bytes -= item.encoded_len as u64,
-            #[cfg(test)]
-            WriteCommand::Flush(_) => {}
-        }
-        Some(cmd)
+        Self::pop_locked(&mut state)
     }
 
     fn close(&self) {
@@ -2290,9 +2297,10 @@ mod tests {
             .into_boxed_slice();
         regions[0].write_epoch.store(1, Ordering::Release);
 
-        // Make all test entries identical in encoded length so 4 items fill 100% and 2 fill 50%.
+        // Make all test entries identical in queued size so 4 items fill 100% and 2 fill 50%.
         let (reinsert_k, reinsert_v) = make_entry(10, 512);
         let item_len = entry_encoded_len(&reinsert_k, &reinsert_v) as u64;
+        let item_charge = item_len + size_of::<WriteCommand>() as u64;
 
         let shared = Arc::new(DiskShared {
             file,
@@ -2316,7 +2324,7 @@ mod tests {
 
         let disk = DiskCache {
             shared,
-            write_queue: Arc::new(WriteQueue::new(4 * item_len)),
+            write_queue: Arc::new(WriteQueue::new(4 * item_charge)),
             read_queue: Arc::new(ReadQueue::new(4, 0, u64::MAX, 0)),
             workers: Vec::new(),
         };
@@ -2376,11 +2384,11 @@ mod tests {
     proptest! {
         #[test]
         fn prop_write_queue_reserves_upper_half_for_protected_items(
-            max_bytes in 64u64..=1024,
+            max_bytes in 256u64..=3072,
             ops in collection::vec((0u8..3, 60usize..=400), 1..200),
         ) {
             let queue = WriteQueue::new(max_bytes);
-            let mut model_queue = VecDeque::<(u64, u64)>::new();
+            let mut model_queue = VecDeque::<(u64, usize, u64)>::new();
             let mut model_bytes = 0u64;
             let mut next_id = 0u64;
 
@@ -2397,22 +2405,26 @@ mod tests {
                             reinserted: false,
                             encoded_len: item_len,
                         };
+                        let charged = item_len as u64 + size_of::<WriteCommand>() as u64;
                         let limit = if protected { max_bytes } else { max_bytes / 2 };
                         let expected_ok = model_queue.is_empty()
-                            || model_bytes.saturating_add(item_len as u64) <= limit;
+                            || model_bytes.saturating_add(charged) <= limit;
                         prop_assert_eq!(queue.try_push(item, protected), expected_ok);
                         if expected_ok {
-                            model_bytes += item_len as u64;
-                            model_queue.push_back((next_id, item_len as u64));
+                            model_bytes += charged;
+                            model_queue.push_back((next_id, item_len, charged));
                         }
                     }
                     _ => {
                         let expected = model_queue.pop_front();
                         match (queue.try_pop(), expected) {
-                            (Some(WriteCommand::Entry(item)), Some((expected_id, expected_len))) => {
-                                model_bytes -= expected_len;
+                            (
+                                Some(WriteCommand::Entry(item)),
+                                Some((expected_id, expected_len, expected_charged)),
+                            ) => {
+                                model_bytes -= expected_charged;
                                 prop_assert_eq!(&*item.key.object, format!("obj-{expected_id}"));
-                                prop_assert_eq!(item.encoded_len as u64, expected_len);
+                                prop_assert_eq!(item.encoded_len, expected_len);
                             }
                             (None, None) => {}
                             (actual, expected) => {
@@ -2428,13 +2440,14 @@ mod tests {
                 prop_assert_eq!(queue.state.lock().queued_bytes, model_bytes);
             }
 
-            while let Some((expected_id, expected_len)) = model_queue.pop_front() {
+            while let Some((expected_id, expected_len, expected_charged)) = model_queue.pop_front() {
                 let Some(WriteCommand::Entry(item)) = queue.try_pop() else {
                     prop_assert!(false, "expected queued entry");
                     unreachable!();
                 };
-                model_bytes -= expected_len;
+                model_bytes -= expected_charged;
                 prop_assert_eq!(&*item.key.object, format!("obj-{expected_id}"));
+                prop_assert_eq!(item.encoded_len, expected_len);
                 prop_assert_eq!(queue.state.lock().queued_bytes, model_bytes);
             }
             prop_assert!(queue.try_pop().is_none());
