@@ -31,11 +31,14 @@ use crate::{
 const IO_ALIGN: usize = 4096;
 const REGION_HEADROOM_BYTES: u64 = 64 * 1024;
 pub(crate) const REGION_SIZE: u64 = 4 * PAGE_SIZE + REGION_HEADROOM_BYTES;
+const _: () = assert!(REGION_SIZE.is_multiple_of(IO_ALIGN as u64));
 const MIN_REGIONS: usize = 2;
 const WRITE_BUF_BYTES: usize = PAGE_SIZE as usize + 16 * 1024;
 pub(crate) const WRITE_QUEUE_MAX_BYTES: u64 = REGION_SIZE;
 const READ_QUEUE_MAX_LEN: usize = 128;
 const READ_QUEUE_HIGH_RESERVE: usize = 32;
+const READ_MAX_INFLIGHT_BYTES: u64 = 256 * 1024 * 1024;
+const READ_HIGH_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 const HIGH_BURST_BEFORE_NORMAL: usize = 4;
 const DISK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const DISK_INDEX_SHARDS: usize = 64;
@@ -443,16 +446,38 @@ impl WriteQueue {
     }
 }
 
+fn aligned_read_len(loc: SlotLocation) -> usize {
+    let lead = loc.offset as usize & (IO_ALIGN - 1);
+    (lead + loc.len as usize).next_multiple_of(IO_ALIGN)
+}
+
+struct ReadBytePermit {
+    queue: Arc<ReadQueue>,
+    priority: Priority,
+    bytes: u64,
+}
+
+impl Drop for ReadBytePermit {
+    fn drop(&mut self) {
+        self.queue.release_bytes(self.priority, self.bytes);
+    }
+}
+
+type ReadReply = Option<(CacheValue, ReadBytePermit)>;
+
 struct ReadJob {
     key: Arc<CacheKey>,
     hash128: [u64; 2],
     loc: SlotLocation,
-    reply: oneshot::Sender<Option<CacheValue>>,
+    reply: oneshot::Sender<ReadReply>,
+    permit: ReadBytePermit,
 }
 
 struct ReadQueueState {
     high: VecDeque<ReadJob>,
     normal: VecDeque<ReadJob>,
+    inflight_high_bytes: u64,
+    inflight_normal_bytes: u64,
     high_streak: usize,
     closed: bool,
 }
@@ -460,19 +485,26 @@ struct ReadQueueState {
 struct ReadQueue {
     max_len: usize,
     normal_max_len: usize,
+    max_bytes: u64,
+    normal_max_bytes: u64,
     state: Mutex<ReadQueueState>,
     not_empty: Condvar,
 }
 
 impl ReadQueue {
-    fn new(max_len: usize, reserve_high: usize) -> Self {
+    fn new(max_len: usize, reserve_high: usize, max_bytes: u64, reserve_high_bytes: u64) -> Self {
         let normal_max_len = max_len.saturating_sub(reserve_high).max(1);
+        let normal_max_bytes = max_bytes.saturating_sub(reserve_high_bytes).max(1);
         Self {
             max_len,
             normal_max_len,
+            max_bytes,
+            normal_max_bytes,
             state: Mutex::new(ReadQueueState {
                 high: VecDeque::new(),
                 normal: VecDeque::new(),
+                inflight_high_bytes: 0,
+                inflight_normal_bytes: 0,
                 high_streak: 0,
                 closed: false,
             }),
@@ -480,23 +512,59 @@ impl ReadQueue {
         }
     }
 
-    fn try_push(&self, priority: Priority, job: ReadJob) -> bool {
+    fn try_enqueue(
+        self: &Arc<Self>,
+        priority: Priority,
+        key: Arc<CacheKey>,
+        hash128: [u64; 2],
+        loc: SlotLocation,
+    ) -> Option<oneshot::Receiver<ReadReply>> {
+        let bytes = aligned_read_len(loc) as u64;
         let mut state = self.state.lock();
-        let total = state.high.len() + state.normal.len();
-        if state.closed || total >= self.max_len {
-            return false;
+        let total_len = state.high.len() + state.normal.len();
+        let total_bytes = state.inflight_high_bytes + state.inflight_normal_bytes;
+        if state.closed || total_len >= self.max_len || total_bytes + bytes > self.max_bytes {
+            return None;
         }
         match priority {
-            Priority::High => state.high.push_back(job),
+            Priority::High => {
+                state.inflight_high_bytes += bytes;
+            }
             Priority::Normal => {
-                if state.normal.len() >= self.normal_max_len {
-                    return false;
+                if state.normal.len() >= self.normal_max_len
+                    || state.inflight_normal_bytes + bytes > self.normal_max_bytes
+                {
+                    return None;
                 }
-                state.normal.push_back(job);
+                state.inflight_normal_bytes += bytes;
             }
         }
+        let (reply, rx) = oneshot::channel();
+        let job = ReadJob {
+            key,
+            hash128,
+            loc,
+            reply,
+            permit: ReadBytePermit {
+                queue: Arc::clone(self),
+                priority,
+                bytes,
+            },
+        };
+        match priority {
+            Priority::High => state.high.push_back(job),
+            Priority::Normal => state.normal.push_back(job),
+        }
         self.not_empty.notify_one();
-        true
+        Some(rx)
+    }
+
+    fn release_bytes(&self, priority: Priority, bytes: u64) {
+        let mut state = self.state.lock();
+        match priority {
+            Priority::High => state.inflight_high_bytes -= bytes,
+            Priority::Normal => state.inflight_normal_bytes -= bytes,
+        }
     }
 
     fn pop_blocking(&self) -> Option<ReadJob> {
@@ -528,12 +596,17 @@ impl ReadQueue {
     }
 
     fn close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        state.high.clear();
-        state.normal.clear();
-        state.high_streak = 0;
-        self.not_empty.notify_all();
+        let dropped = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.high_streak = 0;
+            self.not_empty.notify_all();
+            (
+                std::mem::take(&mut state.high),
+                std::mem::take(&mut state.normal),
+            )
+        };
+        drop(dropped);
     }
 }
 
@@ -641,12 +714,17 @@ impl DiskCache {
         });
 
         let write_queue = Arc::new(WriteQueue::new(WRITE_QUEUE_MAX_BYTES));
-        let high_reserve = if reserve_high_reads {
-            READ_QUEUE_HIGH_RESERVE
+        let (high_reserve_len, high_reserve_bytes) = if reserve_high_reads {
+            (READ_QUEUE_HIGH_RESERVE, READ_HIGH_RESERVE_BYTES)
         } else {
-            0
+            (0, 0)
         };
-        let read_queue = Arc::new(ReadQueue::new(READ_QUEUE_MAX_LEN, high_reserve));
+        let read_queue = Arc::new(ReadQueue::new(
+            READ_QUEUE_MAX_LEN,
+            high_reserve_len,
+            READ_MAX_INFLIGHT_BYTES,
+            high_reserve_bytes,
+        ));
 
         let reader_count = (thread::available_parallelism()
             .map_or(4, NonZeroUsize::get)
@@ -691,20 +769,19 @@ impl DiskCache {
             self.shared.metrics.record_read(DiskReadOutcome::Miss);
             return None;
         };
-        let (reply, rx) = oneshot::channel();
-        let job = ReadJob {
-            key: key.into(),
-            hash128,
-            loc,
-            reply,
-        };
-        if !self.read_queue.try_push(priority, job) {
+        let Some(rx) = self
+            .read_queue
+            .try_enqueue(priority, key.into(), hash128, loc)
+        else {
             self.shared.metrics.record_read(DiskReadOutcome::Shed);
             return None;
-        }
+        };
         match tokio::time::timeout(DISK_READ_TIMEOUT, rx).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(_)) => None,
+            Ok(Ok(Some((value, _permit)))) => {
+                self.shared.metrics.record_read(DiskReadOutcome::Hit);
+                Some(value)
+            }
+            Ok(Ok(None) | Err(_)) => None,
             Err(_) => {
                 self.shared.metrics.record_read(DiskReadOutcome::Shed);
                 None
@@ -1019,6 +1096,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
             hash128,
             loc,
             reply,
+            permit,
         } = job;
         if reply.is_closed() {
             continue;
@@ -1026,15 +1104,16 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
 
         let region = &shared.regions[loc.region_id as usize];
         let Some(pin) = region.try_pin(loc.generation) else {
-            shared.metrics.record_read(DiskReadOutcome::Stale);
-            let _ = reply.send(None);
+            if reply.send(None).is_ok() {
+                shared.metrics.record_read(DiskReadOutcome::Stale);
+            }
             continue;
         };
 
         let file_offset = u64::from(loc.region_id) * REGION_SIZE + u64::from(loc.offset);
         let aligned_start = file_offset & !(IO_ALIGN as u64 - 1);
         let lead = (file_offset - aligned_start) as usize;
-        let aligned_len = (lead + loc.len as usize).next_multiple_of(IO_ALIGN);
+        let aligned_len = aligned_read_len(loc);
 
         let started = Instant::now();
         let read_res = read_aligned_exact_at(&shared.file, aligned_start, aligned_len);
@@ -1049,12 +1128,12 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
                     .record_io("read", aligned_len as u64, elapsed);
                 match decode_entry(buf, lead, loc.len as usize, loc.generation, &key) {
                     Ok(value) => {
-                        shared.metrics.record_read(DiskReadOutcome::Hit);
-                        let _ = reply.send(Some(value));
+                        let _ = reply.send(Some((value, permit)));
                     }
                     Err(DecodeError::KeyMismatch) => {
-                        shared.metrics.record_read(DiskReadOutcome::Miss);
-                        let _ = reply.send(None);
+                        if reply.send(None).is_ok() {
+                            shared.metrics.record_read(DiskReadOutcome::Miss);
+                        }
                     }
                     Err(DecodeError::Corrupt) => {
                         shared.index.remove_if_exact(hash128, loc);
@@ -1357,7 +1436,7 @@ mod tests {
     use super::{
         DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver, DiskReadOutcome,
         DiskReclaimReason, DiskShared, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN,
-        MIN_INDEX_ENTRIES, REGION_SIZE, ReadJob, ReadQueue, RegionState, SlotLocation, WriteItem,
+        MIN_INDEX_ENTRIES, REGION_SIZE, ReadQueue, RegionState, SlotLocation, WriteItem,
         WriterState, decode_entry, encode_entry, entry_encoded_len, resolve_max_index_entries,
         zeroed_aligned_buf,
     };
@@ -2023,6 +2102,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn read_queue_byte_cap_covers_undrained_completions_and_high_reserve() {
+        // 3 * 4 KiB total cap with 1 * 4 KiB reserved for High -> Normal caps at 2 * 4 KiB.
+        let queue = Arc::new(ReadQueue::new(16, 4, 3 * IO_ALIGN as u64, IO_ALIGN as u64));
+        let loc = SlotLocation {
+            region_id: 0,
+            generation: 1,
+            offset: 0,
+            len: 64,
+        };
+        let enqueue = |priority, id| {
+            let (key, val) = make_entry(id, 64);
+            let h = hash_key_128(&key);
+            (queue.try_enqueue(priority, Arc::new(key), h, loc), val)
+        };
+
+        let (rx1, val1) = enqueue(Priority::Normal, 1);
+        let mut rx1 = rx1.expect("first normal fits");
+        let (rx2, val2) = enqueue(Priority::Normal, 2);
+        let rx2 = rx2.expect("second normal fits");
+        assert!(enqueue(Priority::Normal, 3).0.is_none());
+
+        // Dequeue both normal jobs and send completed payloads without draining rx1/rx2:
+        // byte budget remains occupied until the caller receives or drops the oneshot.
+        let job1 = queue.pop_blocking().unwrap();
+        job1.reply.send(Some((val1, job1.permit))).ok().unwrap();
+        let job2 = queue.pop_blocking().unwrap();
+        job2.reply.send(Some((val2, job2.permit))).ok().unwrap();
+        assert!(enqueue(Priority::Normal, 4).0.is_none());
+
+        // High still has its 4 KiB reserve available even while Normal's undrained completions fill
+        // Normal's cap, then total cap blocks another High.
+        let (rx_high, _) = enqueue(Priority::High, 5);
+        let rx_high = rx_high.expect("high uses reserved byte headroom");
+        assert!(enqueue(Priority::High, 6).0.is_none());
+
+        // Draining rx1 releases its permit and restores room for another Normal read.
+        let (_v1, permit1) = rx1.try_recv().unwrap().unwrap();
+        drop(permit1);
+        let (rx_normal_again, _) = enqueue(Priority::Normal, 7);
+        assert!(rx_normal_again.is_some());
+
+        // Dropping rx2 (simulating cancellation/timeout) also releases its permit cleanly, and
+        // closing the queue drops remaining queued permits without deadlocking.
+        drop(rx2);
+        drop(rx_high);
+        queue.close();
+        let state = queue.state.lock();
+        assert_eq!(state.inflight_normal_bytes, 0);
+        assert_eq!(state.inflight_high_bytes, 0);
+    }
+
     proptest! {
         #[test]
         fn prop_read_queue_prioritizes_high_and_enforces_reserve(
@@ -2030,7 +2161,7 @@ mod tests {
             reserve_high in 0usize..=8,
             ops in collection::vec(0u8..3, 1..200),
         ) {
-            let queue = ReadQueue::new(max_len, reserve_high);
+            let queue = Arc::new(ReadQueue::new(max_len, reserve_high, u64::MAX, 0));
             let normal_max = max_len.saturating_sub(reserve_high).max(1);
             let mut model_high = VecDeque::new();
             let mut model_normal = VecDeque::new();
@@ -2056,31 +2187,25 @@ mod tests {
                     }
                 };
 
-            let make_job = |id: u64| {
-                let (key, _) = make_entry(id, 64);
-                let hash128 = hash_key_128(&key);
-                let (reply, _rx) = tokio::sync::oneshot::channel();
-                ReadJob {
-                    key: Arc::new(key),
-                    hash128,
-                    loc: SlotLocation {
-                        region_id: 0,
-                        generation: 1,
-                        offset: 0,
-                        len: 64,
-                    },
-                    reply,
-                }
+            let loc = SlotLocation {
+                region_id: 0,
+                generation: 1,
+                offset: 0,
+                len: 64,
             };
 
             for op in ops {
                 match op {
                     0 => {
                         next_id += 1;
+                        let (key, _) = make_entry(next_id, 64);
+                        let hash128 = hash_key_128(&key);
                         let expected_ok = model_high.len() + model_normal.len() < max_len
                             && model_normal.len() < normal_max;
                         prop_assert_eq!(
-                            queue.try_push(Priority::Normal, make_job(next_id)),
+                            queue
+                                .try_enqueue(Priority::Normal, Arc::new(key), hash128, loc)
+                                .is_some(),
                             expected_ok
                         );
                         if expected_ok {
@@ -2089,9 +2214,13 @@ mod tests {
                     }
                     1 => {
                         next_id += 1;
+                        let (key, _) = make_entry(next_id, 64);
+                        let hash128 = hash_key_128(&key);
                         let expected_ok = model_high.len() + model_normal.len() < max_len;
                         prop_assert_eq!(
-                            queue.try_push(Priority::High, make_job(next_id)),
+                            queue
+                                .try_enqueue(Priority::High, Arc::new(key), hash128, loc)
+                                .is_some(),
                             expected_ok
                         );
                         if expected_ok {
@@ -2115,6 +2244,9 @@ mod tests {
                 let popped = queue.pop_blocking().unwrap();
                 prop_assert_eq!(&*popped.key.object, format!("obj-{expected_id}"));
             }
+            let state = queue.state.lock();
+            prop_assert_eq!(state.inflight_high_bytes, 0);
+            prop_assert_eq!(state.inflight_normal_bytes, 0);
         }
 
         #[test]
