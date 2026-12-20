@@ -440,7 +440,6 @@ mod tests {
         ));
         assert!(futures::poll!(follower.as_mut()).is_pending());
 
-        // Drop leader while follower is still waiting.
         drop(leader);
         tokio::task::yield_now().await;
         release.notify_one();
@@ -485,7 +484,6 @@ mod tests {
         drop(leader);
         dropped.notified().await;
 
-        // A fresh request starts cleanly.
         let (val, outcome) = sf
             .get_or_fetch(
                 &9,

@@ -671,6 +671,16 @@ impl DiskCache {
                 config.path.display()
             ))
         })?;
+        if std::fs::read_dir(&config.path)
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .is_some()
+        {
+            warn!(
+                path = ?config.path,
+                "disk cache directory is non-empty; existing files are unused by the ephemeral disk cache and reduce available space"
+            );
+        }
         let capacity_bytes = match config.capacity {
             Some(size) => size.as_u64(),
             None => default_disk_capacity(&config.path)?,
@@ -1540,7 +1550,6 @@ mod tests {
         )
         .unwrap();
 
-        // File is unlinked on open, leaving the directory empty.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
         let pages: Vec<_> = (0..4u64)
@@ -1623,7 +1632,6 @@ mod tests {
             .expect("hit");
         assert_eq!(val, entries[0].1);
 
-        // Re-evicting a fresh resident entry skips writing a duplicate.
         disk.enqueue_evicted(entries[0].0.clone(), hash_key_128(&entries[0].0), val);
         disk.flush().await;
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
@@ -1634,7 +1642,6 @@ mod tests {
     async fn ring_wraparound_reclaims_oldest_and_reinserts_entries_in_oldest_quarter() {
         let dir = tempfile::tempdir().unwrap();
         let obs = Arc::new(TestObserver::default());
-        // 4 regions total: oldest quarter is age >= 3 regions once full.
         let disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
@@ -1647,7 +1654,6 @@ mod tests {
         )
         .unwrap();
 
-        // Region 0 (epoch 1): 4 full pages -> fills region 0.
         let (hot_key, hot_val) = make_entry(0, PAGE_SIZE as usize);
         disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
         for i in 1..4u64 {
@@ -1663,8 +1669,7 @@ mod tests {
             hot_val
         );
 
-        // Fill region 1 (2 of 4 regions = 50%): below pressure threshold, re-evicting hot_key
-        // skips rather than amplifying writes during cold warmup.
+        // At 50% capacity (2 of 4 regions), re-evicting hot_key skips during cold warmup.
         for i in 4..8u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
             disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
@@ -1675,7 +1680,7 @@ mod tests {
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 0);
 
-        // Fill region 2 and start region 3 (>= 75% capacity) -> region 0 is in oldest 25%.
+        // Reaching >= 75% capacity activates oldest-quarter second-chance reinsertion.
         for i in 8..13u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
             disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
@@ -1685,12 +1690,10 @@ mod tests {
         }
         disk.flush().await;
 
-        // Re-evicting hot_key sees it in the oldest 25% of the live ring and reinserts it!
         disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
         disk.flush().await;
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
 
-        // Push another full region to force reclamation of region 0.
         for i in 13..18u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
             disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
@@ -1701,7 +1704,6 @@ mod tests {
         disk.flush().await;
         assert!(obs.reclaims_capacity.load(Ordering::Relaxed) >= 1);
 
-        // Region 0's non-reinserted entry (id=1) is reclaimed, while reinserted hot_key survives!
         let (evicted_key, _) = make_entry(1, PAGE_SIZE as usize);
         assert!(
             disk.read(
@@ -1736,7 +1738,6 @@ mod tests {
         )
         .unwrap();
 
-        // Fill region 0 (20 entries, epoch 1) and half of region 1 (10 entries, epoch 2).
         for i in 0..30u64 {
             let (k, v) = make_entry(i, 512);
             disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
@@ -1766,7 +1767,6 @@ mod tests {
         assert_eq!(obs.reclaims_capacity.load(Ordering::Relaxed), 0);
         assert!(disk.stats().entries <= 40);
 
-        // Non-reinserted region-0 entry is gone; reinserted hot_key and recent entries survive.
         let (evicted_k, _) = make_entry(1, 512);
         assert!(
             disk.read(

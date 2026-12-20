@@ -475,7 +475,6 @@ mod tests {
             assert_eq!(cache.get(&key, m.hash64).as_deref(), Some(&key));
         }
 
-        // Stream 50 cold one-hit keys (5x cache capacity).
         for key in 100..150 {
             cache.insert(key, Arc::new(key), meta(key, 100));
         }
@@ -494,7 +493,6 @@ mod tests {
     fn ghost_hit_promotes_returning_entry_directly_to_main() {
         let cache: MemoryCache<u64, u64> = MemoryCache::new(1000, 1000, 1);
 
-        // Fill small (10 x 100 B), then insert key 11 to evict key 1 into ghost.
         for key in 1..=10 {
             assert!(
                 cache
@@ -506,7 +504,6 @@ mod tests {
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].key, 1);
 
-        // Re-inserting key 1 hits ghost and lands directly in main, surviving cold churn.
         cache.insert(1, Arc::new(10), meta(1, 100));
         for cold in 12..40 {
             cache.insert(cold, Arc::new(cold), meta(cold, 100));

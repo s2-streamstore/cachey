@@ -1015,7 +1015,6 @@ mod tests {
         )
         .unwrap();
 
-        // Populate High partition (16 MiB) with 10 x 1 MiB chunks.
         let high_chunks: Vec<_> = (0..10u64)
             .map(|i| page_entry("native", i, i as u8, 1024 * 1024))
             .collect();
@@ -1023,13 +1022,11 @@ mod tests {
             cache.insert_memory(Priority::High, CacheTier::MemoryOnly, k.clone(), v.clone());
         }
 
-        // Churn Normal partition (48 MiB) with 100 MiB of bulk segment pages.
         for i in 0..25u64 {
             let (k, v) = page_entry("segments", i, i as u8, 4 * 1024 * 1024);
             cache.insert_memory(Priority::Normal, CacheTier::MemoryOnly, k, v);
         }
 
-        // Every High chunk remains resident despite heavy Normal churn.
         for (k, expected) in &high_chunks {
             let entry = cache
                 .get_memory(Priority::High, k)
@@ -1078,7 +1075,6 @@ mod tests {
                         },
                     );
                     if iter % 5 == 0 {
-                        // Exercise rapid caller cancellation during coalescing.
                         let mut fut = Box::pin(fut);
                         let _ = futures::poll!(fut.as_mut());
                         drop(fut);
