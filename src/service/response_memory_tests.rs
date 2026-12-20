@@ -19,7 +19,7 @@ use super::{
     ServiceConfig, metrics,
 };
 use crate::{
-    cache::{CacheConfig, DiskCacheConfig, DiskCacheKind},
+    cache::{CacheConfig, DiskCacheConfig},
     object_store::{Backend, DownloadError, DownloadLimits, ObjectPiece, ReadRequest},
     types::ReplicaName,
 };
@@ -153,9 +153,7 @@ async fn spawn_http2_service_with_config(
     config: ServiceConfig,
 ) -> (CacheyService, SocketAddr, axum_server::Handle<SocketAddr>) {
     let server_handle = axum_server::Handle::<SocketAddr>::new();
-    let service = CacheyService::new(config, server_handle.clone())
-        .await
-        .unwrap();
+    let service = CacheyService::new(config, server_handle.clone()).unwrap();
     let app = service.clone().into_router();
     let serve_handle = server_handle.clone();
     tokio::spawn(async move {
@@ -187,8 +185,7 @@ async fn spawn_http2_backend_service<B: Backend>(
         backends: vec![RegisteredBackend::new("s3", backend)],
         cache: CacheConfig {
             memory_size,
-            disk_cache: None,
-            metrics_registry: None,
+            ..CacheConfig::default()
         },
         download_limits: DownloadLimits {
             hedge_budget_percent: 0,
@@ -541,7 +538,7 @@ async fn http2_shared_hot_entry_deduplicates_response_memory() {
         PAGE_SIZE
     );
 
-    service.cache.memory().evict_all();
+    service.cache.evict_all_memory();
     assert_eq!(hot_0.into_body().collect().await.unwrap().to_bytes(), data0);
     assert_eq!(hot_1.into_body().collect().await.unwrap().to_bytes(), data0);
     assert_eq!(
@@ -1316,12 +1313,11 @@ async fn http2_disk_cache_hit_reserves_and_releases_response_memory() {
         cache: CacheConfig {
             memory_size: ByteSize::mib(32),
             disk_cache: Some(DiskCacheConfig {
-                kind: DiskCacheKind::FileSystem,
                 path: dir.path().to_path_buf(),
                 capacity: Some(ByteSize::mib(256)),
-                iouring: false,
+                index_memory: None,
             }),
-            metrics_registry: None,
+            ..CacheConfig::default()
         },
         download_limits: DownloadLimits {
             hedge_budget_percent: 0,
@@ -1345,8 +1341,8 @@ async fn http2_disk_cache_hit_reserves_and_releases_response_memory() {
         seg_a
     );
     wait_for_reserved_bytes(&service, 0).await;
-    service.cache.memory().evict_all();
-    service.cache.storage().wait().await;
+    service.cache.evict_all_memory();
+    service.cache.flush_disk().await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
     let disk_resp = client.send_request(make_req()).await.unwrap();
@@ -1575,7 +1571,7 @@ async fn http2_evicted_while_waiting_refetches_and_releases_response_memory() {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        service.cache.memory().evict_all();
+        service.cache.evict_all_memory();
         drop(blocker);
     });
 
@@ -1724,7 +1720,7 @@ async fn http2_evicted_queued_waiters_wake_when_sibling_refetches_and_attaches_l
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        service.cache.memory().evict_all();
+        service.cache.evict_all_memory();
         drop(b0);
     });
 
@@ -1770,8 +1766,7 @@ async fn http2_high_priority_backend_isolated_from_normal_saturation_and_reports
         ],
         cache: CacheConfig {
             memory_size: ByteSize::gib(1),
-            disk_cache: None,
-            metrics_registry: None,
+            ..CacheConfig::default()
         },
         download_limits: DownloadLimits {
             hedge_budget_percent: 0,

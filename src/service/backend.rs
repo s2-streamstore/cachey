@@ -47,21 +47,30 @@ impl RegisteredBackend {
     /// disk lookup on misses and drops evicted entries instead of writing them to disk.
     /// Defaults to [`CacheTier::MemoryAndDisk`].
     ///
-    /// Backends with different cache tiers should use distinct object `kind`s; shared keys
-    /// coalesce in-flight fetches and inherit the leader's cache tier.
+    /// `CacheTier` is orthogonal to [`Priority`]: low-latency or short-lived backends (such as
+    /// S3 Express) should explicitly set [`CacheTier::MemoryOnly`] to bypass disk completely,
+    /// while durable latency-sensitive backends can combine [`Priority::High`] with
+    /// [`CacheTier::MemoryAndDisk`]. Backends within the same priority that use different cache
+    /// tiers should use distinct object `kind`s, because shared keys coalesce in-flight fetches
+    /// and inherit the leader's cache tier.
     #[must_use]
     pub fn with_cache_tier(mut self, tier: CacheTier) -> Self {
         self.cache_tier = tier;
         self
     }
 
-    /// Set the admission priority for this backend's downloads and HTTP responses.
-    /// [`Priority::High`] backends retain reserved headroom that [`Priority::Normal`] backends
-    /// cannot claim, can burst into idle normal capacity, and wake ahead of normal waiters.
+    /// Set the admission and cache-memory priority for this backend.
+    /// [`Priority::High`] backends get a statically isolated RAM cache partition alongside
+    /// reserved download and response headroom that [`Priority::Normal`] backends cannot claim,
+    /// can burst into idle normal admission capacity, and wake ahead of normal waiters.
     /// Defaults to [`Priority::Normal`].
     ///
-    /// Backends with different priorities should use distinct object `kind`s; shared keys
-    /// coalesce in-flight fetches and share response leases under the first attaching priority.
+    /// When both priority classes use [`CacheTier::MemoryAndDisk`], disk ring capacity is shared
+    /// while disk read queueing reserves slots for and drains [`Priority::High`] ahead of
+    /// [`Priority::Normal`]. If all [`Priority::High`] backends use [`CacheTier::MemoryOnly`],
+    /// the high-priority partition holds no disk handle. Because `Normal` and `High` use separate
+    /// RAM partitions and singleflight tables, backends with different priorities should use
+    /// distinct object `kind`s.
     #[must_use]
     pub fn with_priority(mut self, priority: Priority) -> Self {
         self.priority = priority;

@@ -2,16 +2,12 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     ops::{Range, RangeInclusive},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use bytes::Bytes;
 use eyre::Result;
-use foyer::Source;
 use futures::{Stream, StreamExt, future::Either};
 use parking_lot::Mutex;
 
@@ -34,7 +30,10 @@ mod routes;
 
 pub use crate::{cache::CacheTier, types::Priority};
 use crate::{
-    cache::{CacheConfig, CacheKey, CacheValue, build_hybrid_cache, get_or_fetch_entry},
+    cache::{
+        Cache, CacheConfig, CacheEntry, CacheKey, CacheLayout, CacheValue, LookupOutcome,
+        SingleflightError,
+    },
     object_store::{
         DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, PreparedRead,
     },
@@ -47,7 +46,7 @@ pub const PAGE_SIZE: u64 = 16 * 1024 * 1024;
 
 pub const MAX_RANGE_END: u64 = PAGE_SIZE * (PageId::MAX as u64 + 1);
 
-/// Largest object size supported by the disk cache header (40-bit unsigned).
+/// Largest object size supported (`MAX_RANGE_END - 1`).
 pub const MAX_OBJECT_SIZE: u64 = MAX_RANGE_END - 1;
 
 fn page_id_for_byte_offset(byte_offset: u64) -> PageId {
@@ -84,20 +83,13 @@ impl CachedEntry {
     }
 }
 
-impl foyer::Code for CachedEntry {
-    fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
-        self.value.encode(writer)
+impl CacheEntry for CachedEntry {
+    fn cache_value(&self) -> &CacheValue {
+        &self.value
     }
 
-    fn decode(reader: &mut impl std::io::Read) -> foyer::Result<Self>
-    where
-        Self: Sized,
-    {
-        CacheValue::decode(reader).map(Self::new)
-    }
-
-    fn estimated_size(&self) -> usize {
-        self.value.estimated_size()
+    fn from_cache_value(value: CacheValue) -> Self {
+        Self::new(value)
     }
 }
 
@@ -240,8 +232,8 @@ pub enum ServiceError {
     UnknownBackend,
     #[error("{0}")]
     InvalidConfig(&'static str),
-    #[error("Cache error: {0}")]
-    Cache(#[from] foyer::Error),
+    #[error("Cache fill task failed unexpectedly")]
+    FillPanicked,
     #[error("Object store: {0}")]
     Download(#[from] DownloadError),
     #[error("Object size {new} is inconsistent with {prev}")]
@@ -302,7 +294,7 @@ impl Backends {
 
 #[derive(Clone)]
 pub struct CacheyService {
-    cache: foyer::HybridCache<CacheKey, CachedEntry>,
+    cache: Arc<Cache<CachedEntry, ServiceError>>,
     backends: Arc<Backends>,
     response_admission: Arc<ResponseAdmission>,
     ingress_throughput: Arc<Mutex<SlidingThroughput>>,
@@ -471,9 +463,9 @@ impl FetchPlan {
 }
 
 impl CacheyService {
-    /// Builds a cache service. Without a disk cache, hybrid cache fills run on the Tokio runtime
-    /// active when constructed; [`CacheTier::MemoryOnly`] fills run on the caller's Tokio runtime.
-    pub async fn new(
+    /// Builds a cache service with statically partitioned in-memory caching and an optional
+    /// ephemeral disk cache.
+    pub fn new(
         mut config: ServiceConfig,
         server_handle: axum_server::Handle<SocketAddr>,
     ) -> Result<Self> {
@@ -484,15 +476,11 @@ impl CacheyService {
         config.download_limits.validate()?;
         config.response_limits.validate()?;
 
-        let has_high_priority = config
-            .backends
-            .iter()
-            .any(|backend| backend.priority == Priority::High);
-        let has_normal_priority = config
-            .backends
-            .iter()
-            .any(|backend| backend.priority == Priority::Normal);
-        if !(has_high_priority && has_normal_priority) {
+        let mut cache_layout = CacheLayout::default();
+        for backend in &config.backends {
+            cache_layout.register(backend.priority, backend.cache_tier);
+        }
+        if !cache_layout.has_both_priorities() {
             config.download_limits.high_priority_reserve_percent = 0;
             config.response_limits.high_priority_reserve_percent = 0;
         }
@@ -550,7 +538,8 @@ impl CacheyService {
                 backends.metrics.push(registry);
             }
         }
-        let cache = build_hybrid_cache(config.cache).await?;
+        let cache = Arc::new(Cache::new(&config.cache, cache_layout)?);
+        backends.metrics.push(cache.metrics_registry());
         Ok(Self {
             cache,
             backends: Arc::new(backends),
@@ -590,6 +579,7 @@ impl CacheyService {
         metrics::set_connection_count(self.server_handle.connection_count());
         metrics::observe_download_memory(&self.backends.download_resources.download_memory());
         metrics::observe_response_memory(&self.response_admission.memory_stats());
+        self.cache.observe_metrics();
         metrics::gather(&self.backends.metrics)
     }
 
@@ -649,26 +639,24 @@ impl CacheyService {
 
 fn record_entry_success(
     kind: &ObjectKind,
-    source: Source,
-    coalesced: bool,
+    outcome: LookupOutcome,
     cached_at: u32,
 ) -> Option<NonZeroU32> {
     metrics::entry_request_count(kind, EntryRequestType::Success);
-    match source {
-        Source::Memory => {
+    match outcome {
+        LookupOutcome::Memory => {
             metrics::entry_request_count(kind, EntryRequestType::CacheHit);
             metrics::entry_request_count(kind, EntryRequestType::CacheHitMemory);
             NonZeroU32::new(cached_at)
         }
-        Source::Disk => {
+        LookupOutcome::Disk => {
             metrics::entry_request_count(kind, EntryRequestType::CacheHit);
             metrics::entry_request_count(kind, EntryRequestType::CacheHitDisk);
             NonZeroU32::new(cached_at)
         }
-        Source::Outer => {
-            if coalesced {
-                metrics::entry_request_count(kind, EntryRequestType::Coalesced);
-            }
+        LookupOutcome::Backend => None,
+        LookupOutcome::Coalesced => {
+            metrics::entry_request_count(kind, EntryRequestType::Coalesced);
             None
         }
     }
@@ -676,7 +664,7 @@ fn record_entry_success(
 
 fn record_memory_hit_metrics(kind: &ObjectKind, cached_at: u32) -> Option<NonZeroU32> {
     metrics::entry_request_count(kind, EntryRequestType::Access);
-    record_entry_success(kind, Source::Memory, false, cached_at)
+    record_entry_success(kind, LookupOutcome::Memory, cached_at)
 }
 
 fn build_chunk(
@@ -816,7 +804,7 @@ impl EntryGetExecutor {
     async fn execute(
         self: Arc<Self>,
         range: Range<u64>,
-        cache: foyer::HybridCache<CacheKey, CachedEntry>,
+        cache: Arc<Cache<CachedEntry, ServiceError>>,
         stream_budget: Option<Arc<StreamBudget>>,
     ) -> Result<Chunk, ServiceError> {
         let cache_key = self.cache_key(range);
@@ -834,58 +822,46 @@ impl EntryGetExecutor {
 }
 
 async fn fetch_via_cache(
-    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    cache: &Cache<CachedEntry, ServiceError>,
     cache_key: &CacheKey,
     executor: &Arc<EntryGetExecutor>,
-) -> Result<
-    (
-        foyer::HybridCacheEntry<CacheKey, CachedEntry>,
-        Option<NonZeroU32>,
-    ),
-    ServiceError,
-> {
+) -> Result<(Arc<CachedEntry>, Option<NonZeroU32>), ServiceError> {
     metrics::entry_request_count(&cache_key.kind, EntryRequestType::Access);
 
-    let fetched_by_current_request = Arc::new(AtomicBool::new(false));
-    let entry = get_or_fetch_entry(cache, cache_key, executor.client.cache_tier, {
-        let fetched_by_current_request = Arc::clone(&fetched_by_current_request);
-        let executor = Arc::clone(executor);
-        let range = cache_key.range.clone();
-        move || async move {
-            fetched_by_current_request.store(true, Ordering::Relaxed);
-            executor.download_entry(&range).await.map(CachedEntry::new)
-        }
-    })
-    .await
-    .map_err(|err| {
-        err.downcast_ref::<ServiceError>()
-            .cloned()
-            .unwrap_or(ServiceError::Cache(err))
-    })?;
+    let (entry, outcome) = cache
+        .get_or_fetch(
+            executor.client.priority,
+            executor.client.cache_tier,
+            cache_key,
+            {
+                let executor = Arc::clone(executor);
+                let range = cache_key.range.clone();
+                move || async move { executor.download_entry(&range).await.map(CachedEntry::new) }
+            },
+        )
+        .await
+        .map_err(|err| match err {
+            SingleflightError::Fill(err) => err,
+            SingleflightError::TaskPanicked => ServiceError::FillPanicked,
+        })?;
 
-    let cached_at = record_entry_success(
-        &entry.key().kind,
-        entry.source(),
-        !fetched_by_current_request.load(Ordering::Relaxed),
-        entry.value().value.cached_at,
-    );
+    let cached_at = record_entry_success(&cache_key.kind, outcome, entry.value.cached_at);
     Ok((entry, cached_at))
 }
 
 async fn fetch_unreserved(
-    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    cache: &Cache<CachedEntry, ServiceError>,
     lookup: EntryLookup<'_>,
     executor: &Arc<EntryGetExecutor>,
 ) -> Result<Chunk, ServiceError> {
     let (entry, cached_at) = fetch_via_cache(cache, lookup.key, executor).await?;
-    let cached = entry.value();
-    let slice = validate_entry_slice(lookup, &cached.value)?;
-    let data = slice.slice_from(&cached.value.data);
-    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
+    let slice = validate_entry_slice(lookup, &entry.value)?;
+    let data = slice.slice_from(&entry.value.data);
+    Ok(build_chunk(&entry.value, data, slice.range, cached_at))
 }
 
 async fn fetch_stream_page_reserved(
-    cache: &foyer::HybridCache<CacheKey, CachedEntry>,
+    cache: &Cache<CachedEntry, ServiceError>,
     lookup: EntryLookup<'_>,
     stream_budget: &Arc<StreamBudget>,
     executor: &Arc<EntryGetExecutor>,
@@ -895,22 +871,21 @@ async fn fetch_stream_page_reserved(
     let prefetch_bytes = expected_entry_bytes(&lookup.key.range, lookup.object_size);
     let chunk_permit = stream_budget.acquire_chunk(prefetch_bytes).await;
     let (entry, cached_at) = fetch_via_cache(cache, lookup.key, executor).await?;
-    let cached = entry.value();
-    let slice = validate_entry_slice(lookup, &cached.value)?;
+    let slice = validate_entry_slice(lookup, &entry.value)?;
     let data = match chunk_permit {
-        StreamChunkPermit::Global(permit) => bind_with_permit(cached, &slice, permit),
+        StreamChunkPermit::Global(permit) => bind_with_permit(&entry, &slice, permit),
         StreamChunkPermit::StreamSlot(slot) => {
-            if should_copy_slice(slice.len(), cached.value.data.len()) {
-                wrap_guarded(slice.copy_from(&cached.value.data), slot)
-            } else if let Some(data) = try_bind_existing_lease(cached, &slice) {
+            if should_copy_slice(slice.len(), entry.value.data.len()) {
+                wrap_guarded(slice.copy_from(&entry.value.data), slot)
+            } else if let Some(data) = try_bind_existing_lease(&entry, &slice) {
                 drop(slot);
                 data
             } else {
-                wrap_guarded(slice.slice_from(&cached.value.data), slot)
+                wrap_guarded(slice.slice_from(&entry.value.data), slot)
             }
         }
     };
-    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
+    Ok(build_chunk(&entry.value, data, slice.range, cached_at))
 }
 
 #[derive(Clone, Copy)]
@@ -937,7 +912,7 @@ async fn wait_for_permit_or_lease(
     service: &CacheyService,
     priority: Priority,
     lookup: EntryLookup<'_>,
-    mut entry: foyer::HybridCacheEntry<CacheKey, CachedEntry>,
+    mut entry: Arc<CachedEntry>,
     mut slice: ValidatedSlice,
     metric_state: EntryMetricState,
 ) -> Result<WaitForEntry, ServiceError> {
@@ -945,19 +920,18 @@ async fn wait_for_permit_or_lease(
     let deadline = admission.deadline()?;
 
     loop {
-        let cached = entry.value();
-        let entry_len = cached.value.data.len();
+        let entry_len = entry.value.data.len();
         let needed_bytes = exact_needed_bytes(&slice, entry_len);
-        let lease_notify = cached.egress_lease.waiter_notify();
+        let lease_notify = entry.egress_lease.waiter_notify();
 
         let acquired = {
             let mut notified = std::pin::pin!(lease_notify.notified());
             notified.as_mut().enable();
-            if let Some(lease) = cached.egress_lease.existing() {
-                let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
-                let data = wrap_shared_bytes(lease, slice.slice_from(&cached.value.data));
+            if let Some(lease) = entry.egress_lease.existing() {
+                let cached_at = metric_state.resolve(&lookup.key.kind, entry.value.cached_at);
+                let data = wrap_shared_bytes(lease, slice.slice_from(&entry.value.data));
                 return Ok(WaitForEntry::Shared(build_chunk(
-                    &cached.value,
+                    &entry.value,
                     data,
                     slice.range,
                     cached_at,
@@ -977,19 +951,18 @@ async fn wait_for_permit_or_lease(
             return Ok(WaitForEntry::Permit(permit, lease_notify));
         }
 
-        let Some(next_entry) = service.cache.memory().get(lookup.key) else {
+        let Some(next_entry) = service.cache.get_memory(priority, lookup.key) else {
             let permit = admission
                 .acquire_until(priority, needed_bytes, deadline)
                 .await?;
             return Ok(WaitForEntry::Permit(permit, lease_notify));
         };
-        let cached = next_entry.value();
-        let next_slice = validate_entry_slice(lookup, &cached.value)?;
-        if let Some(lease) = cached.egress_lease.existing() {
-            let cached_at = metric_state.resolve(&lookup.key.kind, cached.value.cached_at);
-            let data = wrap_shared_bytes(lease, next_slice.slice_from(&cached.value.data));
+        let next_slice = validate_entry_slice(lookup, &next_entry.value)?;
+        if let Some(lease) = next_entry.egress_lease.existing() {
+            let cached_at = metric_state.resolve(&lookup.key.kind, next_entry.value.cached_at);
+            let data = wrap_shared_bytes(lease, next_slice.slice_from(&next_entry.value.data));
             return Ok(WaitForEntry::Shared(build_chunk(
-                &cached.value,
+                &next_entry.value,
                 data,
                 next_slice.range,
                 cached_at,
@@ -1017,23 +990,22 @@ async fn fetch_single_reserved(
     let (entry, metric_state) = if !admission.is_saturated(priority, gate_bytes) {
         let (entry, cached_at) = fetch_via_cache(&service.cache, &cache_key, &executor).await?;
         (entry, EntryMetricState::Recorded(cached_at))
-    } else if let Some(entry) = service.cache.memory().get(&cache_key) {
+    } else if let Some(entry) = service.cache.get_memory(priority, &cache_key) {
         (entry, EntryMetricState::UnrecordedMemoryHit)
     } else {
         return Err(ServiceError::ResponseOverloaded);
     };
 
-    let cached = entry.value();
-    let slice = match validate_entry_slice(lookup, &cached.value) {
+    let slice = match validate_entry_slice(lookup, &entry.value) {
         Ok(slice) => slice,
         Err(err) => {
-            let _ = metric_state.resolve(&cache_key.kind, cached.value.cached_at);
+            let _ = metric_state.resolve(&cache_key.kind, entry.value.cached_at);
             return Err(err);
         }
     };
-    if let Some(data) = try_bind_immediate(cached, &slice, admission, priority) {
-        let cached_at = metric_state.resolve(&cache_key.kind, cached.value.cached_at);
-        return Ok(build_chunk(&cached.value, data, slice.range, cached_at));
+    if let Some(data) = try_bind_immediate(&entry, &slice, admission, priority) {
+        let cached_at = metric_state.resolve(&cache_key.kind, entry.value.cached_at);
+        return Ok(build_chunk(&entry.value, data, slice.range, cached_at));
     }
 
     let (permit, prior_notify) =
@@ -1044,30 +1016,29 @@ async fn fetch_single_reserved(
             WaitForEntry::Permit(permit, prior_notify) => (permit, prior_notify),
         };
 
-    let (entry, cached_at) = if let Some(entry) = service.cache.memory().get(&cache_key) {
-        let cached_at = metric_state.resolve(&cache_key.kind, entry.value().value.cached_at);
+    let (entry, cached_at) = if let Some(entry) = service.cache.get_memory(priority, &cache_key) {
+        let cached_at = metric_state.resolve(&cache_key.kind, entry.value.cached_at);
         (entry, cached_at)
     } else {
         fetch_via_cache(&service.cache, &cache_key, &executor).await?
     };
 
-    let cached = entry.value();
-    let slice = validate_entry_slice(lookup, &cached.value)?;
-    let entry_len = cached.value.data.len();
+    let slice = validate_entry_slice(lookup, &entry.value)?;
+    let entry_len = entry.value.data.len();
     let data = if permit.reserved_bytes() >= exact_needed_bytes(&slice, entry_len) {
-        let data = bind_with_permit(cached, &slice, permit);
+        let data = bind_with_permit(&entry, &slice, permit);
         if !should_copy_slice(slice.len(), entry_len) {
             prior_notify.notify_waiters();
         }
         data
-    } else if let Some(data) = try_bind_existing_lease(cached, &slice) {
+    } else if let Some(data) = try_bind_existing_lease(&entry, &slice) {
         drop(permit);
         prior_notify.notify_waiters();
         data
     } else {
         return Err(ServiceError::ResponseOverloaded);
     };
-    Ok(build_chunk(&cached.value, data, slice.range, cached_at))
+    Ok(build_chunk(&entry.value, data, slice.range, cached_at))
 }
 
 fn now() -> u32 {
@@ -1184,16 +1155,15 @@ mod tests {
         (endpoint, handle)
     }
 
-    async fn service(endpoint: &str, memory_size: ByteSize) -> CacheyService {
+    fn service(endpoint: &str, memory_size: ByteSize) -> CacheyService {
         service_with_backends(
             memory_size,
             vec![RegisteredBackend::new("s3", mock_s3_client(endpoint))],
         )
-        .await
         .expect("service")
     }
 
-    async fn service_with_backends(
+    fn service_with_backends(
         memory_size: ByteSize,
         backends: Vec<RegisteredBackend>,
     ) -> eyre::Result<CacheyService> {
@@ -1202,15 +1172,13 @@ mod tests {
                 backends,
                 cache: CacheConfig {
                     memory_size,
-                    disk_cache: None,
-                    metrics_registry: None,
+                    ..CacheConfig::default()
                 },
                 download_limits: DownloadLimits::default(),
                 response_limits: ResponseLimits::default(),
             },
             axum_server::Handle::new(),
         )
-        .await
     }
 
     fn mock_s3_client(endpoint: &str) -> aws_sdk_s3::Client {
@@ -1225,8 +1193,8 @@ mod tests {
         aws_sdk_s3::Client::from_conf(config)
     }
 
-    #[tokio::test]
-    async fn registration_requires_unique_valid_backend_names() {
+    #[test]
+    fn registration_requires_unique_valid_backend_names() {
         let too_long = "a".repeat(65);
         for (names, expected) in [
             (&[][..], "At least one backend"),
@@ -1242,7 +1210,7 @@ mod tests {
                 .iter()
                 .map(|&name| RegisteredBackend::new(name, TestBackend::default()))
                 .collect();
-            let result = service_with_backends(ByteSize::mib(16), backends).await;
+            let result = service_with_backends(ByteSize::mib(16), backends);
             assert!(
                 result.is_err_and(|error| error.to_string().contains(expected)),
                 "{names:?}"
@@ -1250,16 +1218,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn service_requires_download_memory_for_a_full_page() {
+    #[test]
+    fn service_requires_download_memory_for_a_full_page() {
         for max_inflight_bytes in [PAGE_SIZE - 1, PAGE_SIZE] {
             let result = CacheyService::new(
                 ServiceConfig {
                     backends: vec![RegisteredBackend::new("archive", TestBackend::default())],
                     cache: CacheConfig {
                         memory_size: ByteSize::mib(16),
-                        disk_cache: None,
-                        metrics_registry: None,
+                        ..CacheConfig::default()
                     },
                     download_limits: DownloadLimits {
                         max_inflight_bytes,
@@ -1268,8 +1235,7 @@ mod tests {
                     response_limits: ResponseLimits::default(),
                 },
                 axum_server::Handle::new(),
-            )
-            .await;
+            );
             if max_inflight_bytes < PAGE_SIZE {
                 assert!(
                     result
@@ -1297,7 +1263,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_address_space_records_all_pages() {
-        let service = service("http://unused.invalid", ByteSize::mib(16)).await;
+        let service = service("http://unused.invalid", ByteSize::mib(16));
 
         drop(service.get(
             FetchRequest {
@@ -1329,8 +1295,10 @@ mod tests {
         let data = Bytes::from(vec![7; 2 * PAGE_SIZE as usize]);
         let (endpoint, _, server_handle) =
             spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
-        let service = service(&endpoint, ByteSize::mib(64)).await;
-        service.cache.insert(
+        let service = service(&endpoint, ByteSize::mib(64));
+        service.cache.insert_memory(
+            Priority::Normal,
+            CacheTier::MemoryAndDisk,
             CacheKey {
                 kind: kind.clone(),
                 object: object.clone(),
@@ -1395,7 +1363,7 @@ mod tests {
         let data = Bytes::from(vec![7; 4096]);
         let (endpoint, request_count, server_handle) =
             spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
-        let service = service(&endpoint, ByteSize::mib(16)).await;
+        let service = service(&endpoint, ByteSize::mib(16));
         let read = |range, object_size| {
             service
                 .clone()
@@ -1458,7 +1426,7 @@ mod tests {
         );
         let (endpoint, request_count, server_handle) =
             spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
-        let service = service(&endpoint, ByteSize::mib(16)).await;
+        let service = service(&endpoint, ByteSize::mib(16));
         let read = |range, object_size, exact| {
             service
                 .clone()
@@ -1486,15 +1454,16 @@ mod tests {
         assert_eq!(request_count.load(Ordering::Relaxed), 1);
         let cached = service
             .cache
-            .get(&CacheKey {
-                kind: kind.clone(),
-                object: object.clone(),
-                range: 100..200,
-            })
-            .await
-            .expect("cache")
+            .get_memory(
+                Priority::Normal,
+                &CacheKey {
+                    kind: kind.clone(),
+                    object: object.clone(),
+                    range: 100..200,
+                },
+            )
             .expect("exact entry");
-        assert_eq!(cached.value().value.data, data.slice(100..200));
+        assert_eq!(cached.value.data, data.slice(100..200));
 
         let chunks = read(100..200, None, false).await.expect("page read");
         assert_eq!(chunks[0].data, data.slice(100..200));
@@ -1537,7 +1506,7 @@ mod tests {
             Duration::from_millis(50),
         )
         .await;
-        let service = service(&endpoint, ByteSize::mib(16)).await;
+        let service = service(&endpoint, ByteSize::mib(16));
 
         let read = |range, replicas: [ReplicaName; 2]| {
             service
@@ -1598,7 +1567,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_known_object_size_exceeding_max_object_size() {
-        let service = service("http://unused.invalid", ByteSize::mib(16)).await;
+        let service = service("http://unused.invalid", ByteSize::mib(16));
         let result = service
             .get(
                 FetchRequest {
@@ -1637,7 +1606,7 @@ mod tests {
     ) {
         let (s3_endpoint, _, s3_handle) =
             spawn_mock_s3_server(replica, object, data, Duration::ZERO).await;
-        let app = service(&s3_endpoint, memory).await.into_router();
+        let app = service(&s3_endpoint, memory).into_router();
         let server_handle = axum_server::Handle::<std::net::SocketAddr>::new();
         let serve_handle = server_handle.clone();
         tokio::spawn(async move {
@@ -1808,7 +1777,7 @@ mod tests {
             }),
         );
         let (endpoint, server) = serve_mock_s3(app).await;
-        let router = service(&endpoint, ByteSize::mib(16)).await.into_router();
+        let router = service(&endpoint, ByteSize::mib(16)).into_router();
         let get =
             || http::Request::get("/fetch/photos%3Barchive/object").header("range", "bytes=0-3");
         let with_replica = || get().header("c0-replica", "bucket");
@@ -1872,7 +1841,6 @@ mod tests {
         let archive = RegisteredBackend::new("archive", mock_s3_client(&archive_endpoint));
         let s3 = RegisteredBackend::new("s3", mock_s3_client(&s3_endpoint));
         let router = service_with_backends(ByteSize::mib(16), vec![archive, s3])
-            .await
             .unwrap()
             .into_router();
         let get = |range: &str| {
@@ -1931,7 +1899,7 @@ mod tests {
         register_int_gauge_with_registry!("request_bytes", "First", first)?.set(1);
         register_int_gauge_with_registry!("bytes", "Second", second)?.set(2);
 
-        let service = service_with_backends(ByteSize::mib(16), vec![fetch, request]).await?;
+        let service = service_with_backends(ByteSize::mib(16), vec![fetch, request])?;
         register_int_gauge_with_registry!("retries", "Retries", second)?.set(3);
         metrics::fetch_request_bytes(&ObjectKind::new("test").unwrap(), 42);
         let snapshot = service.metrics_text()?;
@@ -1965,7 +1933,6 @@ mod tests {
             .register(Box::new(gauge))
             .unwrap();
         let router = service_with_backends(ByteSize::mib(16), vec![backend])
-            .await
             .unwrap()
             .into_router();
         for (index, kind) in ["one", "two"].into_iter().enumerate() {
@@ -2070,7 +2037,6 @@ mod tests {
             ByteSize::mib(16),
             vec![RegisteredBackend::new("archive", reader)],
         )
-        .await
         .unwrap()
         .into_router();
         let get = |key: &str, header: &'static str, replicas: &[&str], config: Option<&str>| {
@@ -2189,7 +2155,6 @@ mod tests {
             ByteSize::mib(32),
             vec![RegisteredBackend::new("paged", Paged)],
         )
-        .await
         .unwrap();
         let request = FetchRequest {
             backend: Some("paged".parse().unwrap()),
@@ -2221,7 +2186,7 @@ mod tests {
         let data = Bytes::from(vec![0xab; 4096]);
         let (endpoint, _, s3) =
             spawn_mock_s3_server(&replica, &object, data.clone(), Duration::ZERO).await;
-        let svc = service(&endpoint, ByteSize::mib(16)).await;
+        let svc = service(&endpoint, ByteSize::mib(16));
         let router = svc.clone().into_router();
 
         let send = |method: http::Method, range: &str| {
@@ -2296,7 +2261,6 @@ mod tests {
             ),
         ] {
             let error = service_with_backends(ByteSize::mib(16), vec![backend])
-                .await
                 .err()
                 .expect("invalid backend limits must be rejected");
             let message = error.to_string();
@@ -2314,9 +2278,7 @@ mod tests {
             RegisteredBackend::new("full_hedge", TestBackend::default())
                 .with_hedge_budget_percent(100),
         ] {
-            service_with_backends(ByteSize::mib(16), vec![backend])
-                .await
-                .expect("valid boundary limits");
+            service_with_backends(ByteSize::mib(16), vec![backend]).expect("valid boundary limits");
         }
     }
 
@@ -2484,9 +2446,7 @@ mod tests {
                 },
             );
 
-            let service = service_with_backends(ByteSize::mib(16), vec![s3, native])
-                .await
-                .unwrap();
+            let service = service_with_backends(ByteSize::mib(16), vec![s3, native]).unwrap();
 
             let first = service
                 .clone()
@@ -2570,8 +2530,7 @@ mod tests {
                 ],
                 cache: CacheConfig {
                     memory_size: ByteSize::mib(16),
-                    disk_cache: None,
-                    metrics_registry: None,
+                    ..CacheConfig::default()
                 },
                 download_limits: DownloadLimits {
                     max_inflight_requests: 1,
@@ -2581,7 +2540,6 @@ mod tests {
             },
             axum_server::Handle::new(),
         )
-        .await
         .unwrap();
 
         let s3_task = tokio::spawn(
@@ -2633,8 +2591,7 @@ mod tests {
                 ],
                 cache: CacheConfig {
                     memory_size: ByteSize::mib(16),
-                    disk_cache: None,
-                    metrics_registry: None,
+                    ..CacheConfig::default()
                 },
                 download_limits: DownloadLimits {
                     hedge_budget_percent: 0,
@@ -2644,7 +2601,6 @@ mod tests {
             },
             axum_server::Handle::new(),
         )
-        .await
         .unwrap();
 
         for (backend, calls, expected_calls) in
@@ -2670,8 +2626,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn service_validates_response_limits() {
+    #[test]
+    fn service_validates_response_limits() {
         for (response_limits, expected) in [
             (
                 ResponseLimits {
@@ -2707,15 +2663,13 @@ mod tests {
                     backends: vec![RegisteredBackend::new("s3", TestBackend::default())],
                     cache: CacheConfig {
                         memory_size: ByteSize::mib(16),
-                        disk_cache: None,
-                        metrics_registry: None,
+                        ..CacheConfig::default()
                     },
                     download_limits: DownloadLimits::default(),
                     response_limits,
                 },
                 axum_server::Handle::new(),
-            )
-            .await;
+            );
             assert!(
                 result.is_err_and(|error| error.to_string().contains(expected)),
                 "{response_limits:?}"
@@ -2723,34 +2677,39 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn service_validates_high_priority_reserve_only_when_both_priorities_exist() {
-        let build = |backends, download_limits, response_limits| {
+    #[test]
+    fn service_validates_high_priority_reserve_only_when_both_priorities_exist() {
+        let build = |backends, cache, download_limits, response_limits| {
             CacheyService::new(
                 ServiceConfig {
-                    backends,
-                    cache: CacheConfig {
-                        memory_size: ByteSize::mib(16),
-                        disk_cache: None,
-                        metrics_registry: None,
-                    },
+                    cache,
                     download_limits,
                     response_limits,
+                    backends,
                 },
                 axum_server::Handle::new(),
             )
         };
+        let cache_16 = || CacheConfig {
+            memory_size: ByteSize::mib(16),
+            ..CacheConfig::default()
+        };
 
-        // Single-priority services keep 100% of capacity even with a 25% reserve.
         for backends in [
             vec![RegisteredBackend::new("s3", TestBackend::default())],
             vec![
                 RegisteredBackend::new("native", TestBackend::default())
+                    .with_priority(Priority::High)
+                    .with_cache_tier(CacheTier::MemoryOnly),
+            ],
+            vec![
+                RegisteredBackend::new("interactive", TestBackend::default())
                     .with_priority(Priority::High),
             ],
         ] {
             build(
                 backends,
+                cache_16(),
                 DownloadLimits {
                     max_inflight_requests: 1,
                     max_inflight_bytes: PAGE_SIZE,
@@ -2761,69 +2720,84 @@ mod tests {
                     ..ResponseLimits::default()
                 },
             )
-            .await
             .expect("single-priority service keeps full capacity");
         }
 
         let invalid_download_reserve = build(
             vec![RegisteredBackend::new("s3", TestBackend::default())],
+            cache_16(),
             DownloadLimits {
                 high_priority_reserve_percent: 100,
                 ..DownloadLimits::default()
             },
             ResponseLimits::default(),
-        )
-        .await;
+        );
         assert!(
             invalid_download_reserve
                 .is_err_and(|error| error.to_string().contains("between 0 and 99"))
         );
+    }
 
-        // Mixed-priority services require normal-priority share to fit at least one page/request.
-        for (download_bytes, download_requests, response_bytes, expected) in [
-            (
-                PAGE_SIZE,
-                4,
-                2 * PAGE_SIZE,
-                "normal-priority download memory",
-            ),
-            (
-                2 * PAGE_SIZE,
-                1,
-                2 * PAGE_SIZE,
-                "normal-priority download concurrency",
-            ),
-            (
-                2 * PAGE_SIZE,
-                4,
-                PAGE_SIZE,
-                "normal-priority response memory",
-            ),
-        ] {
-            let result = build(
-                vec![
+    #[rstest::rstest]
+    #[case::high_cache_partition(32, 2 * PAGE_SIZE, 4, 2 * PAGE_SIZE, "high-priority cache memory")]
+    #[case::normal_download_memory(
+        64,
+        PAGE_SIZE,
+        4,
+        2 * PAGE_SIZE,
+        "normal-priority download memory"
+    )]
+    #[case::normal_download_concurrency(
+        64,
+        2 * PAGE_SIZE,
+        1,
+        2 * PAGE_SIZE,
+        "normal-priority download concurrency"
+    )]
+    #[case::normal_response_memory(
+        64,
+        2 * PAGE_SIZE,
+        4,
+        PAGE_SIZE,
+        "normal-priority response memory"
+    )]
+    fn service_rejects_undersized_mixed_priority_partitions(
+        #[case] cache_mib: u64,
+        #[case] dl_bytes: u64,
+        #[case] dl_reqs: u32,
+        #[case] resp_bytes: u64,
+        #[case] expected: &str,
+    ) {
+        let result = CacheyService::new(
+            ServiceConfig {
+                backends: vec![
                     RegisteredBackend::new("s3", TestBackend::default()),
                     RegisteredBackend::new("native", TestBackend::default())
-                        .with_priority(Priority::High),
+                        .with_priority(Priority::High)
+                        .with_cache_tier(CacheTier::MemoryOnly),
                 ],
-                DownloadLimits {
-                    max_inflight_requests: download_requests,
-                    max_inflight_bytes: download_bytes,
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(cache_mib),
+                    ..CacheConfig::default()
+                },
+                download_limits: DownloadLimits {
+                    max_inflight_requests: dl_reqs,
+                    max_inflight_bytes: dl_bytes,
                     high_priority_reserve_percent: 25,
                     ..DownloadLimits::default()
                 },
-                ResponseLimits {
-                    max_inflight_bytes: response_bytes,
+                response_limits: ResponseLimits {
+                    max_inflight_bytes: resp_bytes,
                     high_priority_reserve_percent: 25,
                     ..ResponseLimits::default()
                 },
-            )
-            .await;
-            assert!(
-                result.is_err_and(|error| error.to_string().contains(expected)),
-                "expected {expected}"
-            );
-        }
+            },
+            axum_server::Handle::new(),
+        );
+        assert!(
+            result.is_err_and(|error| error.to_string().contains(expected)),
+            "expected {expected}"
+        );
     }
 
     #[tokio::test]
@@ -2855,12 +2829,13 @@ mod tests {
                     )
                     .with_download_timeout(Duration::from_millis(40))
                     .with_replica_timeout(Duration::from_millis(40)),
-                    RegisteredBackend::new("native", high_backend).with_priority(Priority::High),
+                    RegisteredBackend::new("native", high_backend)
+                        .with_priority(Priority::High)
+                        .with_cache_tier(CacheTier::MemoryOnly),
                 ],
                 cache: CacheConfig {
-                    memory_size: ByteSize::mib(16),
-                    disk_cache: None,
-                    metrics_registry: None,
+                    memory_size: ByteSize::mib(64),
+                    ..CacheConfig::default()
                 },
                 download_limits: DownloadLimits {
                     max_inflight_requests: 2,
@@ -2876,7 +2851,6 @@ mod tests {
             },
             axum_server::Handle::new(),
         )
-        .await
         .unwrap();
 
         let mut s3_req = exact_fetch_request(Some("s3"), "dl-isolation", "bulk-page", &["r1"]);
@@ -2924,8 +2898,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ram_only_backend_skips_disk_reads_eviction_and_close_flush() {
-        use crate::cache::{DiskCacheConfig, DiskCacheKind};
+    async fn service_wires_priority_cache_tiers_metrics_and_ephemeral_disk() {
+        use crate::cache::DiskCacheConfig;
 
         let disk_dir = tempfile::tempdir().unwrap();
         let make_service = |backends| {
@@ -2933,14 +2907,13 @@ mod tests {
                 ServiceConfig {
                     backends,
                     cache: CacheConfig {
-                        memory_size: ByteSize::mib(32),
+                        memory_size: ByteSize::mib(64),
+                        high_priority_memory_percent: 25,
                         disk_cache: Some(DiskCacheConfig {
                             path: disk_dir.path().to_owned(),
-                            kind: DiskCacheKind::FileSystem,
-                            capacity: Some(ByteSize::mib(512)),
-                            iouring: false,
+                            capacity: Some(ByteSize::mib(256)),
+                            index_memory: None,
                         }),
-                        metrics_registry: None,
                     },
                     download_limits: DownloadLimits {
                         hedge_budget_percent: 0,
@@ -2950,17 +2923,8 @@ mod tests {
                 },
                 axum_server::Handle::new(),
             )
+            .unwrap()
         };
-        let (s3_backend, s3_calls) = ScriptedDelayBackend::new([]);
-        let (express_backend, express_calls) = ScriptedDelayBackend::new([]);
-        let service = make_service(vec![
-            RegisteredBackend::new("s3", s3_backend),
-            RegisteredBackend::new("s3_express", express_backend)
-                .with_cache_tier(CacheTier::MemoryOnly)
-                .with_priority(Priority::High),
-        ])
-        .await
-        .unwrap();
         let fetch = |svc: &CacheyService, backend, kind, key| {
             let req = exact_fetch_request(Some(backend), kind, key, &["r1"]);
             svc.clone()
@@ -2968,69 +2932,78 @@ mod tests {
                 .try_collect::<Vec<_>>()
         };
 
-        // RAM-only entries hit memory while resident, and do not write to disk on eviction.
-        for _ in 0..2 {
+        let (s3, s3_calls) = ScriptedDelayBackend::new([]);
+        let (serving, serving_calls) = ScriptedDelayBackend::new([]);
+        let (s3_chunks, s3_chunks_calls) = ScriptedDelayBackend::new([]);
+        let (express, express_calls) = ScriptedDelayBackend::new([]);
+        let service = make_service(vec![
+            RegisteredBackend::new("s3", s3),
+            RegisteredBackend::new("serving", serving).with_priority(Priority::High),
+            RegisteredBackend::new("s3_chunks", s3_chunks).with_cache_tier(CacheTier::MemoryOnly),
+            RegisteredBackend::new("s3_express", express)
+                .with_priority(Priority::High)
+                .with_cache_tier(CacheTier::MemoryOnly),
+        ]);
+
+        // Populate all four (Priority x CacheTier) combinations, then evict RAM to disk.
+        for (backend, kind, key) in [
+            ("s3", "batch-disk", "k1"),
+            ("serving", "serving-disk", "k1"),
+            ("s3_chunks", "chunks-ram", "k1"),
+            ("s3_express", "express-ram", "k1"),
+        ] {
             assert_eq!(
-                fetch(&service, "s3_express", "ram-tier", "ram-key")
-                    .await
-                    .unwrap()[0]
-                    .data,
+                fetch(&service, backend, kind, key).await.unwrap()[0].data,
                 &b"data"[..]
             );
         }
-        assert_eq!(express_calls.load(Ordering::Relaxed), 1);
-        service.cache.memory().evict_all();
-        service.cache.storage().wait().await;
-        fetch(&service, "s3", "ram-tier", "ram-key").await.unwrap();
-        assert_eq!(s3_calls.load(Ordering::Relaxed), 1);
+        service.cache.evict_all_memory();
+        service.cache.flush_disk().await;
 
-        // Hybrid backend persists on eviction; RAM-only backend skips disk lookup for the same key.
-        fetch(&service, "s3", "shared-tier", "disk-key")
-            .await
-            .unwrap();
-        assert_eq!(s3_calls.load(Ordering::Relaxed), 2);
-        service.cache.memory().evict_all();
-        service.cache.storage().wait().await;
-        fetch(&service, "s3_express", "shared-tier", "disk-key")
-            .await
-            .unwrap();
+        // MemoryAndDisk backends hit disk; MemoryOnly backends miss and re-fetch from origin.
+        for (backend, kind, key) in [
+            ("s3", "batch-disk", "k1"),
+            ("serving", "serving-disk", "k1"),
+            ("s3_chunks", "chunks-ram", "k1"),
+            ("s3_express", "express-ram", "k1"),
+        ] {
+            fetch(&service, backend, kind, key).await.unwrap();
+        }
+        assert_eq!(s3_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(serving_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(s3_chunks_calls.load(Ordering::Relaxed), 2);
         assert_eq!(express_calls.load(Ordering::Relaxed), 2);
+
         let metrics_bytes = service.metrics_text().unwrap();
         let metrics_text = std::str::from_utf8(&metrics_bytes).unwrap();
-        assert!(!metrics_text.contains("kind=\"ram-tier\",type=\"cache_hit_disk\""));
-        assert!(!metrics_text.contains("kind=\"shared-tier\",type=\"cache_hit_disk\""));
+        assert!(metrics_text.contains("kind=\"batch-disk\",type=\"cache_hit_disk\""));
+        assert!(metrics_text.contains("kind=\"serving-disk\",type=\"cache_hit_disk\""));
+        assert!(!metrics_text.contains("kind=\"chunks-ram\",type=\"cache_hit_disk\""));
+        assert!(!metrics_text.contains("kind=\"express-ram\",type=\"cache_hit_disk\""));
+        assert!(metrics_text.contains("cachey_memory_cache_limit_bytes{priority=\"normal\"}"));
+        assert!(metrics_text.contains("cachey_memory_cache_limit_bytes{priority=\"high\"}"));
+        assert!(metrics_text.contains("cachey_disk_entries 2\n"));
+        assert!(metrics_text.contains("cachey_disk_capacity_bytes "));
 
-        // Resident RAM-only entry is not flushed on close, while the evicted hybrid entry recovers.
-        fetch(&service, "s3_express", "ram-tier", "close-key")
-            .await
-            .unwrap();
-        service.cache.close().await.unwrap();
+        // Restarting on the same directory starts with an empty ephemeral disk cache.
+        drop(service);
         let (reopen_s3, reopen_calls) = ScriptedDelayBackend::new([]);
-        let reopened = make_service(vec![RegisteredBackend::new("s3", reopen_s3)])
-            .await
-            .unwrap();
-        fetch(&reopened, "s3", "shared-tier", "disk-key")
-            .await
-            .unwrap();
-        assert_eq!(reopen_calls.load(Ordering::Relaxed), 0);
-        fetch(&reopened, "s3", "ram-tier", "close-key")
-            .await
-            .unwrap();
+        let reopened = make_service(vec![RegisteredBackend::new("s3", reopen_s3)]);
+        fetch(&reopened, "s3", "batch-disk", "k1").await.unwrap();
         assert_eq!(reopen_calls.load(Ordering::Relaxed), 1);
-        reopened.cache.close().await.unwrap();
     }
 
     #[tokio::test]
     async fn cross_tier_concurrent_fetches_coalesce_in_both_orders() {
         for (leader, follower, key) in [
-            ("s3_express", "s3", "mem-first"),
-            ("s3", "s3_express", "disk-first"),
+            ("s3_chunks", "s3", "mem-first"),
+            ("s3", "s3_chunks", "disk-first"),
         ] {
             let (entered, release) = (
                 Arc::new(tokio::sync::Notify::new()),
                 Arc::new(tokio::sync::Notify::new()),
             );
-            let (s3_calls, express_calls) =
+            let (s3_calls, chunks_calls) =
                 (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
             let service = CacheyService::new(
                 ServiceConfig {
@@ -3044,26 +3017,24 @@ mod tests {
                             },
                         ),
                         RegisteredBackend::new(
-                            "s3_express",
+                            "s3_chunks",
                             GatedBackend {
                                 entered: Arc::clone(&entered),
                                 release: Arc::clone(&release),
-                                calls: Arc::clone(&express_calls),
+                                calls: Arc::clone(&chunks_calls),
                             },
                         )
                         .with_cache_tier(CacheTier::MemoryOnly),
                     ],
                     cache: CacheConfig {
                         memory_size: ByteSize::mib(16),
-                        disk_cache: None,
-                        metrics_registry: None,
+                        ..CacheConfig::default()
                     },
                     download_limits: DownloadLimits::default(),
                     response_limits: ResponseLimits::default(),
                 },
                 axum_server::Handle::new(),
             )
-            .await
             .unwrap();
 
             let leader_task = tokio::spawn(
@@ -3091,7 +3062,7 @@ mod tests {
             assert_eq!(leader_task.await.unwrap().unwrap()[0].data, &b"data"[..]);
             assert_eq!(follower.await.unwrap()[0].data, &b"data"[..]);
             assert_eq!(
-                s3_calls.load(Ordering::Relaxed) + express_calls.load(Ordering::Relaxed),
+                s3_calls.load(Ordering::Relaxed) + chunks_calls.load(Ordering::Relaxed),
                 1
             );
         }

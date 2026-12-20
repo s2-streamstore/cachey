@@ -1,0 +1,2115 @@
+use std::{
+    alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error},
+    collections::{HashMap, VecDeque},
+    fs::{File, OpenOptions},
+    hash::{Hash, Hasher},
+    io::ErrorKind,
+    mem::{ManuallyDrop, MaybeUninit},
+    num::NonZeroUsize,
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use compact_str::CompactString;
+use parking_lot::{Condvar, Mutex, RwLock};
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+
+use super::{CacheKey, CacheValue, DiskCacheConfig, memory::IdentityBuildHasher};
+use crate::{
+    service::{MAX_OBJECT_SIZE, PAGE_SIZE},
+    types::{ObjectKey, ObjectKind, Priority, ReplicaName},
+};
+
+const IO_ALIGN: usize = 4096;
+const REGION_HEADROOM_BYTES: u64 = 64 * 1024;
+pub(crate) const REGION_SIZE: u64 = 4 * PAGE_SIZE + REGION_HEADROOM_BYTES;
+const MIN_REGIONS: usize = 2;
+const WRITE_BUF_BYTES: usize = PAGE_SIZE as usize + 16 * 1024;
+pub(crate) const WRITE_QUEUE_MAX_BYTES: u64 = REGION_SIZE;
+const READ_QUEUE_MAX_LEN: usize = 128;
+const READ_QUEUE_HIGH_RESERVE: usize = 32;
+const DISK_INDEX_SHARDS: usize = 64;
+const DISK_INDEX_SHARD_MASK: usize = DISK_INDEX_SHARDS - 1;
+pub(crate) const ESTIMATED_INDEX_BYTES_PER_ENTRY: u64 = 88;
+const INDEX_MEMORY_PERCENT: u64 = 4;
+const MIN_INDEX_ENTRIES: u64 = 65_536;
+const SMALL_READ_COPY_LIMIT: usize = 64 * 1024;
+
+const DISK_MAGIC: [u8; 4] = *b"C0D1";
+const ENTRY_HEADER_LEN: usize = 60;
+
+const GEN_MASK: u64 = 0x0000_0000_FFFF_FFFF;
+const READER_SHIFT: u32 = 32;
+const READER_ONE: u64 = 1u64 << READER_SHIFT;
+const READER_COUNT_MASK: u64 = 0x7FFF_FFFF;
+const RECLAIMING_BIT: u64 = 1u64 << 63;
+
+/// Uninitialized 4 KiB-aligned read buffer; only becomes an initialized [`AlignedBuf`] after
+/// `read_exact_at` fills all `len` bytes via `pread`.
+struct UninitAlignedBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl UninitAlignedBuf {
+    fn new(len: usize) -> Self {
+        assert!(len > 0 && len.is_multiple_of(IO_ALIGN));
+        let layout = Layout::from_size_align(len, IO_ALIGN).expect("valid aligned layout");
+        #[expect(
+            unsafe_code,
+            reason = "alloc with validated non-zero 4 KiB-aligned layout"
+        )]
+        let ptr = unsafe { alloc(layout) };
+        let Some(ptr) = NonNull::new(ptr) else {
+            handle_alloc_error(layout);
+        };
+        Self { ptr, len }
+    }
+
+    fn read_exact_at(self, file: &File, offset: u64) -> std::io::Result<AlignedBuf> {
+        let mut done = 0usize;
+        while done < self.len {
+            #[expect(
+                unsafe_code,
+                reason = "ptr..ptr+len is uniquely owned; MaybeUninit permits uninitialized bytes"
+            )]
+            let remaining = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.ptr.as_ptr().add(done).cast::<MaybeUninit<u8>>(),
+                    self.len - done,
+                )
+            };
+            match rustix::io::pread(file, remaining, offset + done as u64) {
+                Ok((init, _)) => {
+                    if init.is_empty() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "unexpected EOF while reading disk cache entry",
+                        ));
+                    }
+                    done += init.len();
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let this = ManuallyDrop::new(self);
+        Ok(AlignedBuf {
+            ptr: this.ptr,
+            len: this.len,
+        })
+    }
+}
+
+impl Drop for UninitAlignedBuf {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(self.len, IO_ALIGN).expect("valid aligned layout");
+        #[expect(
+            unsafe_code,
+            reason = "deallocating with the exact layout used in UninitAlignedBuf::new"
+        )]
+        unsafe {
+            dealloc(self.ptr.as_ptr(), layout);
+        }
+    }
+}
+
+/// 4 KiB-aligned buffer for `O_DIRECT` I/O, convertible zero-copy into [`Bytes`].
+struct AlignedBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "AlignedBuf owns an independent heap allocation with no thread affinity"
+)]
+unsafe impl Send for AlignedBuf {}
+#[expect(
+    unsafe_code,
+    reason = "AlignedBuf exposes only shared slices via &self"
+)]
+unsafe impl Sync for AlignedBuf {}
+
+impl AlignedBuf {
+    fn new_zeroed(len: usize) -> Self {
+        assert!(len > 0 && len.is_multiple_of(IO_ALIGN));
+        let layout = Layout::from_size_align(len, IO_ALIGN).expect("valid aligned layout");
+        #[expect(
+            unsafe_code,
+            reason = "alloc_zeroed with validated non-zero 4 KiB-aligned layout"
+        )]
+        let ptr = unsafe { alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(ptr) else {
+            handle_alloc_error(layout);
+        };
+        Self { ptr, len }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        #[expect(
+            unsafe_code,
+            reason = "ptr is valid and initialized for self.len bytes"
+        )]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        #[expect(
+            unsafe_code,
+            reason = "ptr is uniquely owned and initialized for self.len bytes"
+        )]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len)
+        }
+    }
+}
+
+impl AsRef<[u8]> for AlignedBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(self.len, IO_ALIGN).expect("valid aligned layout");
+        #[expect(
+            unsafe_code,
+            reason = "deallocating with the exact layout used in AlignedBuf::new_zeroed"
+        )]
+        unsafe {
+            dealloc(self.ptr.as_ptr(), layout);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiskStats {
+    pub(crate) used_bytes: u64,
+    pub(crate) capacity_bytes: u64,
+    pub(crate) entries: u64,
+    pub(crate) index_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskWriteOutcome {
+    Written,
+    SkippedResident,
+    Reinserted,
+    DroppedQueueFull,
+    Error,
+}
+
+impl DiskWriteOutcome {
+    pub(crate) const fn as_label(self) -> &'static str {
+        match self {
+            Self::Written => "written",
+            Self::SkippedResident => "skipped_resident",
+            Self::Reinserted => "reinserted",
+            Self::DroppedQueueFull => "dropped_queue_full",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskReadOutcome {
+    Hit,
+    Miss,
+    Stale,
+    Corrupt,
+    Shed,
+    Error,
+}
+
+impl DiskReadOutcome {
+    pub(crate) const fn as_label(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+            Self::Stale => "stale",
+            Self::Corrupt => "corrupt",
+            Self::Shed => "shed",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskReclaimReason {
+    Capacity,
+    IndexLimit,
+}
+
+impl DiskReclaimReason {
+    pub(crate) const fn as_label(self) -> &'static str {
+        match self {
+            Self::Capacity => "capacity",
+            Self::IndexLimit => "index_limit",
+        }
+    }
+}
+
+pub(crate) trait DiskMetricsObserver: Send + Sync + 'static {
+    fn record_io(&self, op: &'static str, bytes: u64, duration: Duration);
+    fn record_write(&self, outcome: DiskWriteOutcome);
+    fn record_read(&self, outcome: DiskReadOutcome);
+    fn record_reclaim(&self, reason: DiskReclaimReason);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotLocation {
+    region_id: u32,
+    generation: u32,
+    offset: u32,
+    len: u32,
+}
+
+const _: () = assert!(size_of::<SlotLocation>() == 16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskKey([u64; 2]);
+
+impl Hash for DiskKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Low 64 bits drive hashbrown bucket/H2 probing; upper 64 bits drive shard selection.
+        state.write_u64(self.0[0]);
+    }
+}
+
+struct DiskIndex {
+    shards: [RwLock<HashMap<DiskKey, SlotLocation, IdentityBuildHasher>>; DISK_INDEX_SHARDS],
+    entries: AtomicU64,
+}
+
+impl DiskIndex {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                RwLock::new(HashMap::with_hasher(IdentityBuildHasher::default()))
+            }),
+            entries: AtomicU64::new(0),
+        }
+    }
+
+    fn shard_idx(hash128: [u64; 2]) -> usize {
+        (hash128[1] as usize) & DISK_INDEX_SHARD_MASK
+    }
+
+    fn get(&self, hash128: [u64; 2]) -> Option<SlotLocation> {
+        self.shards[Self::shard_idx(hash128)]
+            .read()
+            .get(&DiskKey(hash128))
+            .copied()
+    }
+
+    fn insert(&self, hash128: [u64; 2], loc: SlotLocation) {
+        let prev = self.shards[Self::shard_idx(hash128)]
+            .write()
+            .insert(DiskKey(hash128), loc);
+        if prev.is_none() {
+            self.entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn remove_if_matches(&self, hash128: [u64; 2], region_id: u32, generation: u32) {
+        let mut shard = self.shards[Self::shard_idx(hash128)].write();
+        let key = DiskKey(hash128);
+        if shard
+            .get(&key)
+            .is_some_and(|loc| loc.region_id == region_id && loc.generation == generation)
+        {
+            shard.remove(&key);
+            self.entries.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn entry_count(&self) -> u64 {
+        self.entries.load(Ordering::Relaxed)
+    }
+}
+
+struct RegionState {
+    state: AtomicU64,
+    write_epoch: AtomicU64,
+    drain_mu: Mutex<()>,
+    reader_drained: Condvar,
+}
+
+impl RegionState {
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(1),
+            write_epoch: AtomicU64::new(0),
+            drain_mu: Mutex::new(()),
+            reader_drained: Condvar::new(),
+        }
+    }
+
+    fn generation(&self) -> u32 {
+        (self.state.load(Ordering::Acquire) & GEN_MASK) as u32
+    }
+
+    fn try_pin(self: &Arc<Self>, expected_gen: u32) -> Option<RegionPin> {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & RECLAIMING_BIT) != 0 || (cur & GEN_MASK) as u32 != expected_gen {
+                return None;
+            }
+            let next = cur + READER_ONE;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(RegionPin {
+                        region: Arc::clone(self),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn begin_reclaim_and_wait(&self) -> u32 {
+        let prev = self.state.fetch_or(RECLAIMING_BIT, Ordering::AcqRel);
+        let old_gen = (prev & GEN_MASK) as u32;
+        if ((prev >> READER_SHIFT) & READER_COUNT_MASK) != 0 {
+            let mut guard = self.drain_mu.lock();
+            while ((self.state.load(Ordering::Acquire) >> READER_SHIFT) & READER_COUNT_MASK) != 0 {
+                self.reader_drained.wait(&mut guard);
+            }
+        }
+        old_gen
+    }
+
+    fn finish_reclaim(&self, old_gen: u32, new_epoch: u64) -> u32 {
+        let next_gen = old_gen.wrapping_add(1).max(1);
+        self.write_epoch.store(new_epoch, Ordering::Release);
+        self.state.store(u64::from(next_gen), Ordering::Release);
+        next_gen
+    }
+}
+
+struct RegionPin {
+    region: Arc<RegionState>,
+}
+
+impl Drop for RegionPin {
+    fn drop(&mut self) {
+        let prev = self.region.state.fetch_sub(READER_ONE, Ordering::AcqRel);
+        let remaining = ((prev - READER_ONE) >> READER_SHIFT) & READER_COUNT_MASK;
+        if remaining == 0 && (prev & RECLAIMING_BIT) != 0 {
+            let _guard = self.region.drain_mu.lock();
+            self.region.reader_drained.notify_all();
+        }
+    }
+}
+
+struct WriteItem {
+    key: CacheKey,
+    hash128: [u64; 2],
+    value: CacheValue,
+    reinserted: bool,
+    queued_bytes: u64,
+}
+
+enum WriteCommand {
+    Entry(WriteItem),
+    #[cfg(test)]
+    Flush(oneshot::Sender<()>),
+}
+
+struct WriteQueueState {
+    commands: VecDeque<WriteCommand>,
+    queued_bytes: u64,
+    closed: bool,
+}
+
+struct WriteQueue {
+    max_bytes: u64,
+    state: Mutex<WriteQueueState>,
+    not_empty: Condvar,
+}
+
+impl WriteQueue {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            state: Mutex::new(WriteQueueState {
+                commands: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, item: WriteItem) -> bool {
+        let mut state = self.state.lock();
+        if state.closed {
+            return false;
+        }
+        if !state.commands.is_empty() && state.queued_bytes + item.queued_bytes > self.max_bytes {
+            return false;
+        }
+        state.queued_bytes += item.queued_bytes;
+        state.commands.push_back(WriteCommand::Entry(item));
+        self.not_empty.notify_one();
+        true
+    }
+
+    #[cfg(test)]
+    fn push_flush(&self, tx: oneshot::Sender<()>) {
+        let mut state = self.state.lock();
+        if state.closed {
+            let _ = tx.send(());
+            return;
+        }
+        state.commands.push_back(WriteCommand::Flush(tx));
+        self.not_empty.notify_one();
+    }
+
+    fn pop_blocking(&self) -> Option<WriteCommand> {
+        let mut state = self.state.lock();
+        loop {
+            if let Some(cmd) = state.commands.pop_front() {
+                match cmd {
+                    WriteCommand::Entry(ref item) => state.queued_bytes -= item.queued_bytes,
+                    #[cfg(test)]
+                    WriteCommand::Flush(_) => {}
+                }
+                return Some(cmd);
+            }
+            if state.closed {
+                return None;
+            }
+            self.not_empty.wait(&mut state);
+        }
+    }
+
+    fn try_pop(&self) -> Option<WriteCommand> {
+        let mut state = self.state.lock();
+        let cmd = state.commands.pop_front()?;
+        match cmd {
+            WriteCommand::Entry(ref item) => state.queued_bytes -= item.queued_bytes,
+            #[cfg(test)]
+            WriteCommand::Flush(_) => {}
+        }
+        Some(cmd)
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.commands.clear();
+        state.queued_bytes = 0;
+        self.not_empty.notify_all();
+    }
+}
+
+struct ReadJob {
+    key: Arc<CacheKey>,
+    hash128: [u64; 2],
+    loc: SlotLocation,
+    reply: oneshot::Sender<Option<CacheValue>>,
+}
+
+struct ReadQueueState {
+    high: VecDeque<ReadJob>,
+    normal: VecDeque<ReadJob>,
+    closed: bool,
+}
+
+struct ReadQueue {
+    max_len: usize,
+    normal_max_len: usize,
+    state: Mutex<ReadQueueState>,
+    not_empty: Condvar,
+}
+
+impl ReadQueue {
+    fn new(max_len: usize, reserve_high: usize) -> Self {
+        let normal_max_len = max_len.saturating_sub(reserve_high).max(1);
+        Self {
+            max_len,
+            normal_max_len,
+            state: Mutex::new(ReadQueueState {
+                high: VecDeque::new(),
+                normal: VecDeque::new(),
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, priority: Priority, job: ReadJob) -> bool {
+        let mut state = self.state.lock();
+        let total = state.high.len() + state.normal.len();
+        if state.closed || total >= self.max_len {
+            return false;
+        }
+        match priority {
+            Priority::High => state.high.push_back(job),
+            Priority::Normal => {
+                if state.normal.len() >= self.normal_max_len {
+                    return false;
+                }
+                state.normal.push_back(job);
+            }
+        }
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop_blocking(&self) -> Option<ReadJob> {
+        let mut state = self.state.lock();
+        loop {
+            if let Some(job) = state.high.pop_front().or_else(|| state.normal.pop_front()) {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            self.not_empty.wait(&mut state);
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.high.clear();
+        state.normal.clear();
+        self.not_empty.notify_all();
+    }
+}
+
+struct DiskShared {
+    file: File,
+    index: DiskIndex,
+    regions: Box<[Arc<RegionState>]>,
+    current_epoch: AtomicU64,
+    oldest_live_epoch: AtomicU64,
+    used_bytes: AtomicU64,
+    max_entries: u64,
+    metrics: Arc<dyn DiskMetricsObserver>,
+}
+
+pub(crate) struct DiskCache {
+    shared: Arc<DiskShared>,
+    write_queue: Arc<WriteQueue>,
+    read_queue: Arc<ReadQueue>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+pub(crate) fn validate_disk_capacity(capacity_bytes: u64) -> eyre::Result<usize> {
+    let total_regions_u64 = capacity_bytes / REGION_SIZE;
+    eyre::ensure!(
+        total_regions_u64 >= MIN_REGIONS as u64,
+        "disk capacity ({capacity_bytes} bytes) must hold at least {MIN_REGIONS} regions ({} bytes)",
+        MIN_REGIONS as u64 * REGION_SIZE,
+    );
+    Ok(usize::try_from(total_regions_u64.min(u64::from(u32::MAX))).unwrap_or(usize::MAX))
+}
+
+pub(crate) fn resolve_max_index_entries(
+    memory_size: u64,
+    index_memory: Option<u64>,
+) -> eyre::Result<u64> {
+    if let Some(bytes) = index_memory {
+        let max_entries = bytes / ESTIMATED_INDEX_BYTES_PER_ENTRY;
+        eyre::ensure!(
+            max_entries >= 1,
+            "disk index memory ({bytes} bytes) must hold at least one index entry ({ESTIMATED_INDEX_BYTES_PER_ENTRY} bytes)"
+        );
+        Ok(max_entries)
+    } else {
+        let max_index_bytes =
+            ((u128::from(memory_size) * u128::from(INDEX_MEMORY_PERCENT)) / 100) as u64;
+        Ok((max_index_bytes / ESTIMATED_INDEX_BYTES_PER_ENTRY).max(MIN_INDEX_ENTRIES))
+    }
+}
+
+impl DiskCache {
+    pub(crate) fn open(
+        config: &DiskCacheConfig,
+        memory_size: u64,
+        reserve_high_reads: bool,
+        metrics: Arc<dyn DiskMetricsObserver>,
+    ) -> eyre::Result<Self> {
+        let max_entries =
+            resolve_max_index_entries(memory_size, config.index_memory.map(|size| size.as_u64()))?;
+        std::fs::create_dir_all(&config.path)?;
+        let capacity_bytes = match config.capacity {
+            Some(size) => size.as_u64(),
+            None => default_disk_capacity(&config.path)?,
+        };
+        let total_regions = validate_disk_capacity(capacity_bytes)?;
+        let effective_capacity = total_regions as u64 * REGION_SIZE;
+        let (file, direct_io) = open_ephemeral_file(&config.path, effective_capacity)?;
+
+        info!(
+            path = ?config.path,
+            capacity_bytes = effective_capacity,
+            regions = total_regions,
+            region_bytes = REGION_SIZE,
+            max_index_entries = max_entries,
+            direct_io,
+            "opened ephemeral disk cache"
+        );
+
+        let regions = (0..total_regions)
+            .map(|_| Arc::new(RegionState::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        regions[0].write_epoch.store(1, Ordering::Release);
+
+        let shared = Arc::new(DiskShared {
+            file,
+            index: DiskIndex::new(),
+            regions,
+            current_epoch: AtomicU64::new(1),
+            oldest_live_epoch: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(0),
+            max_entries,
+            metrics,
+        });
+
+        let write_queue = Arc::new(WriteQueue::new(WRITE_QUEUE_MAX_BYTES));
+        let high_reserve = if reserve_high_reads {
+            READ_QUEUE_HIGH_RESERVE
+        } else {
+            0
+        };
+        let read_queue = Arc::new(ReadQueue::new(READ_QUEUE_MAX_LEN, high_reserve));
+
+        let reader_count = (thread::available_parallelism()
+            .map_or(4, NonZeroUsize::get)
+            .saturating_mul(2))
+        .clamp(4, 8);
+
+        let mut cache = Self {
+            shared,
+            write_queue,
+            read_queue,
+            workers: Vec::with_capacity(reader_count + 1),
+        };
+
+        for idx in 0..reader_count {
+            let shared = Arc::clone(&cache.shared);
+            let read_queue = Arc::clone(&cache.read_queue);
+            let handle = thread::Builder::new()
+                .name(format!("cachey-disk-r{idx}"))
+                .spawn(move || reader_loop(&shared, &read_queue))?;
+            cache.workers.push(handle);
+        }
+
+        {
+            let shared = Arc::clone(&cache.shared);
+            let write_queue = Arc::clone(&cache.write_queue);
+            let handle = thread::Builder::new()
+                .name("cachey-disk-w0".to_owned())
+                .spawn(move || writer_loop(&shared, &write_queue))?;
+            cache.workers.push(handle);
+        }
+
+        Ok(cache)
+    }
+
+    pub(crate) async fn read(
+        &self,
+        priority: Priority,
+        key: impl Into<Arc<CacheKey>>,
+        hash128: [u64; 2],
+    ) -> Option<CacheValue> {
+        let Some(loc) = self.shared.index.get(hash128) else {
+            self.shared.metrics.record_read(DiskReadOutcome::Miss);
+            return None;
+        };
+        let (reply, rx) = oneshot::channel();
+        let job = ReadJob {
+            key: key.into(),
+            hash128,
+            loc,
+            reply,
+        };
+        if !self.read_queue.try_push(priority, job) {
+            self.shared.metrics.record_read(DiskReadOutcome::Shed);
+            return None;
+        }
+        rx.await.ok().flatten()
+    }
+
+    pub(crate) fn enqueue_evicted(&self, key: CacheKey, hash128: [u64; 2], value: CacheValue) {
+        let reinserted = match self.shared.index.get(hash128) {
+            None => false,
+            Some(loc) => {
+                let region = &self.shared.regions[loc.region_id as usize];
+                if region.generation() == loc.generation {
+                    let origin_epoch = region.write_epoch.load(Ordering::Acquire);
+                    let current_epoch = self.shared.current_epoch.load(Ordering::Acquire);
+                    let oldest_live = self.shared.oldest_live_epoch.load(Ordering::Acquire);
+                    let live_span = current_epoch.saturating_sub(oldest_live);
+                    if live_span > 0 && origin_epoch <= oldest_live.saturating_add(live_span / 4) {
+                        true
+                    } else {
+                        self.shared
+                            .metrics
+                            .record_write(DiskWriteOutcome::SkippedResident);
+                        return;
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+
+        let queued_bytes = entry_encoded_len(&key, &value) as u64;
+        let item = WriteItem {
+            key,
+            hash128,
+            value,
+            reinserted,
+            queued_bytes,
+        };
+        if !self.write_queue.try_push(item) {
+            self.shared
+                .metrics
+                .record_write(DiskWriteOutcome::DroppedQueueFull);
+        }
+    }
+
+    pub(crate) fn stats(&self) -> DiskStats {
+        let entries = self.shared.index.entry_count();
+        DiskStats {
+            used_bytes: self.shared.used_bytes.load(Ordering::Relaxed),
+            capacity_bytes: self.shared.regions.len() as u64 * REGION_SIZE,
+            entries,
+            index_bytes: entries.saturating_mul(ESTIMATED_INDEX_BYTES_PER_ENTRY),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.write_queue.push_flush(tx);
+        let _ = rx.await;
+    }
+}
+
+impl Drop for DiskCache {
+    fn drop(&mut self) {
+        self.write_queue.close();
+        self.read_queue.close();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn default_disk_capacity(path: &Path) -> eyre::Result<u64> {
+    let stat = rustix::fs::statvfs(path)?;
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else if stat.f_bsize > 0 {
+        stat.f_bsize
+    } else {
+        4096
+    };
+    let avail_bytes = stat.f_bavail.saturating_mul(block_size);
+    Ok((avail_bytes / 5).saturating_mul(4))
+}
+
+fn open_ephemeral_file(dir: &Path, effective_capacity: u64) -> eyre::Result<(File, bool)> {
+    static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+
+    for attempt in 0..16u32 {
+        let seq = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let file_path: PathBuf = dir.join(format!("cachey-{pid}-{seq}-{attempt}.dat"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file_path)
+        {
+            Ok(file) => {
+                std::fs::remove_file(&file_path).map_err(|err| {
+                    eyre::Report::new(err).wrap_err(format!(
+                        "failed to unlink ephemeral disk cache file {}",
+                        file_path.display()
+                    ))
+                })?;
+                let direct_io = try_enable_direct_io(&file, &file_path);
+                preallocate_ephemeral_file(&file, dir, effective_capacity)?;
+                return Ok((file, direct_io));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(eyre::eyre!(
+        "failed to create unique ephemeral cache file in {}",
+        dir.display()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn try_enable_direct_io(file: &File, path: &Path) -> bool {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    if let Err(err) = fcntl_getfl(file).and_then(|flags| fcntl_setfl(file, flags | OFlags::DIRECT))
+    {
+        warn!(
+            ?path,
+            %err,
+            "O_DIRECT unsupported on disk cache filesystem, falling back to buffered disk I/O"
+        );
+        false
+    } else {
+        true
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_enable_direct_io(_file: &File, _path: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn preallocate_ephemeral_file(file: &File, dir: &Path, len: u64) -> eyre::Result<()> {
+    match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, len) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err == rustix::io::Errno::OPNOTSUPP
+                || err == rustix::io::Errno::NOSYS
+                || err == rustix::io::Errno::INVAL =>
+        {
+            warn!(
+                ?dir,
+                %err,
+                "fallocate unsupported on disk cache filesystem; using sparse allocation"
+            );
+            Ok(())
+        }
+        Err(err) => Err(eyre::eyre!(
+            "failed to preallocate {len} bytes for disk cache in {}: {err}",
+            dir.display()
+        )),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preallocate_ephemeral_file(_file: &File, _dir: &Path, _len: u64) -> eyre::Result<()> {
+    Ok(())
+}
+
+fn entry_encoded_len(key: &CacheKey, value: &CacheValue) -> usize {
+    ENTRY_HEADER_LEN + key.kind.len() + key.object.len() + value.replica.len() + value.data.len()
+}
+
+fn encode_entry(buf: &mut [u8], generation: u32, key: &CacheKey, value: &CacheValue) {
+    let kind = key.kind.as_bytes();
+    let object = key.object.as_bytes();
+    let replica = value.replica.as_bytes();
+    let data = value.data.as_ref();
+
+    buf[0..4].copy_from_slice(&DISK_MAGIC);
+    buf[4..8].copy_from_slice(&generation.to_be_bytes());
+    buf[16..18].copy_from_slice(&(kind.len() as u16).to_be_bytes());
+    buf[18..20].copy_from_slice(&(object.len() as u16).to_be_bytes());
+    buf[20..22].copy_from_slice(&(replica.len() as u16).to_be_bytes());
+    buf[22..24].copy_from_slice(&0u16.to_be_bytes());
+    buf[24..32].copy_from_slice(&key.range.start.to_be_bytes());
+    buf[32..40].copy_from_slice(&key.range.end.to_be_bytes());
+    buf[40..48].copy_from_slice(&value.object_size.to_be_bytes());
+    buf[48..52].copy_from_slice(&value.mtime.to_be_bytes());
+    buf[52..56].copy_from_slice(&value.cached_at.to_be_bytes());
+    buf[56..60].copy_from_slice(&(data.len() as u32).to_be_bytes());
+
+    let mut pos = ENTRY_HEADER_LEN;
+    buf[pos..pos + kind.len()].copy_from_slice(kind);
+    pos += kind.len();
+    buf[pos..pos + object.len()].copy_from_slice(object);
+    pos += object.len();
+    buf[pos..pos + replica.len()].copy_from_slice(replica);
+    pos += replica.len();
+    buf[pos..pos + data.len()].copy_from_slice(data);
+
+    let checksum = xxhash_rust::xxh3::xxh3_64(&buf[16..]);
+    buf[8..16].copy_from_slice(&checksum.to_be_bytes());
+}
+
+enum DecodeError {
+    Corrupt,
+    KeyMismatch,
+}
+
+fn decode_entry(
+    buf: AlignedBuf,
+    lead: usize,
+    entry_len: usize,
+    expected_gen: u32,
+    expected_key: &CacheKey,
+) -> Result<CacheValue, DecodeError> {
+    if entry_len < ENTRY_HEADER_LEN {
+        return Err(DecodeError::Corrupt);
+    }
+    let slice = buf.as_slice();
+    let raw = slice
+        .get(lead..lead + entry_len)
+        .ok_or(DecodeError::Corrupt)?;
+
+    if raw[0..4] != DISK_MAGIC {
+        return Err(DecodeError::Corrupt);
+    }
+    let generation = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+    if generation != expected_gen {
+        return Err(DecodeError::Corrupt);
+    }
+    let expected_checksum = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    let actual_checksum = xxhash_rust::xxh3::xxh3_64(&raw[16..]);
+    if actual_checksum != expected_checksum {
+        return Err(DecodeError::Corrupt);
+    }
+
+    let kind_len = usize::from(u16::from_be_bytes(raw[16..18].try_into().unwrap()));
+    let object_len = usize::from(u16::from_be_bytes(raw[18..20].try_into().unwrap()));
+    let replica_len = usize::from(u16::from_be_bytes(raw[20..22].try_into().unwrap()));
+    let range_start = u64::from_be_bytes(raw[24..32].try_into().unwrap());
+    let range_end = u64::from_be_bytes(raw[32..40].try_into().unwrap());
+    let object_size = u64::from_be_bytes(raw[40..48].try_into().unwrap());
+    let mtime = u32::from_be_bytes(raw[48..52].try_into().unwrap());
+    let cached_at = u32::from_be_bytes(raw[52..56].try_into().unwrap());
+    let data_len = u32::from_be_bytes(raw[56..60].try_into().unwrap()) as usize;
+
+    let total = ENTRY_HEADER_LEN
+        .checked_add(kind_len)
+        .and_then(|n| n.checked_add(object_len))
+        .and_then(|n| n.checked_add(replica_len))
+        .and_then(|n| n.checked_add(data_len))
+        .ok_or(DecodeError::Corrupt)?;
+    if total != entry_len
+        || object_size > MAX_OBJECT_SIZE
+        || data_len > PAGE_SIZE as usize
+        || kind_len == 0
+        || kind_len > ObjectKind::MAX_LEN
+        || object_len == 0
+        || object_len > ObjectKey::MAX_LEN
+        || replica_len == 0
+        || replica_len > ReplicaName::MAX_LEN
+    {
+        return Err(DecodeError::Corrupt);
+    }
+
+    let kind_start = ENTRY_HEADER_LEN;
+    let object_start = kind_start + kind_len;
+    let replica_start = object_start + object_len;
+    let data_start_in_entry = replica_start + replica_len;
+
+    if range_start != expected_key.range.start
+        || range_end != expected_key.range.end
+        || &raw[kind_start..object_start] != expected_key.kind.as_bytes()
+        || &raw[object_start..replica_start] != expected_key.object.as_bytes()
+    {
+        return Err(DecodeError::KeyMismatch);
+    }
+
+    let replica_str = std::str::from_utf8(&raw[replica_start..data_start_in_entry])
+        .map_err(|_| DecodeError::Corrupt)?;
+    let replica =
+        ReplicaName::new(CompactString::new(replica_str)).map_err(|_| DecodeError::Corrupt)?;
+
+    let data_start = lead + data_start_in_entry;
+    let data_end = data_start + data_len;
+    let data = if data_len == 0 {
+        Bytes::new()
+    } else if data_len <= SMALL_READ_COPY_LIMIT && buf.len.saturating_sub(data_len) > data_len / 4 {
+        Bytes::copy_from_slice(&buf.as_slice()[data_start..data_end])
+    } else {
+        Bytes::from_owner(buf).slice(data_start..data_end)
+    };
+
+    Ok(CacheValue {
+        replica,
+        mtime,
+        data,
+        object_size,
+        cached_at,
+    })
+}
+
+fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
+    while let Some(job) = queue.pop_blocking() {
+        let ReadJob {
+            key,
+            hash128,
+            loc,
+            reply,
+        } = job;
+        if reply.is_closed() {
+            continue;
+        }
+
+        let region = &shared.regions[loc.region_id as usize];
+        let Some(pin) = region.try_pin(loc.generation) else {
+            shared.metrics.record_read(DiskReadOutcome::Stale);
+            let _ = reply.send(None);
+            continue;
+        };
+
+        let file_offset = u64::from(loc.region_id) * REGION_SIZE + u64::from(loc.offset);
+        let aligned_start = file_offset & !(IO_ALIGN as u64 - 1);
+        let lead = (file_offset - aligned_start) as usize;
+        let aligned_len = (lead + loc.len as usize).next_multiple_of(IO_ALIGN);
+
+        let started = Instant::now();
+        let read_res =
+            UninitAlignedBuf::new(aligned_len).read_exact_at(&shared.file, aligned_start);
+        let elapsed = started.elapsed();
+
+        drop(pin);
+
+        match read_res {
+            Ok(buf) => {
+                shared
+                    .metrics
+                    .record_io("read", aligned_len as u64, elapsed);
+                match decode_entry(buf, lead, loc.len as usize, loc.generation, &key) {
+                    Ok(value) => {
+                        shared.metrics.record_read(DiskReadOutcome::Hit);
+                        let _ = reply.send(Some(value));
+                    }
+                    Err(DecodeError::KeyMismatch) => {
+                        shared.metrics.record_read(DiskReadOutcome::Miss);
+                        let _ = reply.send(None);
+                    }
+                    Err(DecodeError::Corrupt) => {
+                        shared
+                            .index
+                            .remove_if_matches(hash128, loc.region_id, loc.generation);
+                        warn!(
+                            region = loc.region_id,
+                            offset = loc.offset,
+                            len = loc.len,
+                            "corrupt disk cache entry; treating as miss"
+                        );
+                        shared.metrics.record_read(DiskReadOutcome::Corrupt);
+                        let _ = reply.send(None);
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    region = loc.region_id,
+                    offset = loc.offset,
+                    len = loc.len,
+                    "disk cache read failed; treating as miss"
+                );
+                shared.metrics.record_read(DiskReadOutcome::Error);
+                let _ = reply.send(None);
+            }
+        }
+    }
+}
+
+struct StagedEntry {
+    hash128: [u64; 2],
+    offset_in_buf: u32,
+    len: u32,
+    reinserted: bool,
+}
+
+struct WriterState<'a> {
+    shared: &'a DiskShared,
+    staging: AlignedBuf,
+    buf_len: usize,
+    staged: Vec<StagedEntry>,
+    active_region: u32,
+    active_gen: u32,
+    region_offset: u32,
+    allocated_regions: usize,
+    filled_ring: VecDeque<u32>,
+    free_regions: VecDeque<u32>,
+    region_hashes: Vec<Vec<[u64; 2]>>,
+    region_bytes: Vec<u64>,
+}
+
+impl<'a> WriterState<'a> {
+    fn new(shared: &'a DiskShared) -> Self {
+        let total = shared.regions.len();
+        Self {
+            shared,
+            staging: AlignedBuf::new_zeroed(WRITE_BUF_BYTES),
+            buf_len: 0,
+            staged: Vec::new(),
+            active_region: 0,
+            active_gen: shared.regions[0].generation(),
+            region_offset: 0,
+            allocated_regions: 1,
+            filled_ring: VecDeque::with_capacity(total),
+            free_regions: VecDeque::new(),
+            region_hashes: (0..total).map(|_| Vec::new()).collect(),
+            region_bytes: vec![0; total],
+        }
+    }
+
+    fn update_oldest_live_epoch(&self) {
+        let oldest_region = self
+            .filled_ring
+            .front()
+            .copied()
+            .unwrap_or(self.active_region);
+        let epoch = self.shared.regions[oldest_region as usize]
+            .write_epoch
+            .load(Ordering::Acquire);
+        self.shared
+            .oldest_live_epoch
+            .store(epoch, Ordering::Release);
+    }
+
+    fn reclaim_oldest(&mut self, reason: DiskReclaimReason) -> Option<u32> {
+        let oldest = self.filled_ring.pop_front()?;
+        let region_idx = oldest as usize;
+        let region = &self.shared.regions[region_idx];
+
+        let old_gen = region.begin_reclaim_and_wait();
+        for hash128 in std::mem::take(&mut self.region_hashes[region_idx]) {
+            self.shared
+                .index
+                .remove_if_matches(hash128, oldest, old_gen);
+        }
+        let freed = std::mem::take(&mut self.region_bytes[region_idx]);
+        if freed > 0 {
+            self.shared.used_bytes.fetch_sub(freed, Ordering::Relaxed);
+        }
+        let next_epoch = self.shared.current_epoch.load(Ordering::Acquire);
+        region.finish_reclaim(old_gen, next_epoch);
+        self.shared.metrics.record_reclaim(reason);
+        self.update_oldest_live_epoch();
+        Some(oldest)
+    }
+
+    fn enforce_index_cap(&mut self, incoming: u64) {
+        while self.shared.index.entry_count() + incoming > self.shared.max_entries {
+            let Some(reclaimed) = self.reclaim_oldest(DiskReclaimReason::IndexLimit) else {
+                break;
+            };
+            self.free_regions.push_back(reclaimed);
+        }
+    }
+
+    fn advance_region(&mut self) {
+        self.filled_ring.push_back(self.active_region);
+
+        let total_regions = self.shared.regions.len();
+        let next_region = if let Some(region_id) = self.free_regions.pop_front() {
+            region_id
+        } else if self.allocated_regions < total_regions {
+            let id = self.allocated_regions as u32;
+            self.allocated_regions += 1;
+            id
+        } else {
+            self.reclaim_oldest(DiskReclaimReason::Capacity)
+                .expect("ring always retains at least one region")
+        };
+
+        let next_epoch = self.shared.current_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let region = &self.shared.regions[next_region as usize];
+        region.write_epoch.store(next_epoch, Ordering::Release);
+        self.active_region = next_region;
+        self.active_gen = region.generation();
+        self.region_offset = 0;
+        self.update_oldest_live_epoch();
+    }
+
+    fn flush_staging(&mut self) {
+        if self.buf_len == 0 {
+            return;
+        }
+        let aligned_len = self.buf_len.next_multiple_of(IO_ALIGN);
+        // Zero tail padding so prior staging contents are never leaked on disk.
+        self.staging.as_mut_slice()[self.buf_len..aligned_len].fill(0);
+
+        let file_offset =
+            u64::from(self.active_region) * REGION_SIZE + u64::from(self.region_offset);
+        let started = Instant::now();
+        let write_res = self
+            .shared
+            .file
+            .write_all_at(&self.staging.as_slice()[..aligned_len], file_offset);
+        let elapsed = started.elapsed();
+
+        match write_res {
+            Ok(()) => {
+                self.shared
+                    .metrics
+                    .record_io("write", aligned_len as u64, elapsed);
+                let region_idx = self.active_region as usize;
+                self.region_bytes[region_idx] += aligned_len as u64;
+                self.shared
+                    .used_bytes
+                    .fetch_add(aligned_len as u64, Ordering::Relaxed);
+
+                self.enforce_index_cap(self.staged.len() as u64);
+
+                let base_offset = self.region_offset;
+                for entry in self.staged.drain(..) {
+                    let loc = SlotLocation {
+                        region_id: self.active_region,
+                        generation: self.active_gen,
+                        offset: base_offset + entry.offset_in_buf,
+                        len: entry.len,
+                    };
+                    self.shared.index.insert(entry.hash128, loc);
+                    self.region_hashes[region_idx].push(entry.hash128);
+                    self.shared.metrics.record_write(if entry.reinserted {
+                        DiskWriteOutcome::Reinserted
+                    } else {
+                        DiskWriteOutcome::Written
+                    });
+                }
+                self.region_offset += aligned_len as u32;
+                self.buf_len = 0;
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    region = self.active_region,
+                    offset = self.region_offset,
+                    len = aligned_len,
+                    "disk cache write failed; dropping batch"
+                );
+                for _ in self.staged.drain(..) {
+                    self.shared.metrics.record_write(DiskWriteOutcome::Error);
+                }
+                self.buf_len = 0;
+            }
+        }
+    }
+
+    fn stage_item(&mut self, item: &WriteItem) {
+        let entry_len = entry_encoded_len(&item.key, &item.value);
+        if entry_len > WRITE_BUF_BYTES {
+            debug!(entry_len, "entry exceeds write buffer; skipping disk write");
+            self.shared.metrics.record_write(DiskWriteOutcome::Error);
+            return;
+        }
+
+        let max_entries_per_region = (self.shared.max_entries / 2).max(1);
+        let active_entries =
+            self.region_hashes[self.active_region as usize].len() + self.staged.len();
+        let need_flush_for_entries =
+            self.buf_len > 0 && active_entries as u64 >= max_entries_per_region;
+
+        let need_flush_for_buf = self.buf_len > 0 && self.buf_len + entry_len > WRITE_BUF_BYTES;
+        let projected_region_end = u64::from(self.region_offset)
+            + (self.buf_len + entry_len).next_multiple_of(IO_ALIGN) as u64;
+        let need_flush_for_region = self.buf_len > 0 && projected_region_end > REGION_SIZE;
+
+        if need_flush_for_buf || need_flush_for_region || need_flush_for_entries {
+            self.flush_staging();
+        }
+
+        let single_end =
+            u64::from(self.region_offset) + entry_len.next_multiple_of(IO_ALIGN) as u64;
+        let region_entry_full =
+            self.region_hashes[self.active_region as usize].len() as u64 >= max_entries_per_region;
+        if single_end > REGION_SIZE || region_entry_full {
+            self.advance_region();
+        }
+
+        let offset_in_buf = self.buf_len;
+        let slice = &mut self.staging.as_mut_slice()[offset_in_buf..offset_in_buf + entry_len];
+        encode_entry(slice, self.active_gen, &item.key, &item.value);
+        self.staged.push(StagedEntry {
+            hash128: item.hash128,
+            offset_in_buf: offset_in_buf as u32,
+            len: entry_len as u32,
+            reinserted: item.reinserted,
+        });
+        self.buf_len += entry_len;
+    }
+}
+
+fn writer_loop(shared: &DiskShared, queue: &WriteQueue) {
+    let mut state = WriterState::new(shared);
+
+    while let Some(first) = queue.pop_blocking() {
+        let mut current = Some(first);
+        while let Some(cmd) = current.take() {
+            match cmd {
+                WriteCommand::Entry(item) => state.stage_item(&item),
+                #[cfg(test)]
+                WriteCommand::Flush(tx) => {
+                    state.flush_staging();
+                    let _ = tx.send(());
+                }
+            }
+            current = queue.try_pop();
+        }
+
+        state.flush_staging();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        os::unix::fs::FileExt,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
+
+    use bytes::Bytes;
+    use bytesize::ByteSize;
+    use proptest::{arbitrary::any, collection, prop_assert, prop_assert_eq, proptest};
+    use rstest::rstest;
+
+    use super::{
+        AlignedBuf, DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver,
+        DiskReadOutcome, DiskReclaimReason, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY,
+        IO_ALIGN, MIN_INDEX_ENTRIES, REGION_SIZE, ReadJob, ReadQueue, RegionState, SlotLocation,
+        decode_entry, encode_entry, entry_encoded_len, resolve_max_index_entries,
+    };
+    use crate::{
+        cache::{CacheKey, CacheValue, DiskCacheConfig, hash_key_128, memory::IdentityBuildHasher},
+        service::PAGE_SIZE,
+        types::{ObjectKey, ObjectKind, Priority, ReplicaName},
+    };
+
+    #[derive(Default)]
+    struct TestObserver {
+        write_ops: AtomicU64,
+        written: AtomicU64,
+        skipped_resident: AtomicU64,
+        reinserted: AtomicU64,
+        hits: AtomicU64,
+        misses: AtomicU64,
+        corrupt: AtomicU64,
+        reclaims_capacity: AtomicU64,
+        reclaims_index: AtomicU64,
+    }
+
+    impl DiskMetricsObserver for TestObserver {
+        fn record_io(&self, op: &'static str, _bytes: u64, _duration: Duration) {
+            if op == "write" {
+                self.write_ops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn record_write(&self, outcome: DiskWriteOutcome) {
+            match outcome {
+                DiskWriteOutcome::Written => {
+                    self.written.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskWriteOutcome::SkippedResident => {
+                    self.skipped_resident.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskWriteOutcome::Reinserted => {
+                    self.reinserted.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskWriteOutcome::DroppedQueueFull | DiskWriteOutcome::Error => {}
+            }
+        }
+
+        fn record_read(&self, outcome: DiskReadOutcome) {
+            match outcome {
+                DiskReadOutcome::Hit => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskReadOutcome::Miss => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskReadOutcome::Corrupt => {
+                    self.corrupt.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskReadOutcome::Stale | DiskReadOutcome::Shed | DiskReadOutcome::Error => {}
+            }
+        }
+
+        fn record_reclaim(&self, reason: DiskReclaimReason) {
+            match reason {
+                DiskReclaimReason::Capacity => {
+                    self.reclaims_capacity.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskReclaimReason::IndexLimit => {
+                    self.reclaims_index.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn make_entry(id: u64, data_len: usize) -> (CacheKey, CacheValue) {
+        let key = CacheKey {
+            kind: ObjectKind::new("segments").unwrap(),
+            object: ObjectKey::new(format!("obj-{id}")).unwrap(),
+            range: 0..data_len.max(1) as u64,
+        };
+        let value = CacheValue {
+            replica: ReplicaName::new("bucket-a").unwrap(),
+            mtime: 1_700_000_000,
+            data: Bytes::from(vec![(id & 0xFF) as u8; data_len]),
+            object_size: data_len as u64,
+            cached_at: 1_700_000_123,
+        };
+        (key, value)
+    }
+
+    #[tokio::test]
+    async fn full_pages_fit_four_per_region_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let disk = DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.path().to_owned(),
+                capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                index_memory: None,
+            },
+            256 * 1024 * 1024,
+            false,
+            obs.clone(),
+        )
+        .unwrap();
+
+        // File is unlinked on open, leaving the directory empty.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let pages: Vec<_> = (0..4u64)
+            .map(|id| {
+                let key = CacheKey {
+                    kind: ObjectKind::new("k".repeat(64)).unwrap(),
+                    object: ObjectKey::new("o".repeat(1024)).unwrap(),
+                    range: id * PAGE_SIZE..(id + 1) * PAGE_SIZE,
+                };
+                let value = CacheValue {
+                    replica: ReplicaName::new("r".repeat(64)).unwrap(),
+                    mtime: 1_700_000_000,
+                    data: Bytes::from(vec![id as u8; PAGE_SIZE as usize]),
+                    object_size: 4 * PAGE_SIZE,
+                    cached_at: 1_700_000_000,
+                };
+                (key, value)
+            })
+            .collect();
+
+        for (key, value) in &pages {
+            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone());
+        }
+        disk.flush().await;
+
+        assert_eq!(obs.written.load(Ordering::Relaxed), 4);
+        assert_eq!(obs.reclaims_capacity.load(Ordering::Relaxed), 0);
+        assert!(disk.stats().used_bytes <= REGION_SIZE);
+
+        for (key, expected) in &pages {
+            let actual = disk
+                .read(Priority::Normal, key.clone(), hash_key_128(key))
+                .await
+                .expect("disk hit for full page");
+            assert_eq!(&actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn packed_small_entries_batch_tightly_and_second_chance_skips_fresh_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let disk = DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.path().to_owned(),
+                capacity: Some(ByteSize::b(4 * REGION_SIZE)),
+                index_memory: None,
+            },
+            256 * 1024 * 1024,
+            false,
+            obs.clone(),
+        )
+        .unwrap();
+
+        let entries: Vec<_> = (0..200u64)
+            .map(|i| make_entry(i, 4096 + (i as usize % 512)))
+            .collect();
+        for (key, value) in &entries {
+            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone());
+        }
+        disk.flush().await;
+
+        assert_eq!(disk.stats().entries, 200);
+        // Packed back-to-back, 200 x ~4.4 KiB uses ~900 KiB (< 1.1 MiB; per-entry 8 KiB padding
+        // would exceed 1.6 MiB) and batches into far fewer than 200 write syscalls.
+        assert!(
+            disk.stats().used_bytes < 1_100_000,
+            "used={}",
+            disk.stats().used_bytes
+        );
+        assert!(obs.write_ops.load(Ordering::Relaxed) < 100);
+
+        let val = disk
+            .read(
+                Priority::Normal,
+                entries[0].0.clone(),
+                hash_key_128(&entries[0].0),
+            )
+            .await
+            .expect("hit");
+        assert_eq!(val, entries[0].1);
+
+        // Re-evicting a fresh resident entry skips writing a duplicate.
+        disk.enqueue_evicted(entries[0].0.clone(), hash_key_128(&entries[0].0), val);
+        disk.flush().await;
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.reinserted.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn ring_wraparound_reclaims_oldest_and_reinserts_entries_in_oldest_quarter() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        // 4 regions total: oldest quarter is age >= 3 regions once full.
+        let disk = DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.path().to_owned(),
+                capacity: Some(ByteSize::b(4 * REGION_SIZE)),
+                index_memory: None,
+            },
+            256 * 1024 * 1024,
+            false,
+            obs.clone(),
+        )
+        .unwrap();
+
+        // Region 0 (epoch 1): 4 full pages -> fills region 0.
+        let (hot_key, hot_val) = make_entry(0, PAGE_SIZE as usize);
+        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        for i in 1..4u64 {
+            let (k, v) = make_entry(i, PAGE_SIZE as usize);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+        }
+        disk.flush().await;
+
+        assert_eq!(
+            disk.read(Priority::Normal, hot_key.clone(), hash_key_128(&hot_key))
+                .await
+                .expect("hot key readable in region 0"),
+            hot_val
+        );
+
+        // Fill regions 1, 2, and start region 3 (epochs 2, 3, 4) -> region 0 is in oldest 25%.
+        for i in 4..13u64 {
+            let (k, v) = make_entry(i, PAGE_SIZE as usize);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            if i % 4 == 3 {
+                disk.flush().await;
+            }
+        }
+        disk.flush().await;
+
+        // Re-evicting hot_key sees it in the oldest 25% of the live ring and reinserts it!
+        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        disk.flush().await;
+        assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
+
+        // Push another full region to force reclamation of region 0.
+        for i in 13..18u64 {
+            let (k, v) = make_entry(i, PAGE_SIZE as usize);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            if i == 15 {
+                disk.flush().await;
+            }
+        }
+        disk.flush().await;
+        assert!(obs.reclaims_capacity.load(Ordering::Relaxed) >= 1);
+
+        // Region 0's non-reinserted entry (id=1) is reclaimed, while reinserted hot_key survives!
+        let (evicted_key, _) = make_entry(1, PAGE_SIZE as usize);
+        assert!(
+            disk.read(
+                Priority::Normal,
+                evicted_key.clone(),
+                hash_key_128(&evicted_key)
+            )
+            .await
+            .is_none()
+        );
+        let survived = disk
+            .read(Priority::Normal, hot_key.clone(), hash_key_128(&hot_key))
+            .await
+            .expect("reinserted hot key survived region 0 reclaim");
+        assert_eq!(survived, hot_val);
+    }
+
+    #[tokio::test]
+    async fn index_cap_reclaims_oldest_region_and_supports_second_chance_reinsertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        // max_entries = 40 -> max_entries_per_region = 20 across a 4-region ring.
+        let disk = DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.path().to_owned(),
+                capacity: Some(ByteSize::b(4 * REGION_SIZE)),
+                index_memory: Some(ByteSize::b(40 * ESTIMATED_INDEX_BYTES_PER_ENTRY)),
+            },
+            256 * 1024 * 1024,
+            false,
+            obs.clone(),
+        )
+        .unwrap();
+
+        // Fill region 0 (20 entries, epoch 1) and half of region 1 (10 entries, epoch 2).
+        for i in 0..30u64 {
+            let (k, v) = make_entry(i, 512);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+        }
+        disk.flush().await;
+        assert_eq!(obs.reclaims_index.load(Ordering::Relaxed), 0);
+
+        // Under index pressure the live ring spans only 2 epochs: region 0 is in the oldest 25%
+        // of the live span (reinserted), while region 1 is fresh (skipped).
+        let (hot_key, hot_val) = make_entry(0, 512);
+        disk.enqueue_evicted(hot_key.clone(), hash_key_128(&hot_key), hot_val.clone());
+        let (fresh_key, fresh_val) = make_entry(25, 512);
+        disk.enqueue_evicted(fresh_key.clone(), hash_key_128(&fresh_key), fresh_val);
+        disk.flush().await;
+        assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
+
+        // Push 20 more entries: 9 finish region 1 (where hot_key was reinserted), then region 2
+        // triggers IndexLimit reclaim of region 0 without yet reclaiming region 1.
+        for i in 30..50u64 {
+            let (k, v) = make_entry(i, 512);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+        }
+        disk.flush().await;
+
+        assert_eq!(obs.reclaims_index.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.reclaims_capacity.load(Ordering::Relaxed), 0);
+        assert!(disk.stats().entries <= 40);
+
+        // Non-reinserted region-0 entry is gone; reinserted hot_key and recent entries survive.
+        let (evicted_k, _) = make_entry(1, 512);
+        assert!(
+            disk.read(
+                Priority::Normal,
+                evicted_k.clone(),
+                hash_key_128(&evicted_k)
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(
+            disk.read(Priority::Normal, hot_key.clone(), hash_key_128(&hot_key))
+                .await
+                .expect("reinserted entry survives IndexLimit reclaim"),
+            hot_val
+        );
+        let (recent_k, recent_v) = make_entry(49, 512);
+        assert_eq!(
+            disk.read(Priority::Normal, recent_k.clone(), hash_key_128(&recent_k))
+                .await
+                .expect("recent entry remains readable"),
+            recent_v
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_reads_and_ring_wraparound_never_corrupt() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let disk = Arc::new(
+            DiskCache::open(
+                &DiskCacheConfig {
+                    path: dir.path().to_owned(),
+                    capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                    index_memory: None,
+                },
+                256 * 1024 * 1024,
+                true,
+                obs.clone(),
+            )
+            .unwrap(),
+        );
+
+        // Seed initial entries so concurrent readers observe real hits from the start.
+        for id in 0..8u64 {
+            let (k, v) = make_entry(id, 4 * 1024 * 1024);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+        }
+        disk.flush().await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let post_reclaim_hits = Arc::new(AtomicU64::new(0));
+        let reader_tasks: Vec<_> = (0..4u64)
+            .map(|worker| {
+                let disk = Arc::clone(&disk);
+                let obs = Arc::clone(&obs);
+                let stop = Arc::clone(&stop);
+                let post_reclaim_hits = Arc::clone(&post_reclaim_hits);
+                tokio::spawn(async move {
+                    let priority = if worker % 2 == 0 {
+                        Priority::High
+                    } else {
+                        Priority::Normal
+                    };
+                    let mut round = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        let id = (round * 4 + worker) % 64;
+                        round += 1;
+                        let (k, expected) = make_entry(id, 4 * 1024 * 1024);
+                        if let Some(actual) = disk.read(priority, k.clone(), hash_key_128(&k)).await
+                        {
+                            assert_eq!(actual, expected);
+                            if obs.reclaims_capacity.load(Ordering::Relaxed) >= 1 {
+                                post_reclaim_hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        // Write 64 distinct 4 MiB entries (~256 MiB) to wrap the 3-region (~192 MiB) ring while
+        // readers run continuously across reclamation.
+        for id in 8..64u64 {
+            let (k, v) = make_entry(id, 4 * 1024 * 1024);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v);
+            if id % 8 == 7 {
+                disk.flush().await;
+            }
+        }
+        disk.flush().await;
+
+        while post_reclaim_hits.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        stop.store(true, Ordering::Release);
+
+        for task in reader_tasks {
+            task.await.unwrap();
+        }
+        assert!(obs.hits.load(Ordering::Relaxed) > 0);
+        assert!(post_reclaim_hits.load(Ordering::Relaxed) > 0);
+        assert_eq!(obs.corrupt.load(Ordering::Relaxed), 0);
+        assert!(obs.reclaims_capacity.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn region_reclaim_waits_for_active_pin_and_bumps_generation() {
+        use std::sync::{Barrier, atomic::AtomicBool};
+
+        let region = Arc::new(RegionState::new());
+        let pin = region.try_pin(1).expect("initial pin");
+        let reclaim_started = Arc::new(Barrier::new(2));
+        let reclaim_done = Arc::new(AtomicBool::new(false));
+
+        let reclaimer = std::thread::spawn({
+            let region = Arc::clone(&region);
+            let reclaim_started = Arc::clone(&reclaim_started);
+            let reclaim_done = Arc::clone(&reclaim_done);
+            move || {
+                reclaim_started.wait();
+                let old_gen = region.begin_reclaim_and_wait();
+                reclaim_done.store(true, Ordering::Release);
+                region.finish_reclaim(old_gen, 2)
+            }
+        });
+
+        reclaim_started.wait();
+        // Wait until RECLAIMING_BIT is observed via try_pin returning None.
+        while region.try_pin(1).is_some() {
+            std::thread::yield_now();
+        }
+        assert!(
+            !reclaim_done.load(Ordering::Acquire),
+            "reclaim must wait while pin is held"
+        );
+        drop(pin);
+
+        let next_gen = reclaimer.join().unwrap();
+        assert!(reclaim_done.load(Ordering::Acquire));
+        assert_eq!(next_gen, 2);
+        assert!(region.try_pin(1).is_none());
+        assert!(region.try_pin(2).is_some());
+    }
+
+    #[test]
+    fn disk_index_shards_independently_of_hashmap_probe_hash() {
+        use std::hash::BuildHasher;
+
+        let builder = IdentityBuildHasher::default();
+        // Fixed hash128[0] with varying hash128[1] spreads across all 64 shards while keeping
+        // full 64-bit entropy in the per-shard HashMap hash.
+        let mut shards = std::collections::HashSet::new();
+        for hi in 0..64u64 {
+            let h = [0xDEAD_BEEF_CAFE_BABEu64, hi];
+            shards.insert(DiskIndex::shard_idx(h));
+            assert_eq!(builder.hash_one(DiskKey(h)), h[0]);
+        }
+        assert_eq!(shards.len(), 64);
+    }
+
+    #[rstest]
+    #[case::small_padded_detaches(256, false)]
+    #[case::tight_4k_zero_copy(3800, true)]
+    #[case::large_zero_copy(128 * 1024, true)]
+    fn decode_entry_detach_and_zero_copy(
+        #[case] payload_len: usize,
+        #[case] expect_zero_copy: bool,
+    ) {
+        let (key, val) = make_entry(1, payload_len);
+        let len = entry_encoded_len(&key, &val);
+        let aligned = len.next_multiple_of(IO_ALIGN);
+        let mut buf = AlignedBuf::new_zeroed(aligned);
+        encode_entry(&mut buf.as_mut_slice()[..len], 1, &key, &val);
+
+        let expected_in_buf_addr = buf.as_slice().as_ptr() as usize + (len - payload_len);
+        let decoded = decode_entry(buf, 0, len, 1, &key).ok().expect("decode");
+        assert_eq!(decoded, val);
+        assert_eq!(
+            decoded.data.as_ptr() as usize == expected_in_buf_addr,
+            expect_zero_copy,
+            "payload_len={payload_len}"
+        );
+    }
+
+    #[rstest]
+    #[case::small_ram_hits_floor(64 * 1024 * 1024, None, Some(MIN_INDEX_ENTRIES))]
+    #[case::large_ram_uses_four_percent(
+        8 * 1024 * 1024 * 1024,
+        None,
+        Some(((8 * 1024 * 1024 * 1024u64 * 4) / 100) / ESTIMATED_INDEX_BYTES_PER_ENTRY)
+    )]
+    #[case::explicit_single_entry(
+        8 * 1024 * 1024 * 1024,
+        Some(ESTIMATED_INDEX_BYTES_PER_ENTRY),
+        Some(1)
+    )]
+    #[case::explicit_override(
+        8 * 1024 * 1024 * 1024,
+        Some(1000 * ESTIMATED_INDEX_BYTES_PER_ENTRY),
+        Some(1000)
+    )]
+    #[case::explicit_zero_rejected(8 * 1024 * 1024 * 1024, Some(0), None)]
+    #[case::explicit_below_one_entry_rejected(
+        8 * 1024 * 1024 * 1024,
+        Some(ESTIMATED_INDEX_BYTES_PER_ENTRY - 1),
+        None
+    )]
+    fn resolve_max_index_entries_cases(
+        #[case] memory_size: u64,
+        #[case] index_memory: Option<u64>,
+        #[case] expected: Option<u64>,
+    ) {
+        let res = resolve_max_index_entries(memory_size, index_memory);
+        match expected {
+            Some(entries) => assert_eq!(res.unwrap(), entries),
+            None => assert!(
+                res.unwrap_err()
+                    .to_string()
+                    .contains("at least one index entry")
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_entry_is_evicted_from_index_and_repaired_on_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let disk = DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.path().to_owned(),
+                capacity: Some(ByteSize::b(3 * REGION_SIZE)),
+                index_memory: None,
+            },
+            256 * 1024 * 1024,
+            false,
+            obs.clone(),
+        )
+        .unwrap();
+
+        let (key, val) = make_entry(7, 8192);
+        let hash128 = hash_key_128(&key);
+        disk.enqueue_evicted(key.clone(), hash128, val.clone());
+        disk.flush().await;
+        assert_eq!(
+            disk.read(Priority::Normal, key.clone(), hash128)
+                .await
+                .expect("initial hit"),
+            val
+        );
+
+        let mut corrupt_byte = [0u8; 1];
+        disk.shared
+            .file
+            .read_exact_at(&mut corrupt_byte, 128)
+            .unwrap();
+        corrupt_byte[0] ^= 0xFF;
+        disk.shared.file.write_all_at(&corrupt_byte, 128).unwrap();
+        assert!(
+            disk.read(Priority::Normal, key.clone(), hash128)
+                .await
+                .is_none()
+        );
+        assert_eq!(obs.corrupt.load(Ordering::Relaxed), 1);
+
+        disk.enqueue_evicted(key.clone(), hash128, val.clone());
+        disk.flush().await;
+        assert_eq!(
+            disk.read(Priority::Normal, key.clone(), hash128)
+                .await
+                .expect("repaired entry readable after corrupt eviction"),
+            val
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn prop_read_queue_prioritizes_high_and_enforces_reserve(
+            max_len in 1usize..=16,
+            reserve_high in 0usize..=8,
+            ops in collection::vec(0u8..3, 1..200),
+        ) {
+            let queue = ReadQueue::new(max_len, reserve_high);
+            let normal_max = max_len.saturating_sub(reserve_high).max(1);
+            let mut model_high = VecDeque::new();
+            let mut model_normal = VecDeque::new();
+            let mut next_id = 0u64;
+
+            let make_job = |id: u64| {
+                let (key, _) = make_entry(id, 64);
+                let hash128 = hash_key_128(&key);
+                let (reply, _rx) = tokio::sync::oneshot::channel();
+                ReadJob {
+                    key: Arc::new(key),
+                    hash128,
+                    loc: SlotLocation {
+                        region_id: 0,
+                        generation: 1,
+                        offset: 0,
+                        len: 64,
+                    },
+                    reply,
+                }
+            };
+
+            for op in ops {
+                match op {
+                    0 => {
+                        next_id += 1;
+                        let expected_ok = model_high.len() + model_normal.len() < max_len
+                            && model_normal.len() < normal_max;
+                        prop_assert_eq!(
+                            queue.try_push(Priority::Normal, make_job(next_id)),
+                            expected_ok
+                        );
+                        if expected_ok {
+                            model_normal.push_back(next_id);
+                        }
+                    }
+                    1 => {
+                        next_id += 1;
+                        let expected_ok = model_high.len() + model_normal.len() < max_len;
+                        prop_assert_eq!(
+                            queue.try_push(Priority::High, make_job(next_id)),
+                            expected_ok
+                        );
+                        if expected_ok {
+                            model_high.push_back(next_id);
+                        }
+                    }
+                    _ => {
+                        if let Some(expected_id) =
+                            model_high.pop_front().or_else(|| model_normal.pop_front())
+                        {
+                            let popped = queue.pop_blocking().unwrap();
+                            prop_assert_eq!(&*popped.key.object, format!("obj-{expected_id}"));
+                        }
+                    }
+                }
+            }
+
+            while let Some(expected_id) =
+                model_high.pop_front().or_else(|| model_normal.pop_front())
+            {
+                let popped = queue.pop_blocking().unwrap();
+                prop_assert_eq!(&*popped.key.object, format!("obj-{expected_id}"));
+            }
+        }
+
+        #[test]
+        fn prop_disk_entry_roundtrip_and_integrity(
+            kind in "[a-z0-9.-]{1,64}",
+            object in "[a-zA-Z0-9/_.-]{1,1024}",
+            replica in "[a-z0-9.-]{1,64}",
+            start in any::<u64>(),
+            end in any::<u64>(),
+            object_size in 0u64..=crate::service::MAX_OBJECT_SIZE,
+            mtime in any::<u32>(),
+            cached_at in any::<u32>(),
+            data in collection::vec(any::<u8>(), 0..5000),
+            lead in 0usize..4096,
+            generation in 1u32..=u32::MAX,
+            corrupt_pos in any::<usize>(),
+            corrupt_bit in 0u8..8,
+        ) {
+            let key = CacheKey {
+                kind: ObjectKind::new(kind).unwrap(),
+                object: ObjectKey::new(object).unwrap(),
+                range: start..end,
+            };
+            let value = CacheValue {
+                replica: ReplicaName::new(replica).unwrap(),
+                mtime,
+                data: Bytes::from(data),
+                object_size,
+                cached_at,
+            };
+            let entry_len = entry_encoded_len(&key, &value);
+            let aligned_len = (lead + entry_len).next_multiple_of(IO_ALIGN);
+            let mut buf = AlignedBuf::new_zeroed(aligned_len);
+            encode_entry(&mut buf.as_mut_slice()[lead..lead + entry_len], generation, &key, &value);
+
+            let mut mismatch_buf = AlignedBuf::new_zeroed(aligned_len);
+            mismatch_buf.as_mut_slice().copy_from_slice(buf.as_slice());
+            let mut wrong_key = key.clone();
+            wrong_key.range.end = end.wrapping_add(1);
+            prop_assert!(matches!(
+                decode_entry(mismatch_buf, lead, entry_len, generation, &wrong_key),
+                Err(DecodeError::KeyMismatch)
+            ));
+
+            let mut corrupt_buf = AlignedBuf::new_zeroed(aligned_len);
+            corrupt_buf.as_mut_slice().copy_from_slice(buf.as_slice());
+            corrupt_buf.as_mut_slice()[lead + (corrupt_pos % entry_len)] ^= 1u8 << corrupt_bit;
+            prop_assert!(matches!(
+                decode_entry(corrupt_buf, lead, entry_len, generation, &key),
+                Err(DecodeError::Corrupt)
+            ));
+
+            let decoded = decode_entry(buf, lead, entry_len, generation, &key)
+                .ok()
+                .expect("roundtrip decode");
+            prop_assert_eq!(decoded, value);
+        }
+    }
+}

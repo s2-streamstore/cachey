@@ -105,7 +105,8 @@ Hedges and retries use separate budgets shared across all registered clients and
 | `--download-timeout-ms` | 10,000 ms per download |
 | `--max-download-memory` | 1 GiB of reserved body bytes |
 | `--max-response-memory` | Same as `--max-download-memory` (1 GiB by default) |
-| `--high-priority-reserve-percent` | 25% reserved for `Priority::High` backends when both priority classes are registered |
+| `--high-priority-memory-percent` | 25% of `--memory` statically partitioned for `Priority::High` backends when both priority classes are registered |
+| `--high-priority-reserve-percent` | 25% of download and response admission capacity reserved for `Priority::High` backends when both priority classes are registered |
 | `--hedge-budget-percent` | 5% |
 
 Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
@@ -157,6 +158,11 @@ The `cachey_replica_*` series identify each replica by its `backend` and `replic
 | `cachey_response_memory_waiting` | Current number of requests waiting for response memory by `priority` (`normal` or `high`) |
 | `cachey_response_memory_waits_total` | Number of times a request queued waiting for response memory by `priority` (`normal` or `high`) |
 | `cachey_fetch_requests_total` | Fetch requests by `kind`, `method`, and `status` (including `failed:{init\|later}:overloaded` and `failed:init:response_overloaded`) |
+| `cachey_memory_cache_bytes` / `cachey_memory_cache_limit_bytes` / `cachey_memory_cache_entries` | In-memory cache bytes, capacity, and entry count by `priority` (`normal` or `high`) |
+| `cachey_memory_cache_evictions_total` | Entries evicted from in-memory cache by `priority` (`normal` or `high`) |
+| `cachey_disk_used_bytes` / `cachey_disk_capacity_bytes` / `cachey_disk_entries` / `cachey_disk_index_bytes` | Ephemeral NVMe disk cache occupancy, effective capacity, indexed entries, and estimated index memory |
+| `cachey_disk_io_bytes_total` / `cachey_disk_io_ops_total` / `cachey_disk_io_duration_seconds` | Disk cache I/O volume, operations, and latency by `op` (`read` or `write`) |
+| `cachey_disk_writes_total` / `cachey_disk_reads_total` / `cachey_disk_reclaims_total` | Disk write outcomes, read outcomes, and region reclaims by reason |
 
 - **Latency metrics** report the request model (`phase="request"`). The first-byte and body models provide the delays in `cachey_replica_hedge_delay_seconds`. Latency gauges appear once the model has measurements and cover sizes up to the largest retained sample. Latencies exclude transmission to the client.
 - **Prediction accuracy** compares each training observation with the fit active when it arrives. Well-calibrated models have about 50% of observations above the median and 1% above p99. Sizes beyond the model's reach and unfinished copies past headers are excluded.
