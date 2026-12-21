@@ -58,7 +58,9 @@ const MIN_INDEX_ENTRIES: u64 = 65_536;
 const SMALL_READ_COPY_LIMIT: usize = 64 * 1024;
 
 const DISK_MAGIC: [u8; 4] = *b"C0E1";
-const OUTER_HEADER_LEN: usize = 4 + 4 + 8 + DISK_AEAD_NONCE_LEN + DISK_AEAD_TAG_LEN;
+const NONCE_OFFSET: usize = 16;
+const TAG_OFFSET: usize = NONCE_OFFSET + DISK_AEAD_NONCE_LEN;
+const OUTER_HEADER_LEN: usize = TAG_OFFSET + DISK_AEAD_TAG_LEN;
 const INNER_HEADER_LEN: usize = 44;
 const ENTRY_HEADER_LEN: usize = OUTER_HEADER_LEN + INNER_HEADER_LEN;
 
@@ -1127,8 +1129,8 @@ fn encode_entry(
             buf[0..4].copy_from_slice(&DISK_MAGIC);
             buf[4..8].copy_from_slice(&generation.to_be_bytes());
             buf[8..16].copy_from_slice(&key_id.to_be_bytes());
-            buf[16..28].copy_from_slice(&nonce);
-            buf[28..44].copy_from_slice(&tag);
+            buf[NONCE_OFFSET..TAG_OFFSET].copy_from_slice(&nonce);
+            buf[TAG_OFFSET..OUTER_HEADER_LEN].copy_from_slice(&tag);
             Ok(key_id)
         }
         Err(err) => {
@@ -1170,8 +1172,8 @@ fn parse_and_decrypt_outer(
         if key_id != loc.key_id {
             return Err(DecodeError::Corrupt);
         }
-        let nonce: [u8; DISK_AEAD_NONCE_LEN] = raw[16..28].try_into().unwrap();
-        let tag: [u8; DISK_AEAD_TAG_LEN] = raw[28..44].try_into().unwrap();
+        let nonce: [u8; DISK_AEAD_NONCE_LEN] = raw[NONCE_OFFSET..TAG_OFFSET].try_into().unwrap();
+        let tag: [u8; DISK_AEAD_TAG_LEN] = raw[TAG_OFFSET..OUTER_HEADER_LEN].try_into().unwrap();
         (nonce, tag)
     };
 

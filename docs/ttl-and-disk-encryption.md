@@ -1,6 +1,6 @@
 # Cache TTL and disk encryption
 
-Cachey supports an optional retention limit (`--ttl <duration>`, `CacheConfig::ttl`, disabled by default) and unconditionally encrypts its ephemeral disk cache with AES-256-GCM.
+Cachey supports an optional retention limit (`--ttl <duration>`, `CacheConfig::ttl`, disabled by default) and unconditionally encrypts its ephemeral disk cache with AEGIS-128X2.
 
 The design optimizes for small, auditable code and O(1) cryptographic erasure at hour-scale TTLs (such as `24h`) rather than per-entry timers or complex in-flight revocation machinery.
 
@@ -19,13 +19,13 @@ When TTL is enabled (minimum `1s`), expiration is tracked in coarse time epochs 
 
 ## Disk encryption
 
-The ephemeral disk cache always encrypts entries with AES-256-GCM, whether or not `--ttl` is configured. Authenticated encryption provides both confidentiality and integrity in a single on-disk format rather than maintaining a separate checksummed plaintext format.
+The ephemeral disk cache always encrypts entries with AEGIS-128X2, whether or not `--ttl` is configured. Authenticated encryption provides both confidentiality and integrity in a single on-disk format rather than maintaining a separate checksummed plaintext format.
 
 - **Confidentiality:** Each entry encrypts its header metadata (kind, object key, replica, range, timestamps) and payload in place before writing to the ring file; the unencrypted outer header carries only the format magic, region generation, key ID (the coarse fetch epoch when TTL is enabled), nonce, and authentication tag. Plaintext never reaches the disk file or OS page cache, and failed encryptions zeroize the staging buffer.
 - **Integrity and slot binding:** Associated data binds the entry's format magic, physical slot coordinates (region, generation, offset), and encoded length. Corruption or slot relocation fails authentication and removes the index entry.
-- **Keys and nonces:** Each key pairs a random 256-bit AES key and 4-byte nonce prefix with an 8-byte monotonic counter, capped at `2^32` encryptions per key.
-  - **TTL enabled:** One key per epoch. Key creation re-checks epoch liveness under the key-ring write lock, so an expired epoch can never be re-keyed. Dropping an expired key cleanses the underlying AEAD key schedule on free, making all ciphertext from that epoch permanently unrecoverable in O(1) time.
-  - **TTL disabled:** A 2-slot rotating key ring (`[previous, current]`) rotates at `2^32` encryptions as a conservative counter-based limit so long-running instances never exhaust a key or stall disk writes. Entries encrypted under keys older than the 2-slot window are treated as expired misses.
+- **Keys and nonces:** Each key pairs a random 128-bit key and 8-byte nonce prefix with an 8-byte monotonic counter (checked against `u64::MAX` overflow) and produces a 128-bit authentication tag.
+  - **TTL enabled:** One key per epoch. Key creation re-checks epoch liveness under the key-ring write lock, so an expired epoch can never be re-keyed. Dropping an expired key zeroizes its key material on drop, making all ciphertext from that epoch permanently unrecoverable in O(1) time.
+  - **TTL disabled:** A single process-lifetime ephemeral key is reused across disk writes.
 - **Write freshness:** Disk writes skip already-expired evictions, allow fresher epochs to overwrite older or expired resident entries, prevent older epochs from second-chance reinserting over fresher ones, and guard both staging and index publication so out-of-order queued evictions cannot overwrite or displace a live fresher entry.
 
 ## Background cleanup
@@ -45,13 +45,12 @@ These simplifications are intentional and should be weighed carefully before add
 - **Synchronized epoch expiry:** All entries fetched within the same epoch (~22 minutes at `24h`) expire together. After a cold restart, a hot set warmed in one epoch expires as a batch on the next TTL boundary; download admission limits bound the resulting refetch concurrency.
 - **Simple full-shard memory sweeps:** Due memory shards scan their entry map and compact eviction queues under the shard write lock once per expiring epoch rather than maintaining slot tables or per-entry expiry heaps. For Cachey's primary 16 MiB page workload, each shard holds tens of entries and sweeps are negligible. On dense small-object workloads, pause duration scales with shard entry count (tens of milliseconds at 100k–500k entries per shard); with very short TTLs, long sweeps run more frequently and can also cut into the retirement margin before the next disk-key purge tick on the shared sweeper thread.
 - **Process-monotonic clock:** Expiration uses a process-monotonic clock that excludes host/VM suspend time on Linux (`CLOCK_MONOTONIC`). This assumes continuously running server processes rather than hibernated hosts.
-- **No per-epoch subkey rotation under TTL:** Exhausting `2^32` disk writes within a single epoch (only reachable with ~year-scale TTLs at thousands of small writes per second) logs a warning and skips disk persistence rather than adding subkey rotation.
 - **Minimal metrics surface:** Expired disk reads and writes are reported via `outcome="expired"` on existing disk metrics; no separate memory-expiration or key-count Prometheus metrics are exported.
 
 ## Operational assumptions
 
 Strict retention relies on the host environment as well as Cachey itself:
 
-- **Swap and core dumps:** Dropping memory entries and cleansing key schedules does not wipe freed allocator pages, host swap, or core dumps. Disable or encrypt swap and core dumps on hosts requiring strict data retention.
+- **Swap and core dumps:** Dropping memory entries and zeroizing expired keys does not wipe freed allocator pages, transient cipher state on worker stacks, host swap, or core dumps. Disable or encrypt swap and core dumps on hosts requiring strict data retention.
 - **Process scheduling and I/O stalls:** The process must not be paused, suspended, or disk-write-backlogged longer than the retirement margin (5 minutes for TTLs >= 80 minutes), and backend download timeouts should stay well below the configured TTL.
 - **In-flight HTTP responses:** Bytes already handed to active HTTP responses or kernel socket buffers are outside cache retention control once sent.

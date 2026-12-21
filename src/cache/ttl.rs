@@ -1,4 +1,4 @@
-//! Coarse-epoch TTL policy and ephemeral AES-256-GCM key ring for disk encryption.
+//! Coarse-epoch TTL policy and ephemeral AEGIS-128X2 key ring for disk encryption.
 //!
 //! See `docs/ttl-and-disk-encryption.md` for retention semantics, key lifecycle, and deliberate
 //! design tradeoffs.
@@ -12,12 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aws_lc_rs::aead::{self, Aad, Nonce};
+use aegis::aegis128x2::Aegis128X2;
 use parking_lot::{RwLock, RwLockWriteGuard};
 use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) const DISK_AEAD_KEY_LEN: usize = 32;
-pub(crate) const DISK_AEAD_NONCE_LEN: usize = 12;
+pub(crate) const DISK_AEAD_KEY_LEN: usize = 16;
+pub(crate) const DISK_AEAD_NONCE_LEN: usize = 16;
 pub(crate) const DISK_AEAD_TAG_LEN: usize = 16;
 
 const MIN_TTL_MS: u64 = 1_000;
@@ -25,7 +25,6 @@ const MIN_SWEEP_INTERVAL_MS: u64 = 50;
 const MAX_SWEEP_INTERVAL_MS: u64 = 1_000;
 const MAX_RETIREMENT_MARGIN_MS: u64 = 5 * 60 * 1_000;
 const TARGET_EPOCHS_PER_TTL: u64 = 64;
-const MAX_ENCRYPTIONS_PER_KEY: u64 = 1u64 << 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CacheClock {
@@ -177,54 +176,37 @@ impl Drop for AbortOnPanic {
 
 struct EpochKey {
     id: u64,
-    aead: aead::LessSafeKey,
-    nonce_prefix: [u8; 4],
+    key: Zeroizing<[u8; DISK_AEAD_KEY_LEN]>,
+    nonce_prefix: [u8; 8],
     next_counter: AtomicU64,
 }
 
 impl EpochKey {
     fn generate(id: u64) -> Result<Self, SealError> {
-        let mut raw_key = Zeroizing::new([0u8; DISK_AEAD_KEY_LEN]);
-        let mut nonce_prefix = [0u8; 4];
-        aws_lc_rs::rand::fill(&mut *raw_key).map_err(|_| SealError::Failed)?;
-        aws_lc_rs::rand::fill(&mut nonce_prefix).map_err(|_| SealError::Failed)?;
-        let unbound =
-            aead::UnboundKey::new(&aead::AES_256_GCM, &*raw_key).map_err(|_| SealError::Failed)?;
+        let mut key = Zeroizing::new([0u8; DISK_AEAD_KEY_LEN]);
+        let mut nonce_prefix = [0u8; 8];
+        getrandom::fill(&mut *key).map_err(|_| SealError::Failed)?;
+        getrandom::fill(&mut nonce_prefix).map_err(|_| SealError::Failed)?;
         Ok(Self {
             id,
-            aead: aead::LessSafeKey::new(unbound),
+            key,
             nonce_prefix,
             next_counter: AtomicU64::new(0),
         })
     }
 
-    fn reserve_counter(&self) -> Option<u64> {
-        self.next_counter
+    fn seal(&self, aad: &[u8], plaintext_in_out: &mut [u8]) -> Result<SealedHeader, SealError> {
+        let counter = self
+            .next_counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                (cur < MAX_ENCRYPTIONS_PER_KEY).then_some(cur + 1)
+                cur.checked_add(1)
             })
-            .ok()
-    }
-
-    fn seal_with_counter(
-        &self,
-        counter: u64,
-        aad: &[u8],
-        plaintext_in_out: &mut [u8],
-    ) -> Result<SealedHeader, SealError> {
-        let mut nonce = [0u8; DISK_AEAD_NONCE_LEN];
-        nonce[0..4].copy_from_slice(&self.nonce_prefix);
-        nonce[4..12].copy_from_slice(&counter.to_be_bytes());
-        let tag = self
-            .aead
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad),
-                plaintext_in_out,
-            )
             .map_err(|_| SealError::Failed)?;
-        let tag: [u8; DISK_AEAD_TAG_LEN] =
-            tag.as_ref().try_into().map_err(|_| SealError::Failed)?;
+        let mut nonce = [0u8; DISK_AEAD_NONCE_LEN];
+        nonce[0..8].copy_from_slice(&self.nonce_prefix);
+        nonce[8..16].copy_from_slice(&counter.to_be_bytes());
+        let tag = Aegis128X2::<DISK_AEAD_TAG_LEN>::new(&self.key, &nonce)
+            .encrypt_in_place(plaintext_in_out, aad);
         Ok(SealedHeader {
             key_id: self.id,
             nonce,
@@ -239,13 +221,8 @@ impl EpochKey {
         tag: &[u8; DISK_AEAD_TAG_LEN],
         ciphertext_in_out: &mut [u8],
     ) -> bool {
-        self.aead
-            .open_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad),
-                tag,
-                ciphertext_in_out,
-            )
+        Aegis128X2::<DISK_AEAD_TAG_LEN>::new(&self.key, &nonce)
+            .decrypt_in_place(ciphertext_in_out, tag, aad)
             .is_ok()
     }
 }
@@ -276,8 +253,8 @@ fn find_key(keys: &VecDeque<EpochKey>, key_id: u64) -> Option<&EpochKey> {
 
 pub(crate) struct EpochKeyRing {
     ttl: Option<Ttl>,
-    /// Ordered by ascending `id`: a 2-slot rotating ring (`[previous, current]`) when TTL is
-    /// disabled, or rotating epoch keys (`id == epoch`) when TTL is enabled.
+    /// Ordered by ascending `id`: a single process-lifetime key (`id == 0`) when TTL is disabled,
+    /// or rotating epoch keys (`id == epoch`) when TTL is enabled.
     keys: RwLock<VecDeque<EpochKey>>,
 }
 
@@ -315,77 +292,32 @@ impl EpochKeyRing {
         aad: &[u8],
         plaintext_in_out: &mut [u8],
     ) -> Result<SealedHeader, SealError> {
-        let Some(ttl) = &self.ttl else {
-            return self.seal_ephemeral(aad, plaintext_in_out);
-        };
+        let key_id = if self.ttl.is_some() { epoch } else { 0 };
         {
             let keys = self.keys.read();
-            if !ttl.is_live(epoch) {
+            if !self.is_epoch_live(key_id) {
                 return Err(SealError::Expired);
             }
-            if let Some(key) = find_key(&keys, epoch) {
-                let counter = key.reserve_counter().ok_or(SealError::Failed)?;
-                return key.seal_with_counter(counter, aad, plaintext_in_out);
+            if let Some(key) = find_key(&keys, key_id) {
+                return key.seal(aad, plaintext_in_out);
             }
         }
 
         let mut keys = self.keys.write();
-        if !ttl.is_live(epoch) {
+        if !self.is_epoch_live(key_id) {
             return Err(SealError::Expired);
         }
-        let idx = match keys.binary_search_by_key(&epoch, |k| k.id) {
+        let idx = match keys.binary_search_by_key(&key_id, |k| k.id) {
             Ok(idx) => idx,
             Err(idx) => {
-                let key = EpochKey::generate(epoch)?;
+                let key = EpochKey::generate(key_id)?;
                 keys.insert(idx, key);
                 idx
             }
         };
         // Downgrade before running AEAD so concurrent readers are not blocked during sealing.
         let keys = RwLockWriteGuard::downgrade(keys);
-        let key = &keys[idx];
-        let counter = key.reserve_counter().ok_or(SealError::Failed)?;
-        key.seal_with_counter(counter, aad, plaintext_in_out)
-    }
-
-    fn seal_ephemeral(
-        &self,
-        aad: &[u8],
-        plaintext_in_out: &mut [u8],
-    ) -> Result<SealedHeader, SealError> {
-        {
-            let keys = self.keys.read();
-            if let Some(key) = keys.back()
-                && let Some(counter) = key.reserve_counter()
-            {
-                return key.seal_with_counter(counter, aad, plaintext_in_out);
-            }
-        }
-
-        let mut retired = None;
-        let result = {
-            let mut keys = self.keys.write();
-            let counter = if let Some(counter) = keys.back().and_then(EpochKey::reserve_counter) {
-                counter
-            } else {
-                let next_id = keys
-                    .back()
-                    .map_or(Ok(0), |k| k.id.checked_add(1).ok_or(SealError::Failed))?;
-                let key = EpochKey::generate(next_id)?;
-                let counter = key.reserve_counter().ok_or(SealError::Failed)?;
-                keys.push_back(key);
-                if keys.len() > 2 {
-                    retired = keys.pop_front();
-                }
-                counter
-            };
-            let keys = RwLockWriteGuard::downgrade(keys);
-            keys.back()
-                .ok_or(SealError::Failed)?
-                .seal_with_counter(counter, aad, plaintext_in_out)
-        };
-        drop(retired);
-        result
+        keys[idx].seal(aad, plaintext_in_out)
     }
 
     pub(crate) fn open_in_place(
@@ -402,13 +334,11 @@ impl EpochKeyRing {
             return Err(OpenError::Expired);
         }
         let Some(key) = find_key(&keys, key_id) else {
-            return Err(
-                if self.ttl.is_some() || keys.front().is_some_and(|front| key_id < front.id) {
-                    OpenError::Expired
-                } else {
-                    OpenError::Corrupt
-                },
-            );
+            return Err(if self.ttl.is_some() {
+                OpenError::Expired
+            } else {
+                OpenError::Corrupt
+            });
         };
         if !key.open_in_place(nonce, aad, tag, ciphertext_in_out) {
             return Err(OpenError::Corrupt);
@@ -459,10 +389,7 @@ mod tests {
 
     use proptest::{prop_assert, prop_assert_eq, proptest};
 
-    use super::{
-        CacheClock, EpochKeyRing, MAX_ENCRYPTIONS_PER_KEY, OpenError, SealError, SealedHeader, Ttl,
-        TtlPolicy,
-    };
+    use super::{CacheClock, EpochKeyRing, OpenError, SealError, SealedHeader, Ttl, TtlPolicy};
 
     #[test]
     fn ttl_policy_validation() {
@@ -573,83 +500,35 @@ mod tests {
         now_ms.store(exp1, Ordering::Release);
         ring.purge_expired();
         assert_eq!(ring.active_keys(), 0);
-    }
 
-    #[test]
-    fn ephemeral_keyring_rotates_two_slots_at_seal_cap() {
-        let aad = b"region=0;gen=1;off=0";
+        // Ephemeral mode (TTL disabled) reuses one process-lifetime key and ignores purge.
         let ephemeral = EpochKeyRing::new(None);
-
-        let mut ct0 = b"ephemeral-0".to_vec();
-        let h0 = ephemeral.seal_for_epoch(0, aad, &mut ct0).unwrap();
-        assert_eq!(h0.key_id, 0);
+        let mut ct = b"ephemeral payload".to_vec();
+        let hdr = ephemeral.seal_for_epoch(0, aad, &mut ct).unwrap();
+        assert_eq!(hdr.key_id, 0);
         assert_eq!(ephemeral.active_keys(), 1);
         ephemeral.purge_expired();
         assert_eq!(ephemeral.active_keys(), 1);
-
-        // Last allowed counter still uses key 0; next seal rotates to key 1 while retaining key 0.
-        ephemeral
-            .keys
-            .read()
-            .back()
-            .unwrap()
-            .next_counter
-            .store(MAX_ENCRYPTIONS_PER_KEY - 1, Ordering::Relaxed);
-        let mut ct0_last = b"ephemeral-0-last".to_vec();
-        let h0_last = ephemeral.seal_for_epoch(0, aad, &mut ct0_last).unwrap();
-        assert_eq!(h0_last.key_id, 0);
-        assert_eq!(ephemeral.active_keys(), 1);
-
-        let mut ct1 = b"ephemeral-1".to_vec();
-        let h1 = ephemeral.seal_for_epoch(0, aad, &mut ct1).unwrap();
-        assert_eq!(h1.key_id, 1);
-        assert_eq!(ephemeral.active_keys(), 2);
-
-        let mut dec0 = ct0.clone();
-        ephemeral
-            .open_in_place(h0.key_id, h0.nonce, aad, &h0.tag, &mut dec0)
-            .unwrap();
-        assert_eq!(dec0, b"ephemeral-0");
-        ephemeral
-            .open_in_place(
-                h0_last.key_id,
-                h0_last.nonce,
-                aad,
-                &h0_last.tag,
-                &mut ct0_last,
-            )
-            .unwrap();
-        assert_eq!(ct0_last, b"ephemeral-0-last");
-
-        // Exhaust key 1 -> rotates to key 2 and evicts key 0 (2-slot cap).
-        ephemeral
-            .keys
-            .read()
-            .back()
-            .unwrap()
-            .next_counter
-            .store(MAX_ENCRYPTIONS_PER_KEY, Ordering::Relaxed);
-        let mut ct2 = b"ephemeral-2".to_vec();
-        let h2 = ephemeral.seal_for_epoch(0, aad, &mut ct2).unwrap();
-        assert_eq!(h2.key_id, 2);
-        assert_eq!(ephemeral.active_keys(), 2);
-
         assert_eq!(
-            ephemeral.open_in_place(h0.key_id, h0.nonce, aad, &h0.tag, &mut ct0),
-            Err(OpenError::Expired)
-        );
-        assert_eq!(
-            ephemeral.open_in_place(99, h2.nonce, aad, &h2.tag, &mut ct2.clone()),
+            ephemeral.open_in_place(99, hdr.nonce, aad, &hdr.tag, &mut ct.clone()),
             Err(OpenError::Corrupt)
         );
         ephemeral
-            .open_in_place(h1.key_id, h1.nonce, aad, &h1.tag, &mut ct1)
+            .open_in_place(hdr.key_id, hdr.nonce, aad, &hdr.tag, &mut ct)
             .unwrap();
-        assert_eq!(ct1, b"ephemeral-1");
+        assert_eq!(ct, b"ephemeral payload");
+
         ephemeral
-            .open_in_place(h2.key_id, h2.nonce, aad, &h2.tag, &mut ct2)
-            .unwrap();
-        assert_eq!(ct2, b"ephemeral-2");
+            .keys
+            .read()
+            .back()
+            .unwrap()
+            .next_counter
+            .store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(
+            ephemeral.seal_for_epoch(0, aad, &mut [0u8; 8]).err(),
+            Some(SealError::Failed)
+        );
     }
 
     #[test]

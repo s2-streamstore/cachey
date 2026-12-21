@@ -18,6 +18,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aegis"
+version = "0.9.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d92f5fc1add24bcc452c34386fa93af450dbdce30e6fb1260b69cce6fc07502"
+dependencies = [
+ "cc",
+ "softaes",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1020,10 +1030,10 @@ checksum = "91f31660ea130ce1816a0025f078cc9805aa40e6d4bf9e6f464effaea7c4c6fc"
 name = "cachey"
 version = "0.17.0"
 dependencies = [
+ "aegis",
  "aligned-vec",
  "async-stream",
  "aws-config",
- "aws-lc-rs",
  "aws-sdk-s3",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -1036,6 +1046,7 @@ dependencies = [
  "dashmap",
  "eyre",
  "futures",
+ "getrandom 0.4.4",
  "http",
  "http-body",
  "http-body-util",
@@ -3804,6 +3815,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "softaes"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c63890bd112432d974bab5e562a256e2ea23c6b690c02f0e2210d774e6ead2b"
 
 [[package]]
 name = "spin"

@@ -42,9 +42,10 @@ tokio = { version = "1.54", features = ["full", "test-util"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 zeroize = "1.9.2"
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+aegis = "0.9.22"
+getrandom = "0.4"
 
 [features]
 jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ctl"]
