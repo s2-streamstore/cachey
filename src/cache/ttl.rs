@@ -175,16 +175,18 @@ impl Drop for AbortOnPanic {
 }
 
 struct EpochKey {
-    key: Zeroizing<[u8; DISK_AEAD_KEY_LEN]>,
+    /// Heap-boxed and filled in place so container moves (`VecDeque` shifts, growth, or
+    /// `pop_front`) copy only a pointer and never leave unwiped key bytes in ring storage.
+    key: Box<Zeroizing<[u8; DISK_AEAD_KEY_LEN]>>,
     nonce_prefix: [u8; 8],
     next_counter: AtomicU64,
 }
 
 impl EpochKey {
     fn generate() -> Result<Self, getrandom::Error> {
-        let mut key = Zeroizing::new([0u8; DISK_AEAD_KEY_LEN]);
+        let mut key = Box::new(Zeroizing::new([0u8; DISK_AEAD_KEY_LEN]));
         let mut nonce_prefix = [0u8; 8];
-        getrandom::fill(&mut *key)?;
+        getrandom::fill(&mut **key)?;
         getrandom::fill(&mut nonce_prefix)?;
         Ok(Self {
             key,
@@ -537,6 +539,49 @@ mod tests {
             static_ring.seal_for_epoch(0, aad, &mut [0u8; 8]).err(),
             Some(SealError::Failed)
         );
+    }
+
+    #[test]
+    fn epoch_key_material_is_heap_pinned_across_deque_shifts_growth_and_purge() {
+        let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
+        let (clock, now_ms) = CacheClock::manual(0);
+        let ring = EpochKeyRing::new(Some(Ttl::new(policy, clock))).unwrap();
+        let aad = b"slot-aad";
+
+        let mut buf = [0u8; 8];
+        ring.seal_for_epoch(20, aad, &mut buf).unwrap();
+        let KeyRingInner::Rotating { keys, .. } = &ring.inner else {
+            unreachable!();
+        };
+        let (entry_addr_before, key_addr_before) = {
+            let guard = keys.read();
+            let entry = &guard[0];
+            let entry_addr = std::ptr::from_ref(entry).addr();
+            let key_addr = entry.1.key.as_ptr().addr();
+            assert!(!(entry_addr..entry_addr + size_of_val(entry)).contains(&key_addr));
+            (entry_addr, key_addr)
+        };
+
+        // Insert earlier epochs (shifting epoch 20) and enough later epochs to force reallocation.
+        for epoch in (0..20).chain(21..64) {
+            ring.seal_for_epoch(epoch, aad, &mut buf).unwrap();
+        }
+        {
+            let guard = keys.read();
+            let idx = guard.binary_search_by_key(&20, |(ep, _)| *ep).unwrap();
+            let entry = &guard[idx];
+            assert_ne!(std::ptr::from_ref(entry).addr(), entry_addr_before);
+            assert_eq!(entry.1.key.as_ptr().addr(), key_addr_before);
+        }
+
+        now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
+        ring.purge_expired();
+        {
+            let guard = keys.read();
+            assert!(guard.binary_search_by_key(&0, |(ep, _)| *ep).is_err());
+            let idx = guard.binary_search_by_key(&20, |(ep, _)| *ep).unwrap();
+            assert_eq!(guard[idx].1.key.as_ptr().addr(), key_addr_before);
+        }
     }
 
     #[test]

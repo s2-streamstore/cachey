@@ -439,7 +439,7 @@ async fn cached_object_expires_after_ttl_and_returns_not_found_after_deletion() 
             capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
             index_memory: None,
         }),
-        ttl: Some(Duration::from_secs(3)),
+        ttl: Some(Duration::from_secs(5)),
         ..CacheConfig::default()
     })
     .await;
@@ -490,7 +490,7 @@ async fn cached_object_expires_after_ttl_and_returns_not_found_after_deletion() 
     );
     assert_eq!(cached.bytes().await.unwrap(), data);
 
-    tokio::time::sleep(Duration::from_millis(3_100)).await;
+    tokio::time::sleep(Duration::from_millis(5_100)).await;
     let expired = client
         .get(&url)
         .header("Range", format!("bytes=0-{}", data.len() - 1))
