@@ -139,7 +139,7 @@ fn parse_ttl(s: &str) -> Result<Duration, String> {
         ("h", 60 * 60 * 1_000),
         ("d", 24 * 60 * 60 * 1_000),
     ];
-    const USAGE: &str = "Use formats like '24h', '1d', '30m', '90s'";
+    const USAGE: &str = "Use formats like '24h', '1d', '30m', '90s', '1500ms'";
 
     let trimmed = s.trim();
     let (digits, unit_ms) = UNITS
