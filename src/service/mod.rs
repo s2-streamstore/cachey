@@ -537,6 +537,15 @@ impl CacheyService {
                 backends.metrics.push(registry);
             }
         }
+        if let Some(ttl) = config.cache.ttl
+            && ttl <= config.download_limits.download_timeout
+        {
+            tracing::warn!(
+                ttl_ms = ttl.as_millis() as u64,
+                download_timeout_ms = config.download_limits.download_timeout.as_millis() as u64,
+                "cache TTL is not greater than download timeout; slow fetches may finish already expired"
+            );
+        }
         let cache = Arc::new(Cache::new(&config.cache, cache_layout)?);
         backends.metrics.push(cache.metrics_registry());
         Ok(Self {
@@ -2919,6 +2928,7 @@ mod tests {
                             capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
                             index_memory: None,
                         }),
+                        ttl: None,
                     },
                     download_limits: DownloadLimits {
                         hedge_budget_percent: 0,

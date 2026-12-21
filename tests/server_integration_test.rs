@@ -1,9 +1,11 @@
 mod common;
 
+use std::time::Duration;
+
 use bytes::{Bytes, BytesMut};
 use bytesize::ByteSize;
 use cachey::{
-    cache::CacheConfig,
+    cache::{CacheConfig, DiskCacheConfig, DiskCapacity},
     service::{CacheyService, PAGE_SIZE, RegisteredBackend, ResponseLimits, ServiceConfig},
 };
 use common::{RustfsTestContext, upload_test_object};
@@ -16,13 +18,18 @@ struct TestContext {
 }
 
 async fn setup_test_server() -> TestContext {
+    setup_test_server_with_cache(CacheConfig {
+        memory_size: ByteSize::mib(256),
+        ..CacheConfig::default()
+    })
+    .await
+}
+
+async fn setup_test_server_with_cache(cache: CacheConfig) -> TestContext {
     let rustfs = common::setup_rustfs().await;
     let service_config = ServiceConfig {
         backends: vec![RegisteredBackend::new("s3", rustfs.client.clone())],
-        cache: CacheConfig {
-            memory_size: ByteSize::mib(256),
-            ..CacheConfig::default()
-        },
+        cache,
         download_limits: cachey::object_store::DownloadLimits::default(),
         response_limits: ResponseLimits::default(),
     };
@@ -420,4 +427,75 @@ async fn test_fetch_endpoint_multi_page_trailers_past_eof() {
         })
         .collect();
     assert_eq!(statuses, expected);
+}
+
+#[tokio::test]
+async fn cached_object_expires_after_ttl_and_returns_not_found_after_deletion() {
+    let disk_dir = tempfile::tempdir().unwrap();
+    let ctx = setup_test_server_with_cache(CacheConfig {
+        memory_size: ByteSize::mib(64),
+        disk_cache: Some(DiskCacheConfig {
+            path: disk_dir.path().to_owned(),
+            capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
+            index_memory: None,
+        }),
+        ttl: Some(Duration::from_secs(3)),
+        ..CacheConfig::default()
+    })
+    .await;
+
+    let data = Bytes::from_static(b"ttl-test-payload");
+    let key = "ttl-deleted-object";
+    upload_test_object(
+        &ctx.rustfs.client,
+        &ctx.rustfs.bucket_name,
+        key,
+        data.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/fetch/{}/{key}", ctx.server_url, ctx.rustfs.bucket_name);
+
+    let first = client
+        .get(&url)
+        .header("Range", format!("bytes=0-{}", data.len() - 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 206);
+    assert_eq!(first.bytes().await.unwrap(), data);
+
+    ctx.rustfs
+        .client
+        .delete_object()
+        .bucket(&ctx.rustfs.bucket_name)
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+
+    let cached = client
+        .get(&url)
+        .header("Range", format!("bytes=0-{}", data.len() - 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), 206);
+    assert!(
+        !cached.headers()["c0-status"]
+            .to_str()
+            .unwrap()
+            .ends_with("; 0")
+    );
+    assert_eq!(cached.bytes().await.unwrap(), data);
+
+    tokio::time::sleep(Duration::from_millis(3_100)).await;
+    let expired = client
+        .get(&url)
+        .header("Range", format!("bytes=0-{}", data.len() - 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 404);
 }

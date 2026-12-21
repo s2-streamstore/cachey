@@ -1,7 +1,15 @@
-use std::{future::Future, ops::Range, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use bytesize::ByteSize;
+use parking_lot::{Condvar, Mutex};
 use prometheus::{
     HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
@@ -12,11 +20,13 @@ use tracing::info;
 mod disk;
 mod memory;
 mod singleflight;
+mod ttl;
 
 use disk::{DiskCache, DiskMetricsObserver, DiskReadOutcome, DiskReclaimReason, DiskWriteOutcome};
 use memory::{Evicted, InsertMeta, MemoryCache};
-use singleflight::{FillOrigin, Singleflight};
+use singleflight::{FillOrigin, Filled, Singleflight};
 pub(crate) use singleflight::{LookupOutcome, SingleflightError};
+use ttl::{AbortOnPanic, CacheClock, Ttl, TtlPolicy};
 
 use crate::{
     service::PAGE_SIZE,
@@ -77,6 +87,10 @@ pub struct CacheConfig {
     /// memory when both priority classes are registered.
     pub high_priority_memory_percent: u8,
     pub disk_cache: Option<DiskCacheConfig>,
+    /// Maximum retention time for cached entries from fetch start (`None` disables expiration).
+    /// Entries expire ahead of this bound on coarse epochs; expired memory entries and disk keys
+    /// are cleaned up in the background.
+    pub ttl: Option<Duration>,
 }
 
 impl Default for CacheConfig {
@@ -85,8 +99,13 @@ impl Default for CacheConfig {
             memory_size: ByteSize::gib(4),
             high_priority_memory_percent: DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT,
             disk_cache: None,
+            ttl: None,
         }
     }
+}
+
+pub(crate) fn validate_ttl(ttl: Duration) -> eyre::Result<()> {
+    TtlPolicy::new(ttl).map(|_| ())
 }
 
 impl CacheConfig {
@@ -99,6 +118,9 @@ impl CacheConfig {
             self.memory_size.as_u64() >= PAGE_SIZE,
             "cache memory must hold at least one cache page ({PAGE_SIZE} bytes)"
         );
+        if let Some(ttl) = self.ttl {
+            validate_ttl(ttl)?;
+        }
         if let Some(disk_cfg) = &self.disk_cache {
             match disk_cfg.capacity {
                 DiskCapacity::Percent(pct) => {
@@ -443,12 +465,13 @@ where
     V: CacheEntry,
     E: Clone + Send + Sync + 'static,
 {
-    fn new(capacity_bytes: u64, disk: Option<Arc<DiskCache>>) -> Self {
+    fn new(capacity_bytes: u64, disk: Option<Arc<DiskCache>>, ttl: Option<Ttl>) -> Self {
         Self {
-            memory: Arc::new(MemoryCache::new(
+            memory: Arc::new(MemoryCache::with_ttl(
                 capacity_bytes,
                 TARGET_SHARD_BYTES,
                 MAX_SHARDS,
+                ttl,
             )),
             inflight: Singleflight::new(),
             disk,
@@ -477,15 +500,91 @@ fn dispatch_evictions<V: CacheEntry>(
             item.key,
             item.hash128,
             item.value.cache_value().clone(),
+            item.epoch,
             item.from_main,
         );
     }
 }
 
+struct TtlSweeper {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TtlSweeper {
+    fn spawn<V: CacheEntry>(
+        normal: Option<Arc<MemoryCache<CacheKey, V>>>,
+        high: Option<Arc<MemoryCache<CacheKey, V>>>,
+        disk: Option<Arc<DiskCache>>,
+        interval: Duration,
+    ) -> eyre::Result<Self> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("cachey-ttl-sweep".to_owned())
+            .spawn(move || {
+                ttl_sweeper_loop(
+                    normal.as_deref(),
+                    high.as_deref(),
+                    disk.as_deref(),
+                    interval,
+                    &stop_thread,
+                );
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for TtlSweeper {
+    fn drop(&mut self) {
+        let (mu, cvar) = &*self.stop;
+        *mu.lock() = true;
+        cvar.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn ttl_sweeper_loop<V: CacheEntry>(
+    normal: Option<&MemoryCache<CacheKey, V>>,
+    high: Option<&MemoryCache<CacheKey, V>>,
+    disk: Option<&DiskCache>,
+    interval: Duration,
+    stop: &(Mutex<bool>, Condvar),
+) {
+    let _abort_on_panic = AbortOnPanic;
+    let (mu, cvar) = stop;
+
+    loop {
+        // Destroy expired disk keys (O(1)) before scanning memory shards.
+        if let Some(disk) = disk {
+            disk.purge_expired_keys();
+        }
+        for memory in [normal, high].into_iter().flatten() {
+            memory.purge_expired();
+        }
+
+        let mut stopped = mu.lock();
+        if *stopped {
+            break;
+        }
+        let _ = cvar.wait_for(&mut stopped, interval);
+        if *stopped {
+            break;
+        }
+    }
+}
+
 pub(crate) struct Cache<V, E> {
+    _sweeper: Option<TtlSweeper>,
     normal: Option<Partition<V, E>>,
     high: Option<Partition<V, E>>,
     disk: Option<Arc<DiskCache>>,
+    ttl: Option<Ttl>,
     metrics: Arc<CacheMetrics>,
 }
 
@@ -495,8 +594,30 @@ where
     E: Clone + Send + Sync + 'static,
 {
     pub(crate) fn new(config: &CacheConfig, layout: CacheLayout) -> eyre::Result<Self> {
+        Self::new_with_clock(config, layout, CacheClock::new())
+    }
+
+    fn new_with_clock(
+        config: &CacheConfig,
+        layout: CacheLayout,
+        clock: CacheClock,
+    ) -> eyre::Result<Self> {
         let (normal_bytes, high_bytes) =
             config.partition_bytes(layout.normal.is_some(), layout.high.is_some())?;
+        let ttl = config
+            .ttl
+            .map(|d| Ok::<_, eyre::Report>(Ttl::new(TtlPolicy::new(d)?, clock)))
+            .transpose()?;
+        if let Some(ttl) = &ttl {
+            let policy = ttl.policy();
+            info!(
+                ttl_ms = policy.ttl_ms(),
+                effective_ttl_ms = policy.effective_ttl_ms(),
+                epoch_ms = policy.epoch_ms(),
+                sweep_interval_ms = policy.sweep_interval().as_millis() as u64,
+                "configured cache TTL"
+            );
+        }
         let normal_uses_disk = layout.normal == Some(CacheTier::MemoryAndDisk);
         let high_uses_disk = layout.high == Some(CacheTier::MemoryAndDisk);
         let any_uses_disk = normal_uses_disk || high_uses_disk;
@@ -510,6 +631,7 @@ where
                     disk_cfg,
                     config.memory_size.as_u64(),
                     reserve_high_reads,
+                    ttl.clone(),
                     Arc::clone(observer) as Arc<dyn DiskMetricsObserver>,
                 )?))
             }
@@ -532,13 +654,29 @@ where
 
         let normal = layout
             .normal
-            .map(|_| Partition::new(normal_bytes, normal_disk));
-        let high = layout.high.map(|_| Partition::new(high_bytes, high_disk));
+            .map(|_| Partition::new(normal_bytes, normal_disk, ttl.clone()));
+        let high = layout
+            .high
+            .map(|_| Partition::new(high_bytes, high_disk, ttl.clone()));
+
+        let sweeper = ttl
+            .as_ref()
+            .map(|ttl| {
+                TtlSweeper::spawn(
+                    normal.as_ref().map(|p| Arc::clone(&p.memory)),
+                    high.as_ref().map(|p| Arc::clone(&p.memory)),
+                    disk.as_ref().map(Arc::clone),
+                    ttl.policy().sweep_interval(),
+                )
+            })
+            .transpose()?;
 
         Ok(Self {
+            _sweeper: sweeper,
             normal,
             high,
             disk,
+            ttl,
             metrics,
         })
     }
@@ -584,6 +722,7 @@ where
         let disk_for_evict = partition.disk.as_ref().map(Arc::clone);
         let metrics = Arc::clone(&self.metrics);
         let disk_eligible = tier == CacheTier::MemoryAndDisk && partition.disk.is_some();
+        let ttl = self.ttl.clone();
 
         partition
             .inflight
@@ -593,23 +732,33 @@ where
                 || partition.memory.get(key, hash64),
                 move |fill_key| async move {
                     if let Some(disk) = disk_for_read
-                        && let Some(value) = disk.read(priority, fill_key, hash128).await
+                        && let Some(hit) = disk.read(priority, fill_key, hash128).await
                     {
-                        return Ok((Arc::new(V::from_cache_value(value)), FillOrigin::Disk));
+                        return Ok(Filled {
+                            value: Arc::new(V::from_cache_value(hit.value)),
+                            origin: FillOrigin::Disk,
+                            epoch: hit.epoch,
+                        });
                     }
+                    let epoch = ttl.as_ref().map_or(0, Ttl::current_epoch);
                     let value = fetch().await?;
-                    Ok((Arc::new(value), FillOrigin::Backend))
+                    Ok(Filled {
+                        value: Arc::new(value),
+                        origin: FillOrigin::Backend,
+                        epoch,
+                    })
                 },
-                move |key_arc, entry| {
-                    let weight = entry_weight(&key_arc, entry.cache_value());
+                move |key_arc, filled| {
+                    let weight = entry_weight(&key_arc, filled.value.cache_value());
                     let evicted = memory.insert(
                         key_arc,
-                        Arc::clone(entry),
+                        Arc::clone(&filled.value),
                         InsertMeta {
                             hash64,
                             hash128,
                             weight,
                             disk_eligible,
+                            epoch: filled.epoch,
                         },
                     );
                     dispatch_evictions(priority, evicted, disk_for_evict.as_deref(), &metrics);
@@ -676,6 +825,7 @@ where
         let (hash64, hash128) = hash_key(&key);
         let weight = entry_weight(&key, value.cache_value());
         let disk_eligible = tier == CacheTier::MemoryAndDisk && partition.disk.is_some();
+        let epoch = self.ttl.as_ref().map_or(0, Ttl::current_epoch);
         let evicted = partition.memory.insert(
             key,
             Arc::new(value),
@@ -684,6 +834,7 @@ where
                 hash128,
                 weight,
                 disk_eligible,
+                epoch,
             },
         );
         dispatch_evictions(priority, evicted, partition.disk.as_deref(), &self.metrics);
@@ -705,13 +856,28 @@ where
             disk.flush().await;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn purge_expired(&self) {
+        for priority in Priority::ALL {
+            if let Some(partition) = self.partition_opt(priority) {
+                partition.memory.purge_expired();
+            }
+        }
+        if let Some(disk) = &self.disk {
+            disk.purge_expired_keys();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
     };
 
     use bytes::Bytes;
@@ -724,6 +890,7 @@ mod tests {
         DiskCapacity, LookupOutcome,
         disk::{REGION_SIZE, WRITE_QUEUE_MAX_BYTES},
         hash_key,
+        ttl::{CacheClock, TtlPolicy},
     };
     use crate::{
         service::PAGE_SIZE,
@@ -775,6 +942,7 @@ mod tests {
                 memory_size: ByteSize::b(total),
                 high_priority_memory_percent: high_pct,
                 disk_cache: None,
+                ttl: None,
             };
 
             let res = cfg.partition_bytes(has_normal, has_high);
@@ -857,6 +1025,7 @@ mod tests {
                     capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
+                ttl: None,
             },
             CacheLayout { normal, high },
         )
@@ -895,6 +1064,7 @@ mod tests {
                     capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
+                ttl: None,
             },
             layout,
         )
@@ -965,6 +1135,7 @@ mod tests {
                     capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
+                ttl: None,
             },
             CacheLayout {
                 normal: Some(CacheTier::MemoryAndDisk),
@@ -1013,6 +1184,7 @@ mod tests {
                     capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
                     index_memory: None,
                 }),
+                ttl: None,
             },
             CacheLayout {
                 normal: Some(CacheTier::MemoryAndDisk),
@@ -1058,6 +1230,7 @@ mod tests {
                 memory_size: ByteSize::mib(64),
                 high_priority_memory_percent: 25,
                 disk_cache: None,
+                ttl: None,
             },
             CacheLayout {
                 normal: Some(CacheTier::MemoryOnly),
@@ -1094,6 +1267,7 @@ mod tests {
                     memory_size: ByteSize::mib(64),
                     high_priority_memory_percent: 25,
                     disk_cache: None,
+                    ttl: None,
                 },
                 CacheLayout {
                     normal: Some(CacheTier::MemoryOnly),
@@ -1140,5 +1314,185 @@ mod tests {
         for task in tasks {
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ttl_is_absolute_across_memory_and_disk_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (clock, now_ms) = CacheClock::manual(0);
+        let ttl = Duration::from_hours(24);
+        let policy = TtlPolicy::new(ttl).unwrap();
+        let cache = Cache::<CacheValue, &'static str>::new_with_clock(
+            &CacheConfig {
+                memory_size: ByteSize::mib(64),
+                high_priority_memory_percent: 25,
+                disk_cache: Some(DiskCacheConfig {
+                    path: dir.path().to_owned(),
+                    capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
+                    index_memory: None,
+                }),
+                ttl: Some(ttl),
+            },
+            CacheLayout {
+                normal: Some(CacheTier::MemoryAndDisk),
+                high: None,
+            },
+            clock,
+        )
+        .unwrap();
+
+        let (key, val_v1) = page_entry("ttl", 1, 0x11, 64 * 1024);
+        let (_, val_v2) = page_entry("ttl", 1, 0x22, 64 * 1024);
+
+        let (entry, outcome) = cache
+            .get_or_fetch(Priority::Normal, CacheTier::MemoryAndDisk, &key, {
+                let val_v1 = val_v1.clone();
+                move || async move { Ok(val_v1) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, LookupOutcome::Backend);
+        assert_eq!(*entry, val_v1);
+
+        now_ms.store(10 * 3_600_000, Ordering::Release);
+        cache.evict_all_memory();
+        cache.flush_disk().await;
+
+        now_ms.store(20 * 3_600_000, Ordering::Release);
+        let (entry, outcome) = cache
+            .get_or_fetch(Priority::Normal, CacheTier::MemoryAndDisk, &key, || async {
+                panic!("expected disk hit before 24h")
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, LookupOutcome::Disk);
+        assert_eq!(*entry, val_v1);
+
+        now_ms.store(policy.epoch_expires_at(0) - 1, Ordering::Release);
+        assert_eq!(
+            cache.get_memory(Priority::Normal, &key).as_deref(),
+            Some(&val_v1)
+        );
+
+        // Promotion at t=20h must not extend the original epoch 0 expiry.
+        now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
+        assert!(cache.get_memory(Priority::Normal, &key).is_none());
+
+        let (entry, outcome) = cache
+            .get_or_fetch(Priority::Normal, CacheTier::MemoryAndDisk, &key, {
+                let val_v2 = val_v2.clone();
+                move || async move { Ok(val_v2) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, LookupOutcome::Backend);
+        assert_eq!(*entry, val_v2);
+
+        cache.purge_expired();
+        assert_eq!(cache.disk.as_ref().expect("disk").active_keys(), 0);
+        assert_eq!(
+            cache.get_memory(Priority::Normal, &key).as_deref(),
+            Some(&val_v2)
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_backend_fetch_past_retirement_is_returned_uncached() {
+        let (clock, now_ms) = CacheClock::manual(0);
+        let ttl = Duration::from_secs(10);
+        let cache = Cache::<CacheValue, &'static str>::new_with_clock(
+            &CacheConfig {
+                memory_size: ByteSize::mib(64),
+                high_priority_memory_percent: 25,
+                disk_cache: None,
+                ttl: Some(ttl),
+            },
+            CacheLayout {
+                normal: Some(CacheTier::MemoryOnly),
+                high: None,
+            },
+            clock,
+        )
+        .unwrap();
+
+        let (key, val_slow) = page_entry("slow", 1, 0x11, 4096);
+        let (_, val_fresh) = page_entry("slow", 1, 0x22, 4096);
+
+        let (entry, outcome) = cache
+            .get_or_fetch(Priority::Normal, CacheTier::MemoryOnly, &key, {
+                let now_ms = Arc::clone(&now_ms);
+                let val_slow = val_slow.clone();
+                move || async move {
+                    now_ms.store(15_000, Ordering::Release);
+                    Ok(val_slow)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!((&*entry, outcome), (&val_slow, LookupOutcome::Backend));
+        assert!(cache.get_memory(Priority::Normal, &key).is_none());
+
+        let (entry, outcome) = cache
+            .get_or_fetch(Priority::Normal, CacheTier::MemoryOnly, &key, {
+                let val_fresh = val_fresh.clone();
+                move || async move { Ok(val_fresh) }
+            })
+            .await
+            .unwrap();
+        assert_eq!((&*entry, outcome), (&val_fresh, LookupOutcome::Backend));
+        assert_eq!(
+            cache.get_memory(Priority::Normal, &key).as_deref(),
+            Some(&val_fresh)
+        );
+    }
+
+    #[tokio::test]
+    async fn ttl_sweeper_purges_idle_memory_and_crypto_shreds_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (clock, now_ms) = CacheClock::manual(0);
+        let policy = TtlPolicy::new(Duration::from_secs(1)).unwrap();
+        let cache = Cache::<CacheValue, &'static str>::new_with_clock(
+            &CacheConfig {
+                memory_size: ByteSize::mib(64),
+                high_priority_memory_percent: 25,
+                disk_cache: Some(DiskCacheConfig {
+                    path: dir.path().to_owned(),
+                    capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
+                    index_memory: None,
+                }),
+                ttl: Some(Duration::from_secs(1)),
+            },
+            CacheLayout {
+                normal: Some(CacheTier::MemoryAndDisk),
+                high: Some(CacheTier::MemoryOnly),
+            },
+            clock,
+        )
+        .unwrap();
+        cache.flush_disk().await;
+
+        let (k_disk, v_disk) = page_entry("idle-disk", 1, 0xCC, 16 * 1024);
+        cache.insert_memory(Priority::Normal, CacheTier::MemoryAndDisk, k_disk, v_disk);
+        cache.evict_all_memory();
+        cache.flush_disk().await;
+
+        let (k_mem, v_mem) = page_entry("idle-mem", 2, 0xDD, 16 * 1024);
+        cache.insert_memory(Priority::High, CacheTier::MemoryOnly, k_mem, v_mem);
+
+        let disk = cache.disk.as_ref().expect("disk configured");
+        assert_eq!(disk.active_keys(), 1);
+        assert_eq!(disk.stats().entries, 1);
+        assert_eq!(cache.partition(Priority::High).memory.stats().entries, 1);
+
+        now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.partition(Priority::High).memory.stats().entries > 0 || disk.active_keys() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background TTL sweeper to purge memory and disk"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cache.partition(Priority::High).memory.stats().bytes, 0);
     }
 }

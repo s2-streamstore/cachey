@@ -21,8 +21,16 @@ use compact_str::CompactString;
 use parking_lot::{Condvar, Mutex, RwLock};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
-use super::{CacheKey, CacheValue, DiskCacheConfig, DiskCapacity, memory::IdentityBuildHasher};
+use super::{
+    CacheKey, CacheValue, DiskCacheConfig, DiskCapacity,
+    memory::IdentityBuildHasher,
+    ttl::{
+        AbortOnPanic, DISK_AEAD_NONCE_LEN, DISK_AEAD_TAG_LEN, EpochKeyRing, OpenError, SealError,
+        SealedHeader, Ttl,
+    },
+};
 use crate::{
     service::{MAX_OBJECT_SIZE, PAGE_SIZE},
     types::{ObjectKey, ObjectKind, Priority, ReplicaName},
@@ -44,13 +52,15 @@ const HIGH_BURST_BEFORE_NORMAL: usize = 4;
 const DISK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const DISK_INDEX_SHARDS: usize = 64;
 const DISK_INDEX_SHARD_MASK: usize = DISK_INDEX_SHARDS - 1;
-pub(crate) const ESTIMATED_INDEX_BYTES_PER_ENTRY: u64 = 88;
+pub(crate) const ESTIMATED_INDEX_BYTES_PER_ENTRY: u64 = 96;
 const INDEX_MEMORY_PERCENT: u64 = 4;
 const MIN_INDEX_ENTRIES: u64 = 65_536;
 const SMALL_READ_COPY_LIMIT: usize = 64 * 1024;
 
-const DISK_MAGIC: [u8; 4] = *b"C0D1";
-const ENTRY_HEADER_LEN: usize = 60;
+const DISK_MAGIC: [u8; 4] = *b"C0E1";
+const OUTER_HEADER_LEN: usize = 4 + 4 + 8 + DISK_AEAD_NONCE_LEN + DISK_AEAD_TAG_LEN;
+const INNER_HEADER_LEN: usize = 44;
+const ENTRY_HEADER_LEN: usize = OUTER_HEADER_LEN + INNER_HEADER_LEN;
 
 const GEN_MASK: u64 = 0x0000_0000_FFFF_FFFF;
 const READER_SHIFT: u32 = 32;
@@ -112,12 +122,19 @@ pub(crate) struct DiskStats {
     pub(crate) index_bytes: u64,
 }
 
+#[derive(Debug)]
+pub(crate) struct DiskReadHit {
+    pub(crate) value: CacheValue,
+    pub(crate) epoch: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiskWriteOutcome {
     Written,
     SkippedResident,
     Reinserted,
     DroppedQueueFull,
+    Expired,
     Error,
 }
 
@@ -128,6 +145,7 @@ impl DiskWriteOutcome {
             Self::SkippedResident => "skipped_resident",
             Self::Reinserted => "reinserted",
             Self::DroppedQueueFull => "dropped_queue_full",
+            Self::Expired => "expired",
             Self::Error => "error",
         }
     }
@@ -137,6 +155,7 @@ impl DiskWriteOutcome {
 pub(crate) enum DiskReadOutcome {
     Hit,
     Miss,
+    Expired,
     Stale,
     Corrupt,
     Shed,
@@ -148,6 +167,7 @@ impl DiskReadOutcome {
         match self {
             Self::Hit => "hit",
             Self::Miss => "miss",
+            Self::Expired => "expired",
             Self::Stale => "stale",
             Self::Corrupt => "corrupt",
             Self::Shed => "shed",
@@ -184,9 +204,10 @@ struct SlotLocation {
     generation: u32,
     offset: u32,
     len: u32,
+    key_id: u64,
 }
 
-const _: () = assert!(size_of::<SlotLocation>() == 16);
+const _: () = assert!(size_of::<SlotLocation>() == 24);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiskKey([u64; 2]);
@@ -224,10 +245,27 @@ impl DiskIndex {
             .copied()
     }
 
-    fn insert(&self, hash128: [u64; 2], loc: SlotLocation) {
+    fn insert_if(
+        &self,
+        hash128: [u64; 2],
+        loc: SlotLocation,
+        should_replace: impl FnOnce(&SlotLocation) -> bool,
+    ) -> bool {
         let mut shard = self.shards[Self::shard_idx(hash128)].write();
-        if shard.insert(DiskKey(hash128), loc).is_none() {
-            self.entries.fetch_add(1, Ordering::Relaxed);
+        match shard.entry(DiskKey(hash128)) {
+            hash_map::Entry::Vacant(slot) => {
+                slot.insert(loc);
+                self.entries.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            hash_map::Entry::Occupied(mut slot) => {
+                if should_replace(slot.get()) {
+                    slot.insert(loc);
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -337,6 +375,7 @@ struct WriteItem {
     key: CacheKey,
     hash128: [u64; 2],
     value: CacheValue,
+    ttl_epoch: u64,
     reinserted: bool,
     encoded_len: usize,
 }
@@ -464,7 +503,7 @@ impl Drop for ReadBytePermit {
     }
 }
 
-type ReadReply = Result<(CacheValue, ReadBytePermit), DiskReadOutcome>;
+type ReadReply = Result<(DiskReadHit, ReadBytePermit), DiskReadOutcome>;
 
 struct ReadJob {
     key: Arc<CacheKey>,
@@ -619,6 +658,7 @@ struct DiskShared {
     oldest_live_epoch: AtomicU64,
     used_bytes: AtomicU64,
     max_entries: u64,
+    crypto: EpochKeyRing,
     metrics: Arc<dyn DiskMetricsObserver>,
 }
 
@@ -662,6 +702,7 @@ impl DiskCache {
         config: &DiskCacheConfig,
         memory_size: u64,
         reserve_high_reads: bool,
+        ttl: Option<Ttl>,
         metrics: Arc<dyn DiskMetricsObserver>,
     ) -> eyre::Result<Self> {
         let max_entries =
@@ -695,7 +736,8 @@ impl DiskCache {
             region_bytes = REGION_SIZE,
             max_index_entries = max_entries,
             direct_io,
-            "opened ephemeral disk cache"
+            ttl_ms = ttl.as_ref().map(|ttl| ttl.policy().ttl_ms()),
+            "opened encrypted ephemeral disk cache"
         );
 
         let regions = (0..total_regions)
@@ -712,6 +754,7 @@ impl DiskCache {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(0),
             max_entries,
+            crypto: EpochKeyRing::new(ttl),
             metrics,
         });
 
@@ -766,11 +809,20 @@ impl DiskCache {
         priority: Priority,
         key: impl Into<Arc<CacheKey>>,
         hash128: [u64; 2],
-    ) -> Option<CacheValue> {
+    ) -> Option<DiskReadHit> {
         let Some(loc) = self.shared.index.get(hash128) else {
             self.shared.metrics.record_read(DiskReadOutcome::Miss);
             return None;
         };
+        if !self
+            .shared
+            .crypto
+            .is_epoch_live(self.shared.crypto.epoch_for_key(loc.key_id))
+        {
+            self.shared.index.remove_if(hash128, |cur| *cur == loc);
+            self.shared.metrics.record_read(DiskReadOutcome::Expired);
+            return None;
+        }
         let Some(rx) = self
             .read_queue
             .try_enqueue(priority, key.into(), hash128, loc)
@@ -779,15 +831,18 @@ impl DiskCache {
             return None;
         };
         match tokio::time::timeout(DISK_READ_TIMEOUT, rx).await {
-            Ok(Ok(Ok((value, _permit)))) => {
+            Ok(Ok(Ok((hit, _permit)))) => {
                 self.shared.metrics.record_read(DiskReadOutcome::Hit);
-                Some(value)
+                Some(hit)
             }
             Ok(Ok(Err(outcome))) => {
                 self.shared.metrics.record_read(outcome);
                 None
             }
-            Ok(Err(_)) => None,
+            Ok(Err(_)) => {
+                self.shared.metrics.record_read(DiskReadOutcome::Error);
+                None
+            }
             Err(_) => {
                 self.shared.metrics.record_read(DiskReadOutcome::Shed);
                 None
@@ -800,24 +855,46 @@ impl DiskCache {
         key: CacheKey,
         hash128: [u64; 2],
         value: CacheValue,
+        ttl_epoch: u64,
         from_main: bool,
     ) {
-        let reinserted = if let Some(origin_epoch) =
-            self.shared.index.get(hash128).and_then(|loc| {
-                self.shared.regions[loc.region_id as usize].live_write_epoch(loc.generation)
+        let ttl_now = self
+            .shared
+            .crypto
+            .ttl()
+            .map(|ttl| (ttl.policy(), ttl.now_ms()));
+        let is_live = |ep| ttl_now.is_none_or(|(policy, now_ms)| policy.is_epoch_live(ep, now_ms));
+        if !is_live(ttl_epoch) {
+            self.shared.metrics.record_write(DiskWriteOutcome::Expired);
+            return;
+        }
+
+        let reinserted = if let Some((resident_ttl_epoch, origin_write_epoch)) = self
+            .shared
+            .index
+            .get(hash128)
+            .map(|loc| (loc, self.shared.crypto.epoch_for_key(loc.key_id)))
+            .filter(|(_, resident_ttl_epoch)| {
+                is_live(*resident_ttl_epoch) && *resident_ttl_epoch >= ttl_epoch
+            })
+            .and_then(|(loc, resident_ttl_epoch)| {
+                self.shared.regions[loc.region_id as usize]
+                    .live_write_epoch(loc.generation)
+                    .map(|origin| (resident_ttl_epoch, origin))
             }) {
-            let current_epoch = self.shared.current_epoch.load(Ordering::Acquire);
-            let oldest_live = self.shared.oldest_live_epoch.load(Ordering::Acquire);
-            let live_span = current_epoch.saturating_sub(oldest_live);
+            let current_write_epoch = self.shared.current_epoch.load(Ordering::Acquire);
+            let oldest_live_write_epoch = self.shared.oldest_live_epoch.load(Ordering::Acquire);
+            let live_span = current_write_epoch.saturating_sub(oldest_live_write_epoch);
             let capacity_bytes = self.shared.regions.len() as u64 * REGION_SIZE;
             let near_capacity =
                 self.shared.used_bytes.load(Ordering::Relaxed) >= (capacity_bytes * 3) / 4;
             let near_index_cap =
                 self.shared.index.entry_count() >= (self.shared.max_entries * 3) / 4;
-            let under_pressure = near_capacity || near_index_cap || oldest_live > 1;
+            let under_pressure = near_capacity || near_index_cap || oldest_live_write_epoch > 1;
             if under_pressure
+                && resident_ttl_epoch == ttl_epoch
                 && live_span > 0
-                && origin_epoch <= oldest_live.saturating_add(live_span / 4)
+                && origin_write_epoch <= oldest_live_write_epoch.saturating_add(live_span / 4)
             {
                 true
             } else {
@@ -836,6 +913,7 @@ impl DiskCache {
             key,
             hash128,
             value,
+            ttl_epoch,
             reinserted,
             encoded_len,
         };
@@ -844,6 +922,15 @@ impl DiskCache {
                 .metrics
                 .record_write(DiskWriteOutcome::DroppedQueueFull);
         }
+    }
+
+    pub(crate) fn purge_expired_keys(&self) {
+        self.shared.crypto.purge_expired();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_keys(&self) -> u64 {
+        self.shared.crypto.active_keys()
     }
 
     pub(crate) fn stats(&self) -> DiskStats {
@@ -984,88 +1071,158 @@ fn entry_encoded_len(key: &CacheKey, value: &CacheValue) -> usize {
     ENTRY_HEADER_LEN + key.kind.len() + key.object.len() + value.replica.len() + value.data.len()
 }
 
-fn encode_entry(buf: &mut [u8], generation: u32, key: &CacheKey, value: &CacheValue) {
+fn entry_aad(region_id: u32, generation: u32, offset: u32, entry_len: u32) -> [u8; 20] {
+    let mut aad = [0u8; 20];
+    aad[0..4].copy_from_slice(&DISK_MAGIC);
+    aad[4..8].copy_from_slice(&region_id.to_be_bytes());
+    aad[8..12].copy_from_slice(&generation.to_be_bytes());
+    aad[12..16].copy_from_slice(&offset.to_be_bytes());
+    aad[16..20].copy_from_slice(&entry_len.to_be_bytes());
+    aad
+}
+
+fn write_inner_payload(dst: &mut [u8], key: &CacheKey, value: &CacheValue) {
     let kind = key.kind.as_bytes();
     let object = key.object.as_bytes();
     let replica = value.replica.as_bytes();
     let data = value.data.as_ref();
 
-    buf[0..4].copy_from_slice(&DISK_MAGIC);
-    buf[4..8].copy_from_slice(&generation.to_be_bytes());
-    buf[16..18].copy_from_slice(&(kind.len() as u16).to_be_bytes());
-    buf[18..20].copy_from_slice(&(object.len() as u16).to_be_bytes());
-    buf[20..22].copy_from_slice(&(replica.len() as u16).to_be_bytes());
-    buf[22..24].copy_from_slice(&0u16.to_be_bytes());
-    buf[24..32].copy_from_slice(&key.range.start.to_be_bytes());
-    buf[32..40].copy_from_slice(&key.range.end.to_be_bytes());
-    buf[40..48].copy_from_slice(&value.object_size.to_be_bytes());
-    buf[48..52].copy_from_slice(&value.mtime.to_be_bytes());
-    buf[52..56].copy_from_slice(&value.cached_at.to_be_bytes());
-    buf[56..60].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    dst[0..2].copy_from_slice(&(kind.len() as u16).to_be_bytes());
+    dst[2..4].copy_from_slice(&(object.len() as u16).to_be_bytes());
+    dst[4..6].copy_from_slice(&(replica.len() as u16).to_be_bytes());
+    dst[6..8].copy_from_slice(&0u16.to_be_bytes());
+    dst[8..16].copy_from_slice(&key.range.start.to_be_bytes());
+    dst[16..24].copy_from_slice(&key.range.end.to_be_bytes());
+    dst[24..32].copy_from_slice(&value.object_size.to_be_bytes());
+    dst[32..36].copy_from_slice(&value.mtime.to_be_bytes());
+    dst[36..40].copy_from_slice(&value.cached_at.to_be_bytes());
+    dst[40..44].copy_from_slice(&(data.len() as u32).to_be_bytes());
 
-    let mut pos = ENTRY_HEADER_LEN;
-    buf[pos..pos + kind.len()].copy_from_slice(kind);
+    let mut pos = INNER_HEADER_LEN;
+    dst[pos..pos + kind.len()].copy_from_slice(kind);
     pos += kind.len();
-    buf[pos..pos + object.len()].copy_from_slice(object);
+    dst[pos..pos + object.len()].copy_from_slice(object);
     pos += object.len();
-    buf[pos..pos + replica.len()].copy_from_slice(replica);
+    dst[pos..pos + replica.len()].copy_from_slice(replica);
     pos += replica.len();
-    buf[pos..pos + data.len()].copy_from_slice(data);
+    dst[pos..pos + data.len()].copy_from_slice(data);
+}
 
-    let checksum = xxhash_rust::xxh3::xxh3_64(&buf[16..]);
-    buf[8..16].copy_from_slice(&checksum.to_be_bytes());
+#[expect(clippy::too_many_arguments, reason = "encodes and seals one disk slot")]
+fn encode_entry(
+    buf: &mut [u8],
+    region_id: u32,
+    generation: u32,
+    region_offset: u32,
+    key: &CacheKey,
+    value: &CacheValue,
+    ttl_epoch: u64,
+    crypto: &EpochKeyRing,
+) -> Result<u64, SealError> {
+    let entry_len = buf.len() as u32;
+    let aad = entry_aad(region_id, generation, region_offset, entry_len);
+    write_inner_payload(&mut buf[OUTER_HEADER_LEN..], key, value);
+    match crypto.seal_for_epoch(ttl_epoch, &aad, &mut buf[OUTER_HEADER_LEN..]) {
+        Ok(SealedHeader { key_id, nonce, tag }) => {
+            buf[0..4].copy_from_slice(&DISK_MAGIC);
+            buf[4..8].copy_from_slice(&generation.to_be_bytes());
+            buf[8..16].copy_from_slice(&key_id.to_be_bytes());
+            buf[16..28].copy_from_slice(&nonce);
+            buf[28..44].copy_from_slice(&tag);
+            Ok(key_id)
+        }
+        Err(err) => {
+            buf.zeroize();
+            Err(err)
+        }
+    }
 }
 
 enum DecodeError {
     Corrupt,
     KeyMismatch,
+    Expired,
 }
 
-fn decode_entry(
-    buf: AlignedBuf,
+fn parse_and_decrypt_outer(
+    buf: &mut AlignedBuf,
     lead: usize,
-    entry_len: usize,
-    expected_gen: u32,
-    expected_key: &CacheKey,
-) -> Result<CacheValue, DecodeError> {
+    loc: SlotLocation,
+    crypto: &EpochKeyRing,
+) -> Result<(usize, usize), DecodeError> {
+    let entry_len = loc.len as usize;
     if entry_len < ENTRY_HEADER_LEN {
         return Err(DecodeError::Corrupt);
     }
-    let slice = buf.as_slice();
-    let raw = slice
-        .get(lead..lead + entry_len)
+    let (nonce, tag) = {
+        let slice = buf.as_slice();
+        let raw = slice
+            .get(lead..lead + entry_len)
+            .ok_or(DecodeError::Corrupt)?;
+        if raw[0..4] != DISK_MAGIC {
+            return Err(DecodeError::Corrupt);
+        }
+        let generation = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+        if generation != loc.generation {
+            return Err(DecodeError::Corrupt);
+        }
+        let key_id = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+        if key_id != loc.key_id {
+            return Err(DecodeError::Corrupt);
+        }
+        let nonce: [u8; DISK_AEAD_NONCE_LEN] = raw[16..28].try_into().unwrap();
+        let tag: [u8; DISK_AEAD_TAG_LEN] = raw[28..44].try_into().unwrap();
+        (nonce, tag)
+    };
+
+    let aad = entry_aad(loc.region_id, loc.generation, loc.offset, loc.len);
+    let body_start = lead + OUTER_HEADER_LEN;
+    let body_len = entry_len - OUTER_HEADER_LEN;
+    crypto
+        .open_in_place(
+            loc.key_id,
+            nonce,
+            &aad,
+            &tag,
+            &mut buf.as_mut_slice()[body_start..body_start + body_len],
+        )
+        .map_err(|err| match err {
+            OpenError::Expired => DecodeError::Expired,
+            OpenError::Corrupt => DecodeError::Corrupt,
+        })?;
+    Ok((body_start, body_len))
+}
+
+fn decode_entry(
+    mut buf: AlignedBuf,
+    lead: usize,
+    loc: SlotLocation,
+    expected_key: &CacheKey,
+    crypto: &EpochKeyRing,
+) -> Result<DiskReadHit, DecodeError> {
+    let (body_start, body_len) = parse_and_decrypt_outer(&mut buf, lead, loc, crypto)?;
+    let raw = buf
+        .as_slice()
+        .get(body_start..body_start + body_len)
         .ok_or(DecodeError::Corrupt)?;
 
-    if raw[0..4] != DISK_MAGIC {
-        return Err(DecodeError::Corrupt);
-    }
-    let generation = u32::from_be_bytes(raw[4..8].try_into().unwrap());
-    if generation != expected_gen {
-        return Err(DecodeError::Corrupt);
-    }
-    let expected_checksum = u64::from_be_bytes(raw[8..16].try_into().unwrap());
-    let actual_checksum = xxhash_rust::xxh3::xxh3_64(&raw[16..]);
-    if actual_checksum != expected_checksum {
-        return Err(DecodeError::Corrupt);
-    }
+    let kind_len = usize::from(u16::from_be_bytes(raw[0..2].try_into().unwrap()));
+    let object_len = usize::from(u16::from_be_bytes(raw[2..4].try_into().unwrap()));
+    let replica_len = usize::from(u16::from_be_bytes(raw[4..6].try_into().unwrap()));
+    let range_start = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    let range_end = u64::from_be_bytes(raw[16..24].try_into().unwrap());
+    let object_size = u64::from_be_bytes(raw[24..32].try_into().unwrap());
+    let mtime = u32::from_be_bytes(raw[32..36].try_into().unwrap());
+    let cached_at = u32::from_be_bytes(raw[36..40].try_into().unwrap());
+    let data_len = u32::from_be_bytes(raw[40..44].try_into().unwrap()) as usize;
 
-    let kind_len = usize::from(u16::from_be_bytes(raw[16..18].try_into().unwrap()));
-    let object_len = usize::from(u16::from_be_bytes(raw[18..20].try_into().unwrap()));
-    let replica_len = usize::from(u16::from_be_bytes(raw[20..22].try_into().unwrap()));
-    let range_start = u64::from_be_bytes(raw[24..32].try_into().unwrap());
-    let range_end = u64::from_be_bytes(raw[32..40].try_into().unwrap());
-    let object_size = u64::from_be_bytes(raw[40..48].try_into().unwrap());
-    let mtime = u32::from_be_bytes(raw[48..52].try_into().unwrap());
-    let cached_at = u32::from_be_bytes(raw[52..56].try_into().unwrap());
-    let data_len = u32::from_be_bytes(raw[56..60].try_into().unwrap()) as usize;
-
-    let total = ENTRY_HEADER_LEN
+    let total = INNER_HEADER_LEN
         .checked_add(kind_len)
         .and_then(|n| n.checked_add(object_len))
         .and_then(|n| n.checked_add(replica_len))
         .and_then(|n| n.checked_add(data_len))
         .ok_or(DecodeError::Corrupt)?;
-    if total != entry_len
+    if total != body_len
         || object_size > MAX_OBJECT_SIZE
         || data_len > PAGE_SIZE as usize
         || kind_len == 0
@@ -1078,10 +1235,10 @@ fn decode_entry(
         return Err(DecodeError::Corrupt);
     }
 
-    let kind_start = ENTRY_HEADER_LEN;
+    let kind_start = INNER_HEADER_LEN;
     let object_start = kind_start + kind_len;
     let replica_start = object_start + object_len;
-    let data_start_in_entry = replica_start + replica_len;
+    let data_start_in_body = replica_start + replica_len;
 
     if range_start != expected_key.range.start
         || range_end != expected_key.range.end
@@ -1091,12 +1248,12 @@ fn decode_entry(
         return Err(DecodeError::KeyMismatch);
     }
 
-    let replica_str = std::str::from_utf8(&raw[replica_start..data_start_in_entry])
+    let replica_str = std::str::from_utf8(&raw[replica_start..data_start_in_body])
         .map_err(|_| DecodeError::Corrupt)?;
     let replica =
         ReplicaName::new(CompactString::new(replica_str)).map_err(|_| DecodeError::Corrupt)?;
 
-    let data_start = lead + data_start_in_entry;
+    let data_start = body_start + data_start_in_body;
     let data_end = data_start + data_len;
     let data = if data_len == 0 {
         Bytes::new()
@@ -1107,12 +1264,15 @@ fn decode_entry(
         Bytes::from_owner(buf).slice(data_start..data_end)
     };
 
-    Ok(CacheValue {
-        replica,
-        mtime,
-        data,
-        object_size,
-        cached_at,
+    Ok(DiskReadHit {
+        value: CacheValue {
+            replica,
+            mtime,
+            data,
+            object_size,
+            cached_at,
+        },
+        epoch: crypto.epoch_for_key(loc.key_id),
     })
 }
 
@@ -1126,6 +1286,15 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
             permit,
         } = job;
         if reply.is_closed() {
+            continue;
+        }
+
+        if !shared
+            .crypto
+            .is_epoch_live(shared.crypto.epoch_for_key(loc.key_id))
+        {
+            shared.index.remove_if(hash128, |cur| *cur == loc);
+            let _ = reply.send(Err(DiskReadOutcome::Expired));
             continue;
         }
 
@@ -1151,12 +1320,16 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
                 shared
                     .metrics
                     .record_io("read", aligned_len as u64, elapsed);
-                match decode_entry(buf, lead, loc.len as usize, loc.generation, &key) {
-                    Ok(value) => {
-                        let _ = reply.send(Ok((value, permit)));
+                match decode_entry(buf, lead, loc, &key, &shared.crypto) {
+                    Ok(hit) => {
+                        let _ = reply.send(Ok((hit, permit)));
                     }
                     Err(DecodeError::KeyMismatch) => {
                         let _ = reply.send(Err(DiskReadOutcome::Miss));
+                    }
+                    Err(DecodeError::Expired) => {
+                        shared.index.remove_if(hash128, |cur| *cur == loc);
+                        let _ = reply.send(Err(DiskReadOutcome::Expired));
                     }
                     Err(DecodeError::Corrupt) => {
                         shared.index.remove_if(hash128, |cur| *cur == loc);
@@ -1189,6 +1362,7 @@ struct StagedEntry {
     hash128: [u64; 2],
     offset_in_buf: u32,
     len: u32,
+    key_id: u64,
     reinserted: bool,
 }
 
@@ -1343,15 +1517,28 @@ impl<'a> WriterState<'a> {
                         generation: self.active_gen,
                         offset: base_offset + entry.offset_in_buf,
                         len: entry.len,
+                        key_id: entry.key_id,
                     };
-                    self.shared.index.insert(entry.hash128, loc);
-                    self.region_hashes[region_idx].push(entry.hash128);
-                    self.total_region_hashes += 1;
-                    self.shared.metrics.record_write(if entry.reinserted {
-                        DiskWriteOutcome::Reinserted
-                    } else {
-                        DiskWriteOutcome::Written
+                    let new_epoch = self.shared.crypto.epoch_for_key(loc.key_id);
+                    let published = self.shared.index.insert_if(entry.hash128, loc, |cur| {
+                        let cur_live = self.shared.regions[cur.region_id as usize]
+                            .live_write_epoch(cur.generation)
+                            .is_some();
+                        !cur_live || new_epoch >= self.shared.crypto.epoch_for_key(cur.key_id)
                     });
+                    if published {
+                        self.region_hashes[region_idx].push(entry.hash128);
+                        self.total_region_hashes += 1;
+                        self.shared.metrics.record_write(if entry.reinserted {
+                            DiskWriteOutcome::Reinserted
+                        } else {
+                            DiskWriteOutcome::Written
+                        });
+                    } else {
+                        self.shared
+                            .metrics
+                            .record_write(DiskWriteOutcome::SkippedResident);
+                    }
                 }
                 self.region_offset += aligned_len as u32;
                 self.buf_len = 0;
@@ -1372,11 +1559,31 @@ impl<'a> WriterState<'a> {
         }
     }
 
+    fn has_fresher_resident(&self, hash128: [u64; 2], ttl_epoch: u64) -> bool {
+        self.shared.crypto.ttl().is_some()
+            && self.shared.index.get(hash128).is_some_and(|cur| {
+                self.shared.regions[cur.region_id as usize]
+                    .live_write_epoch(cur.generation)
+                    .is_some()
+                    && self.shared.crypto.epoch_for_key(cur.key_id) > ttl_epoch
+            })
+    }
+
     fn stage_item(&mut self, item: &WriteItem) {
         let entry_len = item.encoded_len;
         if entry_len > WRITE_BUF_BYTES {
             debug!(entry_len, "entry exceeds write buffer; skipping disk write");
             self.shared.metrics.record_write(DiskWriteOutcome::Error);
+            return;
+        }
+        if !self.shared.crypto.is_epoch_live(item.ttl_epoch) {
+            self.shared.metrics.record_write(DiskWriteOutcome::Expired);
+            return;
+        }
+        if self.has_fresher_resident(item.hash128, item.ttl_epoch) {
+            self.shared
+                .metrics
+                .record_write(DiskWriteOutcome::SkippedResident);
             return;
         }
 
@@ -1393,6 +1600,12 @@ impl<'a> WriterState<'a> {
 
         if need_flush_for_buf || need_flush_for_region || need_flush_for_entries {
             self.flush_staging();
+            if self.has_fresher_resident(item.hash128, item.ttl_epoch) {
+                self.shared
+                    .metrics
+                    .record_write(DiskWriteOutcome::SkippedResident);
+                return;
+            }
         }
 
         let single_end =
@@ -1404,12 +1617,37 @@ impl<'a> WriterState<'a> {
         }
 
         let offset_in_buf = self.buf_len;
+        let region_entry_offset = self.region_offset + offset_in_buf as u32;
         let slice = &mut self.staging.as_mut_slice()[offset_in_buf..offset_in_buf + entry_len];
-        encode_entry(slice, self.active_gen, &item.key, &item.value);
+        let key_id = match encode_entry(
+            slice,
+            self.active_region,
+            self.active_gen,
+            region_entry_offset,
+            &item.key,
+            &item.value,
+            item.ttl_epoch,
+            &self.shared.crypto,
+        ) {
+            Ok(key_id) => key_id,
+            Err(SealError::Expired) => {
+                self.shared.metrics.record_write(DiskWriteOutcome::Expired);
+                return;
+            }
+            Err(SealError::Failed) => {
+                warn!(
+                    ttl_epoch = item.ttl_epoch,
+                    "failed to encrypt disk cache entry; skipping write"
+                );
+                self.shared.metrics.record_write(DiskWriteOutcome::Error);
+                return;
+            }
+        };
         self.staged.push(StagedEntry {
             hash128: item.hash128,
             offset_in_buf: offset_in_buf as u32,
             len: entry_len as u32,
+            key_id,
             reinserted: item.reinserted,
         });
         self.buf_len += entry_len;
@@ -1417,6 +1655,7 @@ impl<'a> WriterState<'a> {
 }
 
 fn writer_loop(shared: &DiskShared, queue: &WriteQueue) {
+    let _abort_on_panic = shared.crypto.ttl().map(|_| AbortOnPanic);
     let mut state = WriterState::new(shared);
 
     while let Some(first) = queue.pop_blocking() {
@@ -1442,6 +1681,7 @@ mod tests {
     use std::{
         collections::VecDeque,
         os::unix::fs::FileExt,
+        path::Path,
         sync::{
             Arc,
             atomic::{AtomicU64, Ordering},
@@ -1455,16 +1695,17 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver, DiskReadOutcome,
-        DiskReclaimReason, DiskShared, DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN,
-        MIN_INDEX_ENTRIES, REGION_SIZE, ReadQueue, RegionState, SlotLocation, WriteCommand,
-        WriteItem, WriteQueue, WriterState, decode_entry, encode_entry, entry_encoded_len,
-        resolve_max_index_entries, zeroed_aligned_buf,
+        DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver, DiskReadHit,
+        DiskReadOutcome, DiskReclaimReason, DiskShared, DiskWriteOutcome,
+        ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN, MIN_INDEX_ENTRIES, REGION_SIZE, ReadQueue,
+        RegionState, SlotLocation, WriteCommand, WriteItem, WriteQueue, WriterState, decode_entry,
+        encode_entry, entry_encoded_len, resolve_max_index_entries, zeroed_aligned_buf,
     };
     use crate::{
         cache::{
             CacheKey, CacheValue, DiskCacheConfig, DiskCapacity, hash_key_128,
             memory::IdentityBuildHasher,
+            ttl::{CacheClock, EpochKeyRing, SealError, Ttl, TtlPolicy},
         },
         service::PAGE_SIZE,
         types::{ObjectKey, ObjectKind, Priority, ReplicaName},
@@ -1477,8 +1718,10 @@ mod tests {
         skipped_resident: AtomicU64,
         reinserted: AtomicU64,
         dropped_queue_full: AtomicU64,
+        write_expired: AtomicU64,
         hits: AtomicU64,
         misses: AtomicU64,
+        read_expired: AtomicU64,
         corrupt: AtomicU64,
         reclaims_capacity: AtomicU64,
         reclaims_index: AtomicU64,
@@ -1505,6 +1748,9 @@ mod tests {
                 DiskWriteOutcome::DroppedQueueFull => {
                     self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
                 }
+                DiskWriteOutcome::Expired => {
+                    self.write_expired.fetch_add(1, Ordering::Relaxed);
+                }
                 DiskWriteOutcome::Error => {}
             }
         }
@@ -1516,6 +1762,9 @@ mod tests {
                 }
                 DiskReadOutcome::Miss => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
+                }
+                DiskReadOutcome::Expired => {
+                    self.read_expired.fetch_add(1, Ordering::Relaxed);
                 }
                 DiskReadOutcome::Corrupt => {
                     self.corrupt.fetch_add(1, Ordering::Relaxed);
@@ -1564,6 +1813,7 @@ mod tests {
             },
             256 * 1024 * 1024,
             false,
+            None,
             obs.clone(),
         )
         .unwrap();
@@ -1589,7 +1839,7 @@ mod tests {
             .collect();
 
         for (key, value) in &pages {
-            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone(), false);
+            disk.enqueue_evicted(key.clone(), hash_key_128(key), value.clone(), 0, false);
         }
         disk.flush().await;
 
@@ -1602,7 +1852,7 @@ mod tests {
                 .read(Priority::Normal, key.clone(), hash_key_128(key))
                 .await
                 .expect("disk hit for full page");
-            assert_eq!(&actual, expected);
+            assert_eq!(&actual.value, expected);
         }
     }
 
@@ -1624,6 +1874,7 @@ mod tests {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(0),
             max_entries: 1000,
+            crypto: EpochKeyRing::new(None),
             metrics: obs.clone(),
         });
 
@@ -1637,6 +1888,7 @@ mod tests {
                 hash128: hash_key_128(key),
                 key: key.clone(),
                 value: value.clone(),
+                ttl_epoch: 0,
                 reinserted: false,
             };
             writer.stage_item(&item);
@@ -1661,10 +1913,10 @@ mod tests {
                 super::aligned_read_len(loc),
             )
             .unwrap();
-            let decoded = decode_entry(buf, lead, loc.len as usize, loc.generation, key)
+            let decoded = decode_entry(buf, lead, loc, key, &shared.crypto)
                 .ok()
                 .unwrap();
-            assert_eq!(&decoded, expected);
+            assert_eq!(&decoded.value, expected);
         }
 
         let disk = DiskCache {
@@ -1677,6 +1929,7 @@ mod tests {
             entries[0].0.clone(),
             hash_key_128(&entries[0].0),
             entries[0].1.clone(),
+            0,
             false,
         );
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
@@ -1696,6 +1949,7 @@ mod tests {
             },
             256 * 1024 * 1024,
             false,
+            None,
             obs.clone(),
         )
         .unwrap();
@@ -1705,31 +1959,34 @@ mod tests {
             hot_key.clone(),
             hash_key_128(&hot_key),
             hot_val.clone(),
+            0,
             false,
         );
         for i in 1..4u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
         }
         disk.flush().await;
 
         assert_eq!(
             disk.read(Priority::Normal, hot_key.clone(), hash_key_128(&hot_key))
                 .await
-                .expect("hot key readable in region 0"),
+                .expect("hot key readable in region 0")
+                .value,
             hot_val
         );
 
         // At 50% capacity (2 of 4 regions), re-evicting hot_key skips during cold warmup.
         for i in 4..8u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
         }
         disk.flush().await;
         disk.enqueue_evicted(
             hot_key.clone(),
             hash_key_128(&hot_key),
             hot_val.clone(),
+            0,
             false,
         );
         disk.flush().await;
@@ -1739,7 +1996,7 @@ mod tests {
         // Reaching >= 75% capacity activates oldest-quarter second-chance reinsertion.
         for i in 8..13u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
             if i == 11 {
                 disk.flush().await;
             }
@@ -1750,6 +2007,7 @@ mod tests {
             hot_key.clone(),
             hash_key_128(&hot_key),
             hot_val.clone(),
+            0,
             false,
         );
         disk.flush().await;
@@ -1757,7 +2015,7 @@ mod tests {
 
         for i in 13..18u64 {
             let (k, v) = make_entry(i, PAGE_SIZE as usize);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
             if i == 15 {
                 disk.flush().await;
             }
@@ -1779,7 +2037,7 @@ mod tests {
             .read(Priority::Normal, hot_key.clone(), hash_key_128(&hot_key))
             .await
             .expect("reinserted hot key survived region 0 reclaim");
-        assert_eq!(survived, hot_val);
+        assert_eq!(survived.value, hot_val);
     }
 
     #[tokio::test]
@@ -1795,13 +2053,14 @@ mod tests {
             },
             256 * 1024 * 1024,
             false,
+            None,
             obs.clone(),
         )
         .unwrap();
 
         for i in 0..30u64 {
             let (k, v) = make_entry(i, 512);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
         }
         disk.flush().await;
         assert_eq!(obs.reclaims_index.load(Ordering::Relaxed), 0);
@@ -1813,6 +2072,7 @@ mod tests {
             hot_key.clone(),
             hash_key_128(&hot_key),
             hot_val.clone(),
+            0,
             false,
         );
         let (fresh_key, fresh_val) = make_entry(25, 512);
@@ -1820,6 +2080,7 @@ mod tests {
             fresh_key.clone(),
             hash_key_128(&fresh_key),
             fresh_val,
+            0,
             false,
         );
         disk.flush().await;
@@ -1830,7 +2091,7 @@ mod tests {
         // triggers IndexLimit reclaim of region 0 without yet reclaiming region 1.
         for i in 30..50u64 {
             let (k, v) = make_entry(i, 512);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
         }
         disk.flush().await;
 
@@ -1851,14 +2112,16 @@ mod tests {
         assert_eq!(
             disk.read(Priority::Normal, hot_key.clone(), hash_key_128(&hot_key))
                 .await
-                .expect("reinserted entry survives IndexLimit reclaim"),
+                .expect("reinserted entry survives IndexLimit reclaim")
+                .value,
             hot_val
         );
         let (recent_k, recent_v) = make_entry(49, 512);
         assert_eq!(
             disk.read(Priority::Normal, recent_k.clone(), hash_key_128(&recent_k))
                 .await
-                .expect("recent entry remains readable"),
+                .expect("recent entry remains readable")
+                .value,
             recent_v
         );
     }
@@ -1881,6 +2144,7 @@ mod tests {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(0),
             max_entries: 40,
+            crypto: EpochKeyRing::new(None),
             metrics: obs.clone(),
         };
 
@@ -1891,6 +2155,7 @@ mod tests {
             hash128: hash_key_128(&dup_k),
             key: dup_k,
             value: dup_v,
+            ttl_epoch: 0,
             reinserted: false,
         };
         for _ in 0..60 {
@@ -1918,6 +2183,7 @@ mod tests {
                 },
                 256 * 1024 * 1024,
                 true,
+                None,
                 obs.clone(),
             )
             .unwrap(),
@@ -1926,7 +2192,7 @@ mod tests {
         // Seed initial entries so concurrent readers observe real hits from the start.
         for id in 0..8u64 {
             let (k, v) = make_entry(id, 4 * 1024 * 1024);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
         }
         disk.flush().await;
 
@@ -1951,7 +2217,7 @@ mod tests {
                         let (k, expected) = make_entry(id, 4 * 1024 * 1024);
                         if let Some(actual) = disk.read(priority, k.clone(), hash_key_128(&k)).await
                         {
-                            assert_eq!(actual, expected);
+                            assert_eq!(actual.value, expected);
                             if obs.reclaims_capacity.load(Ordering::Relaxed) >= 1 {
                                 post_reclaim_hits.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1965,7 +2231,7 @@ mod tests {
         // readers run continuously across reclamation.
         for id in 8..64u64 {
             let (k, v) = make_entry(id, 4 * 1024 * 1024);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
             if id % 8 == 7 {
                 disk.flush().await;
             }
@@ -2057,17 +2323,35 @@ mod tests {
         #[case] payload_len: usize,
         #[case] expect_zero_copy: bool,
     ) {
+        let ring = EpochKeyRing::new(None);
         let (key, val) = make_entry(1, payload_len);
         let len = entry_encoded_len(&key, &val);
         let aligned = len.next_multiple_of(IO_ALIGN);
         let mut buf = zeroed_aligned_buf(aligned);
-        encode_entry(&mut buf.as_mut_slice()[..len], 1, &key, &val);
+        let key_id = encode_entry(
+            &mut buf.as_mut_slice()[..len],
+            0,
+            1,
+            0,
+            &key,
+            &val,
+            0,
+            &ring,
+        )
+        .expect("encode");
+        let loc = SlotLocation {
+            region_id: 0,
+            generation: 1,
+            offset: 0,
+            len: len as u32,
+            key_id,
+        };
 
         let expected_in_buf_addr = buf.as_slice().as_ptr() as usize + (len - payload_len);
-        let decoded = decode_entry(buf, 0, len, 1, &key).ok().expect("decode");
-        assert_eq!(decoded, val);
+        let decoded = decode_entry(buf, 0, loc, &key, &ring).ok().expect("decode");
+        assert_eq!(decoded.value, val);
         assert_eq!(
-            decoded.data.as_ptr() as usize == expected_in_buf_addr,
+            decoded.value.data.as_ptr() as usize == expected_in_buf_addr,
             expect_zero_copy,
             "payload_len={payload_len}"
         );
@@ -2112,10 +2396,16 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::no_ttl(None)]
+    #[case::with_ttl(Some(Duration::from_hours(24)))]
     #[tokio::test]
-    async fn corrupt_entry_is_evicted_from_index_and_repaired_on_rewrite() {
+    async fn corrupt_entry_is_evicted_from_index_and_repaired_on_rewrite(
+        #[case] ttl: Option<Duration>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let obs = Arc::new(TestObserver::default());
+        let (clock, _now_ms) = CacheClock::manual(0);
         let disk = DiskCache::open(
             &DiskCacheConfig {
                 path: dir.path().to_owned(),
@@ -2124,18 +2414,26 @@ mod tests {
             },
             256 * 1024 * 1024,
             false,
+            ttl.map(|d| Ttl::new(TtlPolicy::new(d).unwrap(), clock)),
             obs.clone(),
         )
         .unwrap();
 
-        let (key, val) = make_entry(7, 8192);
+        let (key, mut val) = make_entry(7, 8192);
+        let secret = b"CONFIDENTIAL-DISK-PAYLOAD-MARKER-7777";
+        val.data = Bytes::from_static(secret);
         let hash128 = hash_key_128(&key);
-        disk.enqueue_evicted(key.clone(), hash128, val.clone(), false);
+        disk.enqueue_evicted(key.clone(), hash128, val.clone(), 0, false);
         disk.flush().await;
+        assert_raw_disk_hides_plaintext(
+            &disk,
+            &[key.kind.as_bytes(), key.object.as_bytes(), secret],
+        );
         assert_eq!(
             disk.read(Priority::Normal, key.clone(), hash128)
                 .await
-                .expect("initial hit"),
+                .expect("initial hit")
+                .value,
             val
         );
 
@@ -2158,8 +2456,9 @@ mod tests {
                 .is_none()
         );
         assert_eq!(obs.corrupt.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.read_expired.load(Ordering::Relaxed), 0);
 
-        disk.enqueue_evicted(key.clone(), hash128, val.clone(), false);
+        disk.enqueue_evicted(key.clone(), hash128, val.clone(), 0, false);
         disk.flush().await;
 
         // A delayed corrupt report for the old offset must not evict the repaired entry in the
@@ -2170,7 +2469,8 @@ mod tests {
         assert_eq!(
             disk.read(Priority::Normal, key.clone(), hash128)
                 .await
-                .expect("repaired entry readable after corrupt eviction"),
+                .expect("repaired entry readable after corrupt eviction")
+                .value,
             val
         );
     }
@@ -2184,6 +2484,7 @@ mod tests {
             generation: 1,
             offset: 0,
             len: 64,
+            key_id: 0,
         };
         let enqueue = |priority, id| {
             let (key, val) = make_entry(id, 64);
@@ -2200,9 +2501,27 @@ mod tests {
         // Dequeue both normal jobs and send completed payloads without draining rx1/rx2:
         // byte budget remains occupied until the caller receives or drops the oneshot.
         let job1 = queue.pop_blocking().unwrap();
-        job1.reply.send(Ok((val1, job1.permit))).ok().unwrap();
+        job1.reply
+            .send(Ok((
+                DiskReadHit {
+                    value: val1,
+                    epoch: 0,
+                },
+                job1.permit,
+            )))
+            .ok()
+            .unwrap();
         let job2 = queue.pop_blocking().unwrap();
-        job2.reply.send(Ok((val2, job2.permit))).ok().unwrap();
+        job2.reply
+            .send(Ok((
+                DiskReadHit {
+                    value: val2,
+                    epoch: 0,
+                },
+                job2.permit,
+            )))
+            .ok()
+            .unwrap();
         assert!(enqueue(Priority::Normal, 4).0.is_none());
 
         // High still has its 4 KiB reserve available even while Normal's undrained completions fill
@@ -2251,16 +2570,19 @@ mod tests {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(3 * REGION_SIZE),
             max_entries: 100,
+            crypto: EpochKeyRing::new(None),
             metrics: obs.clone(),
         });
-        shared.index.insert(
+        shared.index.insert_if(
             hash_key_128(&reinsert_k),
             SlotLocation {
                 region_id: 0,
                 generation: 1,
                 offset: 0,
                 len: item_len as u32,
+                key_id: 0,
             },
+            |_| true,
         );
 
         let disk = DiskCache {
@@ -2273,7 +2595,7 @@ mod tests {
         // Two small-queue evictions fill the unprotected 50% cap; a third is dropped.
         for id in [11u64, 12] {
             let (k, v) = make_entry(id, 512);
-            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, false);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, 0, false);
         }
         assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 0);
 
@@ -2282,6 +2604,7 @@ mod tests {
             dropped_small_k.clone(),
             hash_key_128(&dropped_small_k),
             dropped_small_v,
+            0,
             false,
         );
         assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 1);
@@ -2289,11 +2612,12 @@ mod tests {
         // A main eviction and an oldest-quarter reinsert (even with from_main=false) both fit in
         // the reserved upper half, then a further main eviction drops at 100%.
         let (main_k, main_v) = make_entry(14, 512);
-        disk.enqueue_evicted(main_k.clone(), hash_key_128(&main_k), main_v, true);
+        disk.enqueue_evicted(main_k.clone(), hash_key_128(&main_k), main_v, 0, true);
         disk.enqueue_evicted(
             reinsert_k.clone(),
             hash_key_128(&reinsert_k),
             reinsert_v,
+            0,
             false,
         );
         assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 1);
@@ -2303,6 +2627,7 @@ mod tests {
             overflow_main_k.clone(),
             hash_key_128(&overflow_main_k),
             overflow_main_v,
+            0,
             true,
         );
         assert_eq!(obs.dropped_queue_full.load(Ordering::Relaxed), 2);
@@ -2343,6 +2668,7 @@ mod tests {
                             hash128: hash_key_128(&key),
                             key,
                             value,
+                            ttl_epoch: 0,
                             reinserted: false,
                             encoded_len: item_len,
                         };
@@ -2401,6 +2727,7 @@ mod tests {
                 hash128: hash_key_128(&key),
                 key,
                 value,
+                ttl_epoch: 0,
                 reinserted: false,
                 encoded_len: 64,
             };
@@ -2444,6 +2771,7 @@ mod tests {
                 generation: 1,
                 offset: 0,
                 len: 64,
+                key_id: 0,
             };
 
             for op in ops {
@@ -2502,7 +2830,7 @@ mod tests {
         }
 
         #[test]
-        fn prop_disk_entry_roundtrip_and_integrity(
+        fn prop_disk_entry_roundtrip_and_tamper_detection(
             kind in "[a-z0-9.-]{1,64}",
             object in "[a-zA-Z0-9/_.-]{1,1024}",
             replica in "[a-z0-9.-]{1,64}",
@@ -2514,9 +2842,15 @@ mod tests {
             data in collection::vec(any::<u8>(), 0..5000),
             lead in 0usize..4096,
             generation in 1u32..=u32::MAX,
+            region_id in 0u32..16,
+            with_ttl in any::<bool>(),
             corrupt_pos in any::<usize>(),
             corrupt_bit in 0u8..8,
         ) {
+            let (clock, _now) = CacheClock::manual(10_000_000);
+            let ttl = with_ttl.then(|| Ttl::new(TtlPolicy::new(Duration::from_hours(24)).unwrap(), clock));
+            let epoch = ttl.as_ref().map_or(0, Ttl::current_epoch);
+            let ring = EpochKeyRing::new(ttl);
             let key = CacheKey {
                 kind: ObjectKind::new(kind).unwrap(),
                 object: ObjectKey::new(object).unwrap(),
@@ -2532,27 +2866,427 @@ mod tests {
             let entry_len = entry_encoded_len(&key, &value);
             let aligned_len = (lead + entry_len).next_multiple_of(IO_ALIGN);
             let mut buf = zeroed_aligned_buf(aligned_len);
-            encode_entry(&mut buf.as_mut_slice()[lead..lead + entry_len], generation, &key, &value);
+            let key_id = encode_entry(
+                &mut buf.as_mut_slice()[lead..lead + entry_len],
+                region_id,
+                generation,
+                lead as u32,
+                &key,
+                &value,
+                epoch,
+                &ring,
+            )
+            .expect("encrypt");
+            let loc = SlotLocation {
+                region_id,
+                generation,
+                offset: lead as u32,
+                len: entry_len as u32,
+                key_id,
+            };
 
-            let mismatch_buf = buf.clone();
             let mut wrong_key = key.clone();
             wrong_key.range.end = end.wrapping_add(1);
             prop_assert!(matches!(
-                decode_entry(mismatch_buf, lead, entry_len, generation, &wrong_key),
+                decode_entry(buf.clone(), lead, loc, &wrong_key, &ring),
                 Err(DecodeError::KeyMismatch)
             ));
 
             let mut corrupt_buf = buf.clone();
             corrupt_buf.as_mut_slice()[lead + (corrupt_pos % entry_len)] ^= 1u8 << corrupt_bit;
             prop_assert!(matches!(
-                decode_entry(corrupt_buf, lead, entry_len, generation, &key),
+                decode_entry(corrupt_buf, lead, loc, &key, &ring),
                 Err(DecodeError::Corrupt)
             ));
 
-            let decoded = decode_entry(buf, lead, entry_len, generation, &key)
+            let mut moved_loc = loc;
+            moved_loc.offset = loc.offset.wrapping_add(IO_ALIGN as u32);
+            prop_assert!(matches!(
+                decode_entry(buf.clone(), lead, moved_loc, &key, &ring),
+                Err(DecodeError::Corrupt)
+            ));
+
+            let decoded = decode_entry(buf, lead, loc, &key, &ring)
                 .ok()
-                .expect("roundtrip decode");
-            prop_assert_eq!(decoded, value);
+                .expect("decrypt roundtrip");
+            prop_assert_eq!(decoded.value, value);
+            prop_assert_eq!(decoded.epoch, epoch);
         }
+    }
+
+    fn assert_raw_disk_hides_plaintext(disk: &DiskCache, needles: &[&[u8]]) {
+        let used = (disk.stats().used_bytes as usize).next_multiple_of(IO_ALIGN);
+        let aligned = super::read_aligned_exact_at(&disk.shared.file, 0, used).unwrap();
+        let raw_disk = aligned.as_slice();
+        for needle in needles {
+            assert!(
+                !raw_disk.windows(needle.len()).any(|w| w == *needle),
+                "plaintext leaked on disk: {}",
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
+
+    fn open_test_encrypted_disk(
+        dir: &Path,
+        clock: CacheClock,
+        policy: TtlPolicy,
+        obs: Arc<TestObserver>,
+    ) -> DiskCache {
+        DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.to_owned(),
+                capacity: DiskCapacity::Bytes(ByteSize::b(3 * REGION_SIZE)),
+                index_memory: None,
+            },
+            256 * 1024 * 1024,
+            false,
+            Some(Ttl::new(policy, clock)),
+            obs,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn encrypted_disk_hides_plaintext_and_crypto_shreds_mixed_age_regions_within_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let (clock, now_ms) = CacheClock::manual(0);
+        let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
+        let disk = open_test_encrypted_disk(dir.path(), clock, policy, obs.clone());
+
+        let secret_payload = b"TOP-SECRET-ENCRYPTED-PAYLOAD-9876543210";
+        let key_old = CacheKey {
+            kind: ObjectKind::new("tenant-secret-kind").unwrap(),
+            object: ObjectKey::new("customer/12345/sensitive-object-key").unwrap(),
+            range: 0..secret_payload.len() as u64,
+        };
+        let val_old = CacheValue {
+            replica: ReplicaName::new("private-replica-east").unwrap(),
+            mtime: 1_700_000_000,
+            data: Bytes::from_static(secret_payload),
+            object_size: secret_payload.len() as u64,
+            cached_at: 1_700_000_123,
+        };
+
+        // Two entries 12h apart in the same active region.
+        let hash_old = hash_key_128(&key_old);
+        disk.enqueue_evicted(key_old.clone(), hash_old, val_old.clone(), 0, false);
+        disk.flush().await;
+
+        let half_ttl_ms = policy.ttl_ms() / 2;
+        let half_epoch = policy.epoch_for(half_ttl_ms);
+        now_ms.store(half_ttl_ms, Ordering::Release);
+        let (key_new, val_new) = make_entry(42, 8192);
+        let hash_new = hash_key_128(&key_new);
+        disk.enqueue_evicted(
+            key_new.clone(),
+            hash_new,
+            val_new.clone(),
+            half_epoch,
+            false,
+        );
+        disk.flush().await;
+
+        assert_eq!(disk.stats().entries, 2);
+        assert_eq!(disk.active_keys(), 2);
+        assert_raw_disk_hides_plaintext(
+            &disk,
+            &[
+                b"tenant-secret-kind",
+                b"customer/12345/sensitive-object-key",
+                b"private-replica-east",
+                secret_payload,
+            ],
+        );
+
+        let hit_old = disk
+            .read(Priority::Normal, key_old.clone(), hash_old)
+            .await
+            .expect("old entry live before 24h");
+        assert_eq!((hit_old.value, hit_old.epoch), (val_old.clone(), 0));
+
+        now_ms.store(policy.ttl_ms(), Ordering::Release);
+        disk.purge_expired_keys();
+        assert_eq!(disk.active_keys(), 1);
+        assert!(
+            disk.read(Priority::Normal, key_old.clone(), hash_old)
+                .await
+                .is_none()
+        );
+        assert_eq!(obs.read_expired.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.corrupt.load(Ordering::Relaxed), 0);
+        assert_eq!(disk.stats().entries, 1);
+
+        let hit_new = disk
+            .read(Priority::Normal, key_new.clone(), hash_new)
+            .await
+            .expect("newer entry in mixed-age region survives epoch 0 crypto-shredding");
+        assert_eq!((hit_new.value, hit_new.epoch), (val_new, half_epoch));
+
+        let refreshed_epoch = policy.epoch_for(policy.ttl_ms());
+        let mut val_refreshed = val_old;
+        val_refreshed.data = Bytes::from_static(b"REFRESHED-AFTER-24H");
+        disk.enqueue_evicted(
+            key_old.clone(),
+            hash_old,
+            val_refreshed.clone(),
+            refreshed_epoch,
+            false,
+        );
+        disk.flush().await;
+        assert_eq!(
+            disk.read(Priority::Normal, key_old.clone(), hash_old)
+                .await
+                .expect("refreshed entry readable")
+                .value,
+            val_refreshed
+        );
+
+        now_ms.store(policy.ttl_ms() * 2, Ordering::Release);
+        disk.purge_expired_keys();
+        assert_eq!(disk.active_keys(), 0);
+        assert!(
+            disk.read(Priority::Normal, key_new, hash_new)
+                .await
+                .is_none()
+        );
+        assert!(
+            disk.read(Priority::Normal, key_old, hash_old)
+                .await
+                .is_none()
+        );
+        assert_eq!(obs.read_expired.load(Ordering::Relaxed), 3);
+        assert_eq!(obs.corrupt.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn disk_eviction_overwrites_older_or_expired_resident_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let (clock, now_ms) = CacheClock::manual(0);
+        let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
+        let disk = open_test_encrypted_disk(dir.path(), clock, policy, obs.clone());
+
+        let (key, val0) = make_entry(77, 1024);
+        let hash128 = hash_key_128(&key);
+        disk.enqueue_evicted(key.clone(), hash128, val0, 0, false);
+        disk.flush().await;
+
+        // Fresher epoch overwrites a live older-epoch entry instead of skipping as resident.
+        now_ms.store(policy.epoch_ms(), Ordering::Release);
+        let val1 = CacheValue {
+            data: Bytes::from(vec![0xEFu8; 1024]),
+            mtime: 1_700_000_999,
+            ..make_entry(77, 1024).1
+        };
+        disk.enqueue_evicted(key.clone(), hash128, val1.clone(), 1, false);
+        disk.flush().await;
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 0);
+        let hit = disk
+            .read(Priority::Normal, key.clone(), hash128)
+            .await
+            .expect("fresher epoch readable");
+        assert_eq!((hit.value, hit.epoch), (val1, 1));
+
+        // Expire without purging so DiskIndex still holds the stale SlotLocation, then rewrite.
+        now_ms.store(policy.epoch_expires_at(1), Ordering::Release);
+        let fresh_epoch = policy.epoch_for(now_ms.load(Ordering::Acquire));
+        let (_, mut val2) = make_entry(78, 1024);
+        val2.cached_at = 1_700_086_400;
+        disk.enqueue_evicted(key.clone(), hash128, val2.clone(), fresh_epoch, false);
+        disk.flush().await;
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 0);
+        let hit = disk
+            .read(Priority::Normal, key.clone(), hash128)
+            .await
+            .expect("fresh entry must overwrite expired resident index entry");
+        assert_eq!((&hit.value, hit.epoch), (&val2, fresh_epoch));
+
+        disk.enqueue_evicted(key, hash128, val2, 1, false);
+        assert_eq!(obs.write_expired.load(Ordering::Relaxed), 1);
+
+        // Out-of-order queued evictions (newer then older before flush) must not let the older
+        // epoch clobber the fresher entry at publish time.
+        let (key_ooo, val_older) = make_entry(79, 1024);
+        let hash_ooo = hash_key_128(&key_ooo);
+        let val_newer = CacheValue {
+            data: Bytes::from(vec![0xABu8; 1024]),
+            ..val_older.clone()
+        };
+        disk.enqueue_evicted(
+            key_ooo.clone(),
+            hash_ooo,
+            val_newer.clone(),
+            fresh_epoch,
+            false,
+        );
+        disk.enqueue_evicted(key_ooo.clone(), hash_ooo, val_older, fresh_epoch - 1, false);
+        disk.flush().await;
+        let hit = disk
+            .read(Priority::Normal, key_ooo, hash_ooo)
+            .await
+            .expect("newer queued entry preserved");
+        assert_eq!((hit.value, hit.epoch), (val_newer, fresh_epoch));
+    }
+
+    #[tokio::test]
+    async fn encrypted_disk_second_chance_reinsertion_preserves_original_ttl_and_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let (clock, now_ms) = CacheClock::manual(0);
+        let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
+        // max_entries = 40 -> max_entries_per_region = 20 across a 4-region ring.
+        let disk = DiskCache::open(
+            &DiskCacheConfig {
+                path: dir.path().to_owned(),
+                capacity: DiskCapacity::Bytes(ByteSize::b(4 * REGION_SIZE)),
+                index_memory: Some(ByteSize::b(40 * ESTIMATED_INDEX_BYTES_PER_ENTRY)),
+            },
+            256 * 1024 * 1024,
+            false,
+            Some(Ttl::new(policy, clock)),
+            obs.clone(),
+        )
+        .unwrap();
+
+        let (hot_key, hot_val) = make_entry(0, 512);
+        let hot_hash = hash_key_128(&hot_key);
+        disk.enqueue_evicted(hot_key.clone(), hot_hash, hot_val.clone(), 0, false);
+
+        let half_ttl = policy.ttl_ms() / 2;
+        let half_epoch = policy.epoch_for(half_ttl);
+        now_ms.store(half_ttl, Ordering::Release);
+        for i in 1..30u64 {
+            let (k, v) = make_entry(i, 512);
+            disk.enqueue_evicted(k.clone(), hash_key_128(&k), v, half_epoch, false);
+        }
+        disk.flush().await;
+
+        // Re-enqueue hot_key at t=12h with original epoch 0 under index pressure to trigger
+        // second-chance reinsertion.
+        disk.enqueue_evicted(hot_key.clone(), hot_hash, hot_val.clone(), 0, true);
+        disk.flush().await;
+        assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
+
+        let loc = disk
+            .shared
+            .index
+            .get(hot_hash)
+            .expect("reinserted entry indexed");
+        assert_eq!(
+            loc.key_id, 0,
+            "second-chance reinsertion must preserve original fetch epoch"
+        );
+
+        // An older-epoch eviction must not replace or reinsert over a fresher resident entry.
+        let (fresher_key, fresher_val) = make_entry(1, 512);
+        let fresher_hash = hash_key_128(&fresher_key);
+        disk.enqueue_evicted(fresher_key, fresher_hash, fresher_val, 0, true);
+        disk.flush().await;
+        assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            disk.shared.index.get(fresher_hash).unwrap().key_id,
+            half_epoch
+        );
+
+        now_ms.store(20 * 3_600_000, Ordering::Release);
+        let hit = disk
+            .read(Priority::Normal, hot_key.clone(), hot_hash)
+            .await
+            .expect("reinserted entry readable before original 24h TTL");
+        assert_eq!((hit.value, hit.epoch), (hot_val, 0));
+
+        now_ms.store(policy.ttl_ms(), Ordering::Release);
+        disk.purge_expired_keys();
+        assert!(
+            disk.read(Priority::Normal, hot_key, hot_hash)
+                .await
+                .is_none()
+        );
+        let (newer_key, newer_val) = make_entry(25, 512);
+        let newer_hit = disk
+            .read(
+                Priority::Normal,
+                newer_key.clone(),
+                hash_key_128(&newer_key),
+            )
+            .await
+            .expect("entry fetched at 12h survives 24h");
+        assert_eq!((newer_hit.value, newer_hit.epoch), (newer_val, half_epoch));
+    }
+
+    #[test]
+    fn writer_drops_expired_zeroizes_failed_seal_and_skips_stale_before_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let (clock, now_ms) = CacheClock::manual(0);
+        let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
+        let ttl = Ttl::new(policy, clock);
+
+        // Failed seal (expired epoch) must zeroize plaintext written into the staging slice.
+        let ring = EpochKeyRing::new(Some(ttl.clone()));
+        let (key_a, val_a) = make_entry(1, 512);
+        let entry_len = entry_encoded_len(&key_a, &val_a);
+        let mut buf = vec![0xAAu8; entry_len];
+        now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
+        assert_eq!(
+            encode_entry(&mut buf, 0, 1, 0, &key_a, &val_a, 0, &ring),
+            Err(SealError::Expired)
+        );
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // Reset clock to epoch 1 so epochs 0 and 1 are both live; configure max_entries = 2
+        // (1 entry per region across 3 regions) to force rollover and index pressure.
+        now_ms.store(policy.epoch_ms(), Ordering::Release);
+        let file = tempfile::tempfile_in(dir.path()).unwrap();
+        file.set_len(3 * REGION_SIZE).unwrap();
+        let regions: Box<[Arc<RegionState>]> =
+            (0..3).map(|_| Arc::new(RegionState::new())).collect();
+        regions[0].write_epoch.store(1, Ordering::Release);
+        let shared = DiskShared {
+            file,
+            index: DiskIndex::new(),
+            regions,
+            current_epoch: AtomicU64::new(1),
+            oldest_live_epoch: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(0),
+            max_entries: 2,
+            crypto: EpochKeyRing::new(Some(ttl)),
+            metrics: obs.clone(),
+        };
+        let mut writer = WriterState::new(&shared);
+        let make_item = |key: &CacheKey, value: &CacheValue, ttl_epoch| WriteItem {
+            encoded_len: entry_encoded_len(key, value),
+            hash128: hash_key_128(key),
+            key: key.clone(),
+            value: value.clone(),
+            ttl_epoch,
+            reinserted: false,
+        };
+
+        // 1. A(epoch 1) staged, then A(epoch 0) triggers flush and is skipped post-flush.
+        let (key_b, val_b) = make_entry(2, 512);
+        writer.stage_item(&make_item(&key_a, &val_a, 1));
+        writer.stage_item(&make_item(&key_a, &val_a, 0));
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
+
+        // 2. Fill index to 2/2 with B(epoch 1), then stage A(epoch 0): pre-reclaim freshness
+        // check skips A(epoch 0) without reclaiming region 0 or replacing A(epoch 1).
+        writer.stage_item(&make_item(&key_b, &val_b, 1));
+        writer.flush_staging();
+        writer.stage_item(&make_item(&key_a, &val_a, 0));
+        writer.flush_staging();
+        assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 2);
+        assert_eq!(obs.reclaims_index.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.index.get(hash_key_128(&key_a)).unwrap().key_id, 1);
+
+        // 3. Expired queued item is dropped in stage_item without writing.
+        now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
+        let (key_exp, val_exp) = make_entry(3, 512);
+        writer.stage_item(&make_item(&key_exp, &val_exp, 0));
+        assert_eq!(obs.write_expired.load(Ordering::Relaxed), 1);
+        assert!(shared.index.get(hash_key_128(&key_exp)).is_none());
     }
 }
