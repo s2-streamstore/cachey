@@ -117,6 +117,10 @@ impl TtlPolicy {
         self.sweep_interval
     }
 
+    pub(crate) const fn min_usable_ttl(self) -> Duration {
+        Duration::from_millis(self.effective_ttl_ms.saturating_sub(self.epoch_ms))
+    }
+
     pub(crate) const fn epoch_for(self, now_ms: u64) -> u64 {
         now_ms / self.epoch_ms
     }

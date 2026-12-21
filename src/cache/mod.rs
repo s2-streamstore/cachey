@@ -767,6 +767,10 @@ where
             .await
     }
 
+    pub(crate) fn min_usable_ttl(&self) -> Option<Duration> {
+        self.ttl.as_ref().map(|ttl| ttl.policy().min_usable_ttl())
+    }
+
     pub(crate) fn metrics_registry(&self) -> Registry {
         self.metrics.registry.clone()
     }

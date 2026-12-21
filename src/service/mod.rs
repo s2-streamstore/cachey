@@ -537,16 +537,16 @@ impl CacheyService {
                 backends.metrics.push(registry);
             }
         }
-        if let Some(ttl) = config.cache.ttl
-            && ttl <= config.download_limits.download_timeout
+        let cache = Arc::new(Cache::new(&config.cache, cache_layout)?);
+        if let Some(min_usable_ttl) = cache.min_usable_ttl()
+            && min_usable_ttl <= config.download_limits.download_timeout
         {
             tracing::warn!(
-                ttl_ms = ttl.as_millis() as u64,
+                min_usable_ttl_ms = min_usable_ttl.as_millis() as u64,
                 download_timeout_ms = config.download_limits.download_timeout.as_millis() as u64,
-                "cache TTL is not greater than download timeout; slow fetches may finish already expired"
+                "minimum usable cache TTL is not greater than download timeout; slow fetches may finish already expired"
             );
         }
-        let cache = Arc::new(Cache::new(&config.cache, cache_layout)?);
         backends.metrics.push(cache.metrics_registry());
         Ok(Self {
             cache,

@@ -1580,12 +1580,6 @@ impl<'a> WriterState<'a> {
             self.shared.metrics.record_write(DiskWriteOutcome::Expired);
             return;
         }
-        if self.has_fresher_resident(item.hash128, item.ttl_epoch) {
-            self.shared
-                .metrics
-                .record_write(DiskWriteOutcome::SkippedResident);
-            return;
-        }
 
         let max_entries_per_region = (self.shared.max_entries / 2).max(1);
         let active_entries =
@@ -1600,12 +1594,12 @@ impl<'a> WriterState<'a> {
 
         if need_flush_for_buf || need_flush_for_region || need_flush_for_entries {
             self.flush_staging();
-            if self.has_fresher_resident(item.hash128, item.ttl_epoch) {
-                self.shared
-                    .metrics
-                    .record_write(DiskWriteOutcome::SkippedResident);
-                return;
-            }
+        }
+        if self.has_fresher_resident(item.hash128, item.ttl_epoch) {
+            self.shared
+                .metrics
+                .record_write(DiskWriteOutcome::SkippedResident);
+            return;
         }
 
         let single_end =

@@ -9,8 +9,7 @@ High-performance read-through cache for object storage.
 - Fixed page size (16 MiB) – maps requested byte range to page-aligned lookups
 - Exact-range mode for small reads of large objects – caches just the requested range
 - Coalesces concurrent requests for the same cache entry
-- Makes hedged requests to manage tail latency of object storage
-- Can read replicas of the same object from multiple buckets
+- [Reads replicas across multiple buckets](docs/replica-reads.md) with latency-aware routing and hedging
 
 [Motivating context](https://www.reddit.com/r/databasedevelopment/comments/1nh1goo/cachey_a_readthrough_cache_for_s3)
 
