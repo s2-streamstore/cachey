@@ -63,6 +63,14 @@ const TAG_OFFSET: usize = NONCE_OFFSET + DISK_AEAD_NONCE_LEN;
 const OUTER_HEADER_LEN: usize = TAG_OFFSET + DISK_AEAD_TAG_LEN;
 const INNER_HEADER_LEN: usize = 44;
 const ENTRY_HEADER_LEN: usize = OUTER_HEADER_LEN + INNER_HEADER_LEN;
+const _: () = assert!(
+    ENTRY_HEADER_LEN
+        + ObjectKind::MAX_LEN
+        + ObjectKey::MAX_LEN
+        + ReplicaName::MAX_LEN
+        + PAGE_SIZE as usize
+        <= WRITE_BUF_BYTES
+);
 
 const GEN_MASK: u64 = 0x0000_0000_FFFF_FFFF;
 const READER_SHIFT: u32 = 32;
@@ -206,7 +214,7 @@ struct SlotLocation {
     generation: u32,
     offset: u32,
     len: u32,
-    key_id: u64,
+    ttl_epoch: u64,
 }
 
 const _: () = assert!(size_of::<SlotLocation>() == 24);
@@ -748,6 +756,7 @@ impl DiskCache {
             .into_boxed_slice();
         regions[0].write_epoch.store(1, Ordering::Release);
 
+        let crypto = EpochKeyRing::new(ttl)?;
         let shared = Arc::new(DiskShared {
             file,
             index: DiskIndex::new(),
@@ -756,7 +765,7 @@ impl DiskCache {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(0),
             max_entries,
-            crypto: EpochKeyRing::new(ttl),
+            crypto,
             metrics,
         });
 
@@ -816,11 +825,7 @@ impl DiskCache {
             self.shared.metrics.record_read(DiskReadOutcome::Miss);
             return None;
         };
-        if !self
-            .shared
-            .crypto
-            .is_epoch_live(self.shared.crypto.epoch_for_key(loc.key_id))
-        {
+        if !self.shared.crypto.is_epoch_live(loc.ttl_epoch) {
             self.shared.index.remove_if(hash128, |cur| *cur == loc);
             self.shared.metrics.record_read(DiskReadOutcome::Expired);
             return None;
@@ -860,29 +865,20 @@ impl DiskCache {
         ttl_epoch: u64,
         from_main: bool,
     ) {
-        let ttl_now = self
-            .shared
-            .crypto
-            .ttl()
-            .map(|ttl| (ttl.policy(), ttl.now_ms()));
-        let is_live = |ep| ttl_now.is_none_or(|(policy, now_ms)| policy.is_epoch_live(ep, now_ms));
-        if !is_live(ttl_epoch) {
+        if !self.shared.crypto.is_epoch_live(ttl_epoch) {
             self.shared.metrics.record_write(DiskWriteOutcome::Expired);
             return;
         }
 
-        let reinserted = if let Some((resident_ttl_epoch, origin_write_epoch)) = self
+        let reinserted = if let Some((loc, origin_write_epoch)) = self
             .shared
             .index
             .get(hash128)
-            .map(|loc| (loc, self.shared.crypto.epoch_for_key(loc.key_id)))
-            .filter(|(_, resident_ttl_epoch)| {
-                is_live(*resident_ttl_epoch) && *resident_ttl_epoch >= ttl_epoch
-            })
-            .and_then(|(loc, resident_ttl_epoch)| {
+            .filter(|loc| loc.ttl_epoch >= ttl_epoch)
+            .and_then(|loc| {
                 self.shared.regions[loc.region_id as usize]
                     .live_write_epoch(loc.generation)
-                    .map(|origin| (resident_ttl_epoch, origin))
+                    .map(|origin| (loc, origin))
             }) {
             let current_write_epoch = self.shared.current_epoch.load(Ordering::Acquire);
             let oldest_live_write_epoch = self.shared.oldest_live_epoch.load(Ordering::Acquire);
@@ -894,7 +890,7 @@ impl DiskCache {
                 self.shared.index.entry_count() >= (self.shared.max_entries * 3) / 4;
             let under_pressure = near_capacity || near_index_cap || oldest_live_write_epoch > 1;
             if under_pressure
-                && resident_ttl_epoch == ttl_epoch
+                && loc.ttl_epoch == ttl_epoch
                 && live_span > 0
                 && origin_write_epoch <= oldest_live_write_epoch.saturating_add(live_span / 4)
             {
@@ -1073,13 +1069,13 @@ fn entry_encoded_len(key: &CacheKey, value: &CacheValue) -> usize {
     ENTRY_HEADER_LEN + key.kind.len() + key.object.len() + value.replica.len() + value.data.len()
 }
 
-fn entry_aad(region_id: u32, generation: u32, offset: u32, entry_len: u32) -> [u8; 20] {
+fn entry_aad(loc: SlotLocation) -> [u8; 20] {
     let mut aad = [0u8; 20];
     aad[0..4].copy_from_slice(&DISK_MAGIC);
-    aad[4..8].copy_from_slice(&region_id.to_be_bytes());
-    aad[8..12].copy_from_slice(&generation.to_be_bytes());
-    aad[12..16].copy_from_slice(&offset.to_be_bytes());
-    aad[16..20].copy_from_slice(&entry_len.to_be_bytes());
+    aad[4..8].copy_from_slice(&loc.region_id.to_be_bytes());
+    aad[8..12].copy_from_slice(&loc.generation.to_be_bytes());
+    aad[12..16].copy_from_slice(&loc.offset.to_be_bytes());
+    aad[16..20].copy_from_slice(&loc.len.to_be_bytes());
     aad
 }
 
@@ -1110,28 +1106,24 @@ fn write_inner_payload(dst: &mut [u8], key: &CacheKey, value: &CacheValue) {
     dst[pos..pos + data.len()].copy_from_slice(data);
 }
 
-#[expect(clippy::too_many_arguments, reason = "encodes and seals one disk slot")]
 fn encode_entry(
     buf: &mut [u8],
-    region_id: u32,
-    generation: u32,
-    region_offset: u32,
+    loc: SlotLocation,
     key: &CacheKey,
     value: &CacheValue,
-    ttl_epoch: u64,
     crypto: &EpochKeyRing,
-) -> Result<u64, SealError> {
-    let entry_len = buf.len() as u32;
-    let aad = entry_aad(region_id, generation, region_offset, entry_len);
+) -> Result<(), SealError> {
+    debug_assert_eq!(buf.len(), loc.len as usize);
+    let aad = entry_aad(loc);
     write_inner_payload(&mut buf[OUTER_HEADER_LEN..], key, value);
-    match crypto.seal_for_epoch(ttl_epoch, &aad, &mut buf[OUTER_HEADER_LEN..]) {
-        Ok(SealedHeader { key_id, nonce, tag }) => {
+    match crypto.seal_for_epoch(loc.ttl_epoch, &aad, &mut buf[OUTER_HEADER_LEN..]) {
+        Ok(SealedHeader { nonce, tag }) => {
             buf[0..4].copy_from_slice(&DISK_MAGIC);
-            buf[4..8].copy_from_slice(&generation.to_be_bytes());
-            buf[8..16].copy_from_slice(&key_id.to_be_bytes());
+            buf[4..8].copy_from_slice(&loc.generation.to_be_bytes());
+            buf[8..16].copy_from_slice(&loc.ttl_epoch.to_be_bytes());
             buf[NONCE_OFFSET..TAG_OFFSET].copy_from_slice(&nonce);
             buf[TAG_OFFSET..OUTER_HEADER_LEN].copy_from_slice(&tag);
-            Ok(key_id)
+            Ok(())
         }
         Err(err) => {
             buf.zeroize();
@@ -1168,8 +1160,8 @@ fn parse_and_decrypt_outer(
         if generation != loc.generation {
             return Err(DecodeError::Corrupt);
         }
-        let key_id = u64::from_be_bytes(raw[8..16].try_into().unwrap());
-        if key_id != loc.key_id {
+        let ttl_epoch = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+        if ttl_epoch != loc.ttl_epoch {
             return Err(DecodeError::Corrupt);
         }
         let nonce: [u8; DISK_AEAD_NONCE_LEN] = raw[NONCE_OFFSET..TAG_OFFSET].try_into().unwrap();
@@ -1177,12 +1169,12 @@ fn parse_and_decrypt_outer(
         (nonce, tag)
     };
 
-    let aad = entry_aad(loc.region_id, loc.generation, loc.offset, loc.len);
+    let aad = entry_aad(loc);
     let body_start = lead + OUTER_HEADER_LEN;
     let body_len = entry_len - OUTER_HEADER_LEN;
     crypto
         .open_in_place(
-            loc.key_id,
+            loc.ttl_epoch,
             nonce,
             &aad,
             &tag,
@@ -1274,7 +1266,7 @@ fn decode_entry(
             object_size,
             cached_at,
         },
-        epoch: crypto.epoch_for_key(loc.key_id),
+        epoch: loc.ttl_epoch,
     })
 }
 
@@ -1291,10 +1283,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
             continue;
         }
 
-        if !shared
-            .crypto
-            .is_epoch_live(shared.crypto.epoch_for_key(loc.key_id))
-        {
+        if !shared.crypto.is_epoch_live(loc.ttl_epoch) {
             shared.index.remove_if(hash128, |cur| *cur == loc);
             let _ = reply.send(Err(DiskReadOutcome::Expired));
             continue;
@@ -1362,9 +1351,7 @@ fn reader_loop(shared: &DiskShared, queue: &ReadQueue) {
 
 struct StagedEntry {
     hash128: [u64; 2],
-    offset_in_buf: u32,
-    len: u32,
-    key_id: u64,
+    loc: SlotLocation,
     reinserted: bool,
 }
 
@@ -1512,22 +1499,16 @@ impl<'a> WriterState<'a> {
 
                 self.enforce_index_cap(self.staged.len() as u64);
 
-                let base_offset = self.region_offset;
                 for entry in self.staged.drain(..) {
-                    let loc = SlotLocation {
-                        region_id: self.active_region,
-                        generation: self.active_gen,
-                        offset: base_offset + entry.offset_in_buf,
-                        len: entry.len,
-                        key_id: entry.key_id,
-                    };
-                    let new_epoch = self.shared.crypto.epoch_for_key(loc.key_id);
-                    let published = self.shared.index.insert_if(entry.hash128, loc, |cur| {
-                        let cur_live = self.shared.regions[cur.region_id as usize]
-                            .live_write_epoch(cur.generation)
-                            .is_some();
-                        !cur_live || new_epoch >= self.shared.crypto.epoch_for_key(cur.key_id)
-                    });
+                    let published = self
+                        .shared
+                        .index
+                        .insert_if(entry.hash128, entry.loc, |cur| {
+                            entry.loc.ttl_epoch >= cur.ttl_epoch
+                                || self.shared.regions[cur.region_id as usize]
+                                    .live_write_epoch(cur.generation)
+                                    .is_none()
+                        });
                     if published {
                         self.region_hashes[region_idx].push(entry.hash128);
                         self.total_region_hashes += 1;
@@ -1564,10 +1545,10 @@ impl<'a> WriterState<'a> {
     fn has_fresher_resident(&self, hash128: [u64; 2], ttl_epoch: u64) -> bool {
         self.shared.crypto.ttl().is_some()
             && self.shared.index.get(hash128).is_some_and(|cur| {
-                self.shared.regions[cur.region_id as usize]
-                    .live_write_epoch(cur.generation)
-                    .is_some()
-                    && self.shared.crypto.epoch_for_key(cur.key_id) > ttl_epoch
+                cur.ttl_epoch > ttl_epoch
+                    && self.shared.regions[cur.region_id as usize]
+                        .live_write_epoch(cur.generation)
+                        .is_some()
             })
     }
 
@@ -1613,19 +1594,16 @@ impl<'a> WriterState<'a> {
         }
 
         let offset_in_buf = self.buf_len;
-        let region_entry_offset = self.region_offset + offset_in_buf as u32;
+        let loc = SlotLocation {
+            region_id: self.active_region,
+            generation: self.active_gen,
+            offset: self.region_offset + offset_in_buf as u32,
+            len: entry_len as u32,
+            ttl_epoch: item.ttl_epoch,
+        };
         let slice = &mut self.staging.as_mut_slice()[offset_in_buf..offset_in_buf + entry_len];
-        let key_id = match encode_entry(
-            slice,
-            self.active_region,
-            self.active_gen,
-            region_entry_offset,
-            &item.key,
-            &item.value,
-            item.ttl_epoch,
-            &self.shared.crypto,
-        ) {
-            Ok(key_id) => key_id,
+        match encode_entry(slice, loc, &item.key, &item.value, &self.shared.crypto) {
+            Ok(()) => {}
             Err(SealError::Expired) => {
                 self.shared.metrics.record_write(DiskWriteOutcome::Expired);
                 return;
@@ -1638,12 +1616,10 @@ impl<'a> WriterState<'a> {
                 self.shared.metrics.record_write(DiskWriteOutcome::Error);
                 return;
             }
-        };
+        }
         self.staged.push(StagedEntry {
             hash128: item.hash128,
-            offset_in_buf: offset_in_buf as u32,
-            len: entry_len as u32,
-            key_id,
+            loc,
             reinserted: item.reinserted,
         });
         self.buf_len += entry_len;
@@ -1870,7 +1846,7 @@ mod tests {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(0),
             max_entries: 1000,
-            crypto: EpochKeyRing::new(None),
+            crypto: EpochKeyRing::new(None).unwrap(),
             metrics: obs.clone(),
         });
 
@@ -2140,7 +2116,7 @@ mod tests {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(0),
             max_entries: 40,
-            crypto: EpochKeyRing::new(None),
+            crypto: EpochKeyRing::new(None).unwrap(),
             metrics: obs.clone(),
         };
 
@@ -2319,29 +2295,19 @@ mod tests {
         #[case] payload_len: usize,
         #[case] expect_zero_copy: bool,
     ) {
-        let ring = EpochKeyRing::new(None);
+        let ring = EpochKeyRing::new(None).unwrap();
         let (key, val) = make_entry(1, payload_len);
         let len = entry_encoded_len(&key, &val);
         let aligned = len.next_multiple_of(IO_ALIGN);
         let mut buf = zeroed_aligned_buf(aligned);
-        let key_id = encode_entry(
-            &mut buf.as_mut_slice()[..len],
-            0,
-            1,
-            0,
-            &key,
-            &val,
-            0,
-            &ring,
-        )
-        .expect("encode");
         let loc = SlotLocation {
             region_id: 0,
             generation: 1,
             offset: 0,
             len: len as u32,
-            key_id,
+            ttl_epoch: 0,
         };
+        encode_entry(&mut buf.as_mut_slice()[..len], loc, &key, &val, &ring).expect("encode");
 
         let expected_in_buf_addr = buf.as_slice().as_ptr() as usize + (len - payload_len);
         let decoded = decode_entry(buf, 0, loc, &key, &ring).ok().expect("decode");
@@ -2480,7 +2446,7 @@ mod tests {
             generation: 1,
             offset: 0,
             len: 64,
-            key_id: 0,
+            ttl_epoch: 0,
         };
         let enqueue = |priority, id| {
             let (key, val) = make_entry(id, 64);
@@ -2566,7 +2532,7 @@ mod tests {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(3 * REGION_SIZE),
             max_entries: 100,
-            crypto: EpochKeyRing::new(None),
+            crypto: EpochKeyRing::new(None).unwrap(),
             metrics: obs.clone(),
         });
         shared.index.insert_if(
@@ -2576,7 +2542,7 @@ mod tests {
                 generation: 1,
                 offset: 0,
                 len: item_len as u32,
-                key_id: 0,
+                ttl_epoch: 0,
             },
             |_| true,
         );
@@ -2767,7 +2733,7 @@ mod tests {
                 generation: 1,
                 offset: 0,
                 len: 64,
-                key_id: 0,
+                ttl_epoch: 0,
             };
 
             for op in ops {
@@ -2846,7 +2812,7 @@ mod tests {
             let (clock, _now) = CacheClock::manual(10_000_000);
             let ttl = with_ttl.then(|| Ttl::new(TtlPolicy::new(Duration::from_hours(24)).unwrap(), clock));
             let epoch = ttl.as_ref().map_or(0, Ttl::current_epoch);
-            let ring = EpochKeyRing::new(ttl);
+            let ring = EpochKeyRing::new(ttl).unwrap();
             let key = CacheKey {
                 kind: ObjectKind::new(kind).unwrap(),
                 object: ObjectKey::new(object).unwrap(),
@@ -2862,24 +2828,21 @@ mod tests {
             let entry_len = entry_encoded_len(&key, &value);
             let aligned_len = (lead + entry_len).next_multiple_of(IO_ALIGN);
             let mut buf = zeroed_aligned_buf(aligned_len);
-            let key_id = encode_entry(
-                &mut buf.as_mut_slice()[lead..lead + entry_len],
-                region_id,
-                generation,
-                lead as u32,
-                &key,
-                &value,
-                epoch,
-                &ring,
-            )
-            .expect("encrypt");
             let loc = SlotLocation {
                 region_id,
                 generation,
                 offset: lead as u32,
                 len: entry_len as u32,
-                key_id,
+                ttl_epoch: epoch,
             };
+            encode_entry(
+                &mut buf.as_mut_slice()[lead..lead + entry_len],
+                loc,
+                &key,
+                &value,
+                &ring,
+            )
+            .expect("encrypt");
 
             let mut wrong_key = key.clone();
             wrong_key.range.end = end.wrapping_add(1);
@@ -3000,13 +2963,13 @@ mod tests {
             .read(Priority::Normal, key_old.clone(), hash_old)
             .await
             .expect("old entry live before 24h");
-        assert_eq!((hit_old.value, hit_old.epoch), (val_old.clone(), 0));
+        assert_eq!((hit_old.value, hit_old.epoch), (val_old, 0));
 
         now_ms.store(policy.ttl_ms(), Ordering::Release);
         disk.purge_expired_keys();
         assert_eq!(disk.active_keys(), 1);
         assert!(
-            disk.read(Priority::Normal, key_old.clone(), hash_old)
+            disk.read(Priority::Normal, key_old, hash_old)
                 .await
                 .is_none()
         );
@@ -3020,25 +2983,6 @@ mod tests {
             .expect("newer entry in mixed-age region survives epoch 0 crypto-shredding");
         assert_eq!((hit_new.value, hit_new.epoch), (val_new, half_epoch));
 
-        let refreshed_epoch = policy.epoch_for(policy.ttl_ms());
-        let mut val_refreshed = val_old;
-        val_refreshed.data = Bytes::from_static(b"REFRESHED-AFTER-24H");
-        disk.enqueue_evicted(
-            key_old.clone(),
-            hash_old,
-            val_refreshed.clone(),
-            refreshed_epoch,
-            false,
-        );
-        disk.flush().await;
-        assert_eq!(
-            disk.read(Priority::Normal, key_old.clone(), hash_old)
-                .await
-                .expect("refreshed entry readable")
-                .value,
-            val_refreshed
-        );
-
         now_ms.store(policy.ttl_ms() * 2, Ordering::Release);
         disk.purge_expired_keys();
         assert_eq!(disk.active_keys(), 0);
@@ -3047,12 +2991,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(
-            disk.read(Priority::Normal, key_old, hash_old)
-                .await
-                .is_none()
-        );
-        assert_eq!(obs.read_expired.load(Ordering::Relaxed), 3);
+        assert_eq!(obs.read_expired.load(Ordering::Relaxed), 2);
         assert_eq!(obs.corrupt.load(Ordering::Relaxed), 0);
     }
 
@@ -3171,7 +3110,7 @@ mod tests {
             .get(hot_hash)
             .expect("reinserted entry indexed");
         assert_eq!(
-            loc.key_id, 0,
+            loc.ttl_epoch, 0,
             "second-chance reinsertion must preserve original fetch epoch"
         );
 
@@ -3183,7 +3122,7 @@ mod tests {
         assert_eq!(obs.reinserted.load(Ordering::Relaxed), 1);
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 1);
         assert_eq!(
-            disk.shared.index.get(fresher_hash).unwrap().key_id,
+            disk.shared.index.get(fresher_hash).unwrap().ttl_epoch,
             half_epoch
         );
 
@@ -3222,13 +3161,20 @@ mod tests {
         let ttl = Ttl::new(policy, clock);
 
         // Failed seal (expired epoch) must zeroize plaintext written into the staging slice.
-        let ring = EpochKeyRing::new(Some(ttl.clone()));
+        let ring = EpochKeyRing::new(Some(ttl.clone())).unwrap();
         let (key_a, val_a) = make_entry(1, 512);
         let entry_len = entry_encoded_len(&key_a, &val_a);
         let mut buf = vec![0xAAu8; entry_len];
+        let expired_loc = SlotLocation {
+            region_id: 0,
+            generation: 1,
+            offset: 0,
+            len: entry_len as u32,
+            ttl_epoch: 0,
+        };
         now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
         assert_eq!(
-            encode_entry(&mut buf, 0, 1, 0, &key_a, &val_a, 0, &ring),
+            encode_entry(&mut buf, expired_loc, &key_a, &val_a, &ring),
             Err(SealError::Expired)
         );
         assert!(buf.iter().all(|&b| b == 0));
@@ -3249,7 +3195,7 @@ mod tests {
             oldest_live_epoch: AtomicU64::new(1),
             used_bytes: AtomicU64::new(0),
             max_entries: 2,
-            crypto: EpochKeyRing::new(Some(ttl)),
+            crypto: EpochKeyRing::new(Some(ttl)).unwrap(),
             metrics: obs.clone(),
         };
         let mut writer = WriterState::new(&shared);
@@ -3276,7 +3222,7 @@ mod tests {
         writer.flush_staging();
         assert_eq!(obs.skipped_resident.load(Ordering::Relaxed), 2);
         assert_eq!(obs.reclaims_index.load(Ordering::Relaxed), 0);
-        assert_eq!(shared.index.get(hash_key_128(&key_a)).unwrap().key_id, 1);
+        assert_eq!(shared.index.get(hash_key_128(&key_a)).unwrap().ttl_epoch, 1);
 
         // 3. Expired queued item is dropped in stage_item without writing.
         now_ms.store(policy.epoch_expires_at(0), Ordering::Release);

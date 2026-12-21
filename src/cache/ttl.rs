@@ -16,7 +16,7 @@ use aegis::aegis128x2::Aegis128X2;
 use parking_lot::{RwLock, RwLockWriteGuard};
 use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) const DISK_AEAD_KEY_LEN: usize = 16;
+const DISK_AEAD_KEY_LEN: usize = 16;
 pub(crate) const DISK_AEAD_NONCE_LEN: usize = 16;
 pub(crate) const DISK_AEAD_TAG_LEN: usize = 16;
 
@@ -175,20 +175,18 @@ impl Drop for AbortOnPanic {
 }
 
 struct EpochKey {
-    id: u64,
     key: Zeroizing<[u8; DISK_AEAD_KEY_LEN]>,
     nonce_prefix: [u8; 8],
     next_counter: AtomicU64,
 }
 
 impl EpochKey {
-    fn generate(id: u64) -> Result<Self, SealError> {
+    fn generate() -> Result<Self, getrandom::Error> {
         let mut key = Zeroizing::new([0u8; DISK_AEAD_KEY_LEN]);
         let mut nonce_prefix = [0u8; 8];
-        getrandom::fill(&mut *key).map_err(|_| SealError::Failed)?;
-        getrandom::fill(&mut nonce_prefix).map_err(|_| SealError::Failed)?;
+        getrandom::fill(&mut *key)?;
+        getrandom::fill(&mut nonce_prefix)?;
         Ok(Self {
-            id,
             key,
             nonce_prefix,
             next_counter: AtomicU64::new(0),
@@ -207,11 +205,7 @@ impl EpochKey {
         nonce[8..16].copy_from_slice(&counter.to_be_bytes());
         let tag = Aegis128X2::<DISK_AEAD_TAG_LEN>::new(&self.key, &nonce)
             .encrypt_in_place(plaintext_in_out, aad);
-        Ok(SealedHeader {
-            key_id: self.id,
-            nonce,
-            tag,
-        })
+        Ok(SealedHeader { nonce, tag })
     }
 
     fn open_in_place(
@@ -228,7 +222,6 @@ impl EpochKey {
 }
 
 pub(crate) struct SealedHeader {
-    pub(crate) key_id: u64,
     pub(crate) nonce: [u8; DISK_AEAD_NONCE_LEN],
     pub(crate) tag: [u8; DISK_AEAD_TAG_LEN],
 }
@@ -245,45 +238,59 @@ pub(crate) enum OpenError {
     Corrupt,
 }
 
-fn find_key(keys: &VecDeque<EpochKey>, key_id: u64) -> Option<&EpochKey> {
-    keys.binary_search_by_key(&key_id, |k| k.id)
+fn find_key(keys: &VecDeque<(u64, EpochKey)>, epoch: u64) -> Option<&EpochKey> {
+    keys.binary_search_by_key(&epoch, |(ep, _)| *ep)
         .ok()
-        .map(|idx| &keys[idx])
+        .map(|idx| &keys[idx].1)
+}
+
+enum KeyRingInner {
+    Static(EpochKey),
+    Rotating {
+        ttl: Ttl,
+        /// Ordered by ascending epoch.
+        keys: RwLock<VecDeque<(u64, EpochKey)>>,
+    },
 }
 
 pub(crate) struct EpochKeyRing {
-    ttl: Option<Ttl>,
-    /// Ordered by ascending `id`: a single process-lifetime key (`id == 0`) when TTL is disabled,
-    /// or rotating epoch keys (`id == epoch`) when TTL is enabled.
-    keys: RwLock<VecDeque<EpochKey>>,
+    inner: KeyRingInner,
 }
 
 impl EpochKeyRing {
-    pub(crate) fn new(ttl: Option<Ttl>) -> Self {
-        Self {
-            ttl,
-            keys: RwLock::new(VecDeque::new()),
-        }
+    pub(crate) fn new(ttl: Option<Ttl>) -> eyre::Result<Self> {
+        let inner = match ttl {
+            Some(ttl) => KeyRingInner::Rotating {
+                ttl,
+                keys: RwLock::new(VecDeque::new()),
+            },
+            None => KeyRingInner::Static(EpochKey::generate().map_err(|err| {
+                eyre::eyre!("failed to generate disk cache encryption key: {err}")
+            })?),
+        };
+        Ok(Self { inner })
     }
 
     pub(crate) const fn ttl(&self) -> Option<&Ttl> {
-        self.ttl.as_ref()
+        match &self.inner {
+            KeyRingInner::Static(_) => None,
+            KeyRingInner::Rotating { ttl, .. } => Some(ttl),
+        }
     }
 
     pub(crate) fn is_epoch_live(&self, epoch: u64) -> bool {
-        self.ttl.as_ref().is_none_or(|ttl| ttl.is_live(epoch))
-    }
-
-    pub(crate) const fn epoch_for_key(&self, key_id: u64) -> u64 {
-        match self.ttl {
-            Some(_) => key_id,
-            None => 0,
+        match &self.inner {
+            KeyRingInner::Static(_) => true,
+            KeyRingInner::Rotating { ttl, .. } => ttl.is_live(epoch),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn active_keys(&self) -> u64 {
-        self.keys.read().len() as u64
+        match &self.inner {
+            KeyRingInner::Static(_) => 1,
+            KeyRingInner::Rotating { keys, .. } => keys.read().len() as u64,
+        }
     }
 
     pub(crate) fn seal_for_epoch(
@@ -292,84 +299,96 @@ impl EpochKeyRing {
         aad: &[u8],
         plaintext_in_out: &mut [u8],
     ) -> Result<SealedHeader, SealError> {
-        let key_id = if self.ttl.is_some() { epoch } else { 0 };
-        {
-            let keys = self.keys.read();
-            if !self.is_epoch_live(key_id) {
-                return Err(SealError::Expired);
+        match &self.inner {
+            KeyRingInner::Static(key) => {
+                debug_assert_eq!(epoch, 0);
+                key.seal(aad, plaintext_in_out)
             }
-            if let Some(key) = find_key(&keys, key_id) {
-                return key.seal(aad, plaintext_in_out);
-            }
-        }
+            KeyRingInner::Rotating { ttl, keys } => {
+                {
+                    let guard = keys.read();
+                    if !ttl.is_live(epoch) {
+                        return Err(SealError::Expired);
+                    }
+                    if let Some(key) = find_key(&guard, epoch) {
+                        return key.seal(aad, plaintext_in_out);
+                    }
+                }
 
-        let mut keys = self.keys.write();
-        if !self.is_epoch_live(key_id) {
-            return Err(SealError::Expired);
-        }
-        let idx = match keys.binary_search_by_key(&key_id, |k| k.id) {
-            Ok(idx) => idx,
-            Err(idx) => {
-                let key = EpochKey::generate(key_id)?;
-                keys.insert(idx, key);
-                idx
+                let mut guard = keys.write();
+                if !ttl.is_live(epoch) {
+                    return Err(SealError::Expired);
+                }
+                let idx = match guard.binary_search_by_key(&epoch, |(ep, _)| *ep) {
+                    Ok(idx) => idx,
+                    Err(idx) => {
+                        let key = EpochKey::generate().map_err(|_| SealError::Failed)?;
+                        guard.insert(idx, (epoch, key));
+                        idx
+                    }
+                };
+                // Downgrade before running AEAD so concurrent readers are not blocked during
+                // sealing.
+                let guard = RwLockWriteGuard::downgrade(guard);
+                guard[idx].1.seal(aad, plaintext_in_out)
             }
-        };
-        // Downgrade before running AEAD so concurrent readers are not blocked during sealing.
-        let keys = RwLockWriteGuard::downgrade(keys);
-        keys[idx].seal(aad, plaintext_in_out)
+        }
     }
 
     pub(crate) fn open_in_place(
         &self,
-        key_id: u64,
+        epoch: u64,
         nonce: [u8; DISK_AEAD_NONCE_LEN],
         aad: &[u8],
         tag: &[u8; DISK_AEAD_TAG_LEN],
         ciphertext_in_out: &mut [u8],
     ) -> Result<(), OpenError> {
-        let keys = self.keys.read();
-        let epoch = self.epoch_for_key(key_id);
-        if !self.is_epoch_live(epoch) {
-            return Err(OpenError::Expired);
+        match &self.inner {
+            KeyRingInner::Static(key) => {
+                if epoch != 0 || !key.open_in_place(nonce, aad, tag, ciphertext_in_out) {
+                    return Err(OpenError::Corrupt);
+                }
+                Ok(())
+            }
+            KeyRingInner::Rotating { ttl, keys } => {
+                let guard = keys.read();
+                if !ttl.is_live(epoch) {
+                    return Err(OpenError::Expired);
+                }
+                let Some(key) = find_key(&guard, epoch) else {
+                    return Err(OpenError::Expired);
+                };
+                if !key.open_in_place(nonce, aad, tag, ciphertext_in_out) {
+                    return Err(OpenError::Corrupt);
+                }
+                if !ttl.is_live(epoch) {
+                    ciphertext_in_out.zeroize();
+                    return Err(OpenError::Expired);
+                }
+                Ok(())
+            }
         }
-        let Some(key) = find_key(&keys, key_id) else {
-            return Err(if self.ttl.is_some() {
-                OpenError::Expired
-            } else {
-                OpenError::Corrupt
-            });
-        };
-        if !key.open_in_place(nonce, aad, tag, ciphertext_in_out) {
-            return Err(OpenError::Corrupt);
-        }
-        if !self.is_epoch_live(epoch) {
-            ciphertext_in_out.zeroize();
-            return Err(OpenError::Expired);
-        }
-        Ok(())
     }
 
-    /// Drops expired keys after in-flight crypto finishes.
     pub(crate) fn purge_expired(&self) {
-        let Some(ttl) = &self.ttl else {
+        let KeyRingInner::Rotating { ttl, keys } = &self.inner else {
             return;
         };
         {
-            let keys = self.keys.read();
-            if keys.front().is_none_or(|front| ttl.is_live(front.id)) {
+            let guard = keys.read();
+            if guard.front().is_none_or(|(epoch, _)| ttl.is_live(*epoch)) {
                 return;
             }
         }
         let mut dropped = Vec::new();
         {
-            let mut keys = self.keys.write();
+            let mut guard = keys.write();
             let now_ms = ttl.now_ms();
-            while keys
+            while guard
                 .front()
-                .is_some_and(|front| !ttl.policy().is_epoch_live(front.id, now_ms))
+                .is_some_and(|(epoch, _)| !ttl.policy().is_epoch_live(*epoch, now_ms))
             {
-                dropped.extend(keys.pop_front());
+                dropped.extend(guard.pop_front());
             }
         }
         drop(dropped);
@@ -389,7 +408,9 @@ mod tests {
 
     use proptest::{prop_assert, prop_assert_eq, proptest};
 
-    use super::{CacheClock, EpochKeyRing, OpenError, SealError, SealedHeader, Ttl, TtlPolicy};
+    use super::{
+        CacheClock, EpochKeyRing, KeyRingInner, OpenError, SealError, SealedHeader, Ttl, TtlPolicy,
+    };
 
     #[test]
     fn ttl_policy_validation() {
@@ -401,6 +422,7 @@ mod tests {
         assert_eq!(one_sec.ttl_ms(), 1_000);
         assert_eq!(one_sec.sweep_interval(), Duration::from_millis(50));
         assert_eq!(one_sec.effective_ttl_ms(), 900);
+        assert_eq!(one_sec.min_usable_ttl(), Duration::from_millis(900 - 14));
 
         let one_hour = TtlPolicy::new(Duration::from_hours(1)).unwrap();
         assert_eq!(one_hour.sweep_interval(), Duration::from_secs(1));
@@ -445,46 +467,37 @@ mod tests {
     fn keyring_aead_and_ttl_purge() {
         let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
         let (clock, now_ms) = CacheClock::manual(0);
-        let ring = EpochKeyRing::new(Some(Ttl::new(policy, clock)));
+        let ring = EpochKeyRing::new(Some(Ttl::new(policy, clock))).unwrap();
         let aad = b"slot-aad";
 
         let mut ct0 = b"epoch0 payload".to_vec();
-        let SealedHeader {
-            key_id: k0,
-            nonce: n0,
-            tag: t0,
-        } = ring.seal_for_epoch(0, aad, &mut ct0).unwrap();
-        assert_eq!(k0, 0);
+        let SealedHeader { nonce: n0, tag: t0 } = ring.seal_for_epoch(0, aad, &mut ct0).unwrap();
         assert_ne!(ct0, b"epoch0 payload");
 
         let mut bad_aad = ct0.clone();
         assert_eq!(
-            ring.open_in_place(k0, n0, b"wrong-aa", &t0, &mut bad_aad),
+            ring.open_in_place(0, n0, b"wrong-aa", &t0, &mut bad_aad),
             Err(OpenError::Corrupt)
         );
         let mut bad_tag = t0;
         bad_tag[0] ^= 1;
         let mut bad_tag_ct = ct0.clone();
         assert_eq!(
-            ring.open_in_place(k0, n0, aad, &bad_tag, &mut bad_tag_ct),
+            ring.open_in_place(0, n0, aad, &bad_tag, &mut bad_tag_ct),
             Err(OpenError::Corrupt)
         );
+        assert!(bad_tag_ct.iter().all(|&b| b == 0));
 
         now_ms.store(policy.epoch_ms(), Ordering::Release);
         let mut ct1 = b"epoch1 payload".to_vec();
-        let SealedHeader {
-            key_id: k1,
-            nonce: n1,
-            tag: t1,
-        } = ring.seal_for_epoch(1, aad, &mut ct1).unwrap();
-        assert_eq!(k1, 1);
+        let SealedHeader { nonce: n1, tag: t1 } = ring.seal_for_epoch(1, aad, &mut ct1).unwrap();
         assert_ne!(n0, n1);
         assert_eq!(ring.active_keys(), 2);
 
         let exp0 = policy.epoch_expires_at(0);
         now_ms.store(exp0, Ordering::Release);
         assert_eq!(
-            ring.open_in_place(k0, n0, aad, &t0, &mut ct0),
+            ring.open_in_place(0, n0, aad, &t0, &mut ct0),
             Err(OpenError::Expired)
         );
         assert_eq!(
@@ -493,7 +506,7 @@ mod tests {
         );
         ring.purge_expired();
         assert_eq!(ring.active_keys(), 1);
-        ring.open_in_place(k1, n1, aad, &t1, &mut ct1).unwrap();
+        ring.open_in_place(1, n1, aad, &t1, &mut ct1).unwrap();
         assert_eq!(ct1, b"epoch1 payload");
 
         let exp1 = policy.epoch_expires_at(1);
@@ -501,32 +514,27 @@ mod tests {
         ring.purge_expired();
         assert_eq!(ring.active_keys(), 0);
 
-        // Ephemeral mode (TTL disabled) reuses one process-lifetime key and ignores purge.
-        let ephemeral = EpochKeyRing::new(None);
+        let static_ring = EpochKeyRing::new(None).unwrap();
+        assert_eq!(static_ring.active_keys(), 1);
         let mut ct = b"ephemeral payload".to_vec();
-        let hdr = ephemeral.seal_for_epoch(0, aad, &mut ct).unwrap();
-        assert_eq!(hdr.key_id, 0);
-        assert_eq!(ephemeral.active_keys(), 1);
-        ephemeral.purge_expired();
-        assert_eq!(ephemeral.active_keys(), 1);
+        let hdr = static_ring.seal_for_epoch(0, aad, &mut ct).unwrap();
+        static_ring.purge_expired();
+        assert_eq!(static_ring.active_keys(), 1);
         assert_eq!(
-            ephemeral.open_in_place(99, hdr.nonce, aad, &hdr.tag, &mut ct.clone()),
+            static_ring.open_in_place(99, hdr.nonce, aad, &hdr.tag, &mut ct.clone()),
             Err(OpenError::Corrupt)
         );
-        ephemeral
-            .open_in_place(hdr.key_id, hdr.nonce, aad, &hdr.tag, &mut ct)
+        static_ring
+            .open_in_place(0, hdr.nonce, aad, &hdr.tag, &mut ct)
             .unwrap();
         assert_eq!(ct, b"ephemeral payload");
 
-        ephemeral
-            .keys
-            .read()
-            .back()
-            .unwrap()
-            .next_counter
-            .store(u64::MAX, Ordering::Relaxed);
+        let KeyRingInner::Static(ref key) = static_ring.inner else {
+            unreachable!();
+        };
+        key.next_counter.store(u64::MAX, Ordering::Relaxed);
         assert_eq!(
-            ephemeral.seal_for_epoch(0, aad, &mut [0u8; 8]).err(),
+            static_ring.seal_for_epoch(0, aad, &mut [0u8; 8]).err(),
             Some(SealError::Failed)
         );
     }
@@ -536,7 +544,7 @@ mod tests {
         let policy = TtlPolicy::new(Duration::from_secs(10)).unwrap();
         let (clock, now_ms) = CacheClock::manual(0);
         let ttl = Ttl::new(policy, clock);
-        let ring = EpochKeyRing::new(Some(ttl.clone()));
+        let ring = EpochKeyRing::new(Some(ttl.clone())).unwrap();
         let barrier = Barrier::new(5);
         let done = AtomicBool::new(false);
         let opened = AtomicUsize::new(0);
@@ -544,7 +552,7 @@ mod tests {
 
         let verify_open = |epoch: u64, hdr: &SealedHeader, aad: &[u8], ct: &[u8], plain: &[u8]| {
             let mut buf = ct.to_vec();
-            match ring.open_in_place(hdr.key_id, hdr.nonce, aad, &hdr.tag, &mut buf) {
+            match ring.open_in_place(epoch, hdr.nonce, aad, &hdr.tag, &mut buf) {
                 Ok(()) => {
                     assert_eq!(buf, plain);
                     opened.fetch_add(1, Ordering::Relaxed);
@@ -582,7 +590,6 @@ mod tests {
                         let mut ct = plain.clone();
                         match ring.seal_for_epoch(epoch, &aad, &mut ct) {
                             Ok(hdr) => {
-                                assert_eq!(hdr.key_id, epoch);
                                 if verify(epoch, &hdr, &aad, &ct, &plain) && saved.is_none() {
                                     saved = Some((epoch, hdr, ct, plain));
                                 }

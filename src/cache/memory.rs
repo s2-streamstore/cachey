@@ -183,7 +183,7 @@ where
         if self.map.is_empty() {
             self.small.clear();
             self.main.clear();
-        } else {
+        } else if self.small.len() + self.main.len() > self.map.len() {
             self.small.retain(|(k, g)| {
                 self.map
                     .get(k)
@@ -195,6 +195,7 @@ where
                     .is_some_and(|e| e.generation == *g && e.queue == QueueKind::Main)
             });
         }
+        debug_assert_eq!(self.small.len() + self.main.len(), self.map.len());
     }
 
     fn compact_queues_if_needed(&mut self) {
@@ -499,8 +500,11 @@ where
                 slot.bytes.store(shard.total_bytes(), Ordering::Relaxed);
                 slot.entries
                     .store(shard.map.len() as u64, Ordering::Relaxed);
-                if ttl_now.is_some() && meta.weight <= shard.capacity {
-                    slot.min_epoch.fetch_min(meta.epoch, Ordering::Release);
+                if ttl_now.is_some()
+                    && meta.weight <= shard.capacity
+                    && meta.epoch < slot.min_epoch.load(Ordering::Relaxed)
+                {
+                    slot.min_epoch.store(meta.epoch, Ordering::Release);
                 }
             }
         }
@@ -887,6 +891,7 @@ mod tests {
                 let map_bytes: u64 = shard.map.values().map(|e| e.weight).sum();
                 prop_assert_eq!(shard.total_bytes(), map_bytes);
                 prop_assert!(shard.total_bytes() <= shard.capacity);
+                prop_assert!(shard.small.len() + shard.main.len() >= shard.map.len());
                 prop_assert!(
                     shard.small.len() + shard.main.len()
                         <= shard.map.len().saturating_mul(2).max(64)

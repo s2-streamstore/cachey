@@ -543,7 +543,9 @@ impl CacheyService {
         {
             tracing::warn!(
                 min_usable_ttl_ms = min_usable_ttl.as_millis() as u64,
-                download_timeout_ms = config.download_limits.download_timeout.as_millis() as u64,
+                download_timeout_ms =
+                    u64::try_from(config.download_limits.download_timeout.as_millis())
+                        .unwrap_or(u64::MAX),
                 "minimum usable cache TTL is not greater than download timeout; slow fetches may finish already expired"
             );
         }

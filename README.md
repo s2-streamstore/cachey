@@ -139,7 +139,7 @@ Options:
       --disk-index-memory <DISK_INDEX_MEMORY>
           Maximum memory for the in-RAM disk cache index, separate from --memory (e.g., "256MiB") [default: 4% of --memory]
       --ttl <TTL>
-          Maximum retention time for cached entries (e.g., "24h", "1d", "30m", "90s"), disabled by default
+          Maximum retention time for cached entries (e.g., "24h", "1d", "30m", "90s"; minimum 1s), disabled by default
       --replica-timeout-ms <REPLICA_TIMEOUT_MS>
           Maximum time for a download's copies to one replica, from first admission through body validation, in milliseconds [default: 5000]
       --download-timeout-ms <DOWNLOAD_TIMEOUT_MS>

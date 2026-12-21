@@ -87,9 +87,9 @@ pub struct CacheConfig {
     /// memory when both priority classes are registered.
     pub high_priority_memory_percent: u8,
     pub disk_cache: Option<DiskCacheConfig>,
-    /// Maximum retention time for cached entries from fetch start (`None` disables expiration).
-    /// Entries expire ahead of this bound on coarse epochs; expired memory entries and disk keys
-    /// are cleaned up in the background.
+    /// Maximum retention time for cached entries from fetch start (`None` disables expiration;
+    /// minimum `1s`). Entries expire ahead of this bound on coarse epochs; expired memory entries
+    /// and disk keys are cleaned up in the background.
     pub ttl: Option<Duration>,
 }
 
@@ -863,13 +863,13 @@ where
 
     #[cfg(test)]
     pub(crate) fn purge_expired(&self) {
+        if let Some(disk) = &self.disk {
+            disk.purge_expired_keys();
+        }
         for priority in Priority::ALL {
             if let Some(partition) = self.partition_opt(priority) {
                 partition.memory.purge_expired();
             }
-        }
-        if let Some(disk) = &self.disk {
-            disk.purge_expired_keys();
         }
     }
 }

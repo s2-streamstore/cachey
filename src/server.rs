@@ -80,8 +80,8 @@ struct Args {
     #[command(flatten)]
     disk_cache: DiskCacheGroup,
 
-    /// Maximum retention time for cached entries (e.g., "24h", "1d", "30m", "90s"), disabled by
-    /// default
+    /// Maximum retention time for cached entries (e.g., "24h", "1d", "30m", "90s"; minimum 1s),
+    /// disabled by default
     #[arg(long, value_parser = parse_ttl)]
     ttl: Option<Duration>,
 
