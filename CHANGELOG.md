@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/s2-streamstore/cachey/compare/0.17.0...0.18.0) - 2026-12-21
+
+### Added
+
+- [**breaking**] add optional cache TTL and encrypt ephemeral disk cache ([#263](https://github.com/s2-streamstore/cachey/pull/263))
+
+### Other
+
+- *(cache)* remove legacy foyer disk cache cleanup ([#261](https://github.com/s2-streamstore/cachey/pull/261))
+
 ## [0.17.0](https://github.com/s2-streamstore/cachey/compare/0.16.0...0.17.0) - 2026-12-20
 
 ### Added
