@@ -38,12 +38,19 @@ pub(crate) enum SingleflightError<E> {
     TaskPanicked,
 }
 
-type FillResult<V, E> = Result<(Arc<V>, FillOrigin), E>;
+#[derive(Debug)]
+pub(crate) struct Filled<V> {
+    pub(crate) value: Arc<V>,
+    pub(crate) origin: FillOrigin,
+    pub(crate) epoch: u64,
+}
+
+type PublishedResult<V, E> = Result<(Arc<V>, FillOrigin), E>;
 
 struct Slot<V, E> {
     state: AtomicU8,
     waiters: AtomicUsize,
-    result_rx: watch::Receiver<Option<FillResult<V, E>>>,
+    result_rx: watch::Receiver<Option<PublishedResult<V, E>>>,
     abort_handle: Mutex<Option<AbortHandle>>,
 }
 
@@ -212,8 +219,8 @@ where
     where
         M: FnOnce() -> Option<Arc<V>>,
         F: FnOnce(Arc<K>) -> Fut + Send + 'static,
-        Fut: Future<Output = FillResult<V, E>> + Send + 'static,
-        OnFilled: FnOnce(Arc<K>, &Arc<V>) + Send + 'static,
+        Fut: Future<Output = Result<Filled<V>, E>> + Send + 'static,
+        OnFilled: FnOnce(Arc<K>, &Filled<V>) + Send + 'static,
     {
         let (slot, mut rx, leader_state) = {
             let mut map = self.table.shard(hash64).lock();
@@ -258,16 +265,20 @@ where
             let join = tokio::spawn(async move {
                 let result = fill(Arc::clone(&cleanup.key)).await;
                 if cleanup.slot.try_begin_publish() {
-                    if let Ok((ref value, _)) = result {
-                        on_filled(Arc::clone(&cleanup.key), value);
-                    }
+                    let published = match result {
+                        Ok(filled) => {
+                            on_filled(Arc::clone(&cleanup.key), &filled);
+                            Ok((filled.value, filled.origin))
+                        }
+                        Err(err) => Err(err),
+                    };
                     cleanup.table.remove_if_same(
                         cleanup.key.as_ref(),
                         cleanup.hash64,
                         &cleanup.slot,
                     );
                     cleanup.disarm();
-                    let _ = tx.send(Some(result));
+                    let _ = tx.send(Some(published));
                 } else {
                     cleanup.disarm();
                 }
@@ -308,10 +319,18 @@ mod tests {
 
     use tokio::sync::Notify;
 
-    use super::{FillOrigin, LookupOutcome, Singleflight, SingleflightError};
+    use super::{FillOrigin, Filled, LookupOutcome, Singleflight, SingleflightError};
 
     fn hash(key: u64) -> u64 {
         xxhash_rust::xxh3::xxh3_64(&key.to_le_bytes())
+    }
+
+    fn filled(val: u64, origin: FillOrigin) -> Filled<u64> {
+        Filled {
+            value: Arc::new(val),
+            origin,
+            epoch: 0,
+        }
     }
 
     #[tokio::test]
@@ -333,7 +352,7 @@ mod tests {
                     calls.fetch_add(1, Ordering::Relaxed);
                     entered.notify_one();
                     release.notified().await;
-                    Ok((Arc::new(77), FillOrigin::Backend))
+                    Ok(filled(77, FillOrigin::Backend))
                 }
             },
             |_, _| {},
@@ -422,7 +441,7 @@ mod tests {
                     calls.fetch_add(1, Ordering::Relaxed);
                     entered.notify_one();
                     release.notified().await;
-                    Ok((Arc::new(42), FillOrigin::Backend))
+                    Ok(filled(42, FillOrigin::Backend))
                 }
             },
             |_, _| {},
@@ -472,7 +491,7 @@ mod tests {
                 move |_| async move {
                     let _guard = DropNotify(dropped);
                     entered.notify_one();
-                    std::future::pending::<Result<(Arc<u64>, FillOrigin), ()>>().await
+                    std::future::pending::<Result<Filled<u64>, ()>>().await
                 }
             },
             |_, _| {},
@@ -489,7 +508,7 @@ mod tests {
                 &9,
                 hash(9),
                 || None,
-                |_| async { Ok((Arc::new(99), FillOrigin::Disk)) },
+                |_| async { Ok(filled(99, FillOrigin::Disk)) },
                 |_, _| {},
             )
             .await
@@ -526,15 +545,15 @@ mod tests {
                     // abort() cannot interrupt before fill() returns Ok(1).
                     in_final_poll.wait();
                     release_final_poll.wait();
-                    Ok((Arc::new(1), FillOrigin::Backend))
+                    Ok(filled(1, FillOrigin::Backend))
                 }
             },
             {
                 let published = Arc::clone(&published);
                 let done = DoneNotify(Arc::clone(&leader_finished));
-                move |_, val| {
+                move |_, f| {
                     let _done = done;
-                    *published.lock() = Some(**val);
+                    *published.lock() = Some(*f.value);
                 }
             },
         ));
@@ -549,11 +568,11 @@ mod tests {
                 &55,
                 hash(55),
                 || None,
-                |_| async { Ok((Arc::new(2), FillOrigin::Backend)) },
+                |_| async { Ok(filled(2, FillOrigin::Backend)) },
                 {
                     let published = Arc::clone(&published);
-                    move |_, val| {
-                        *published.lock() = Some(**val);
+                    move |_, f| {
+                        *published.lock() = Some(*f.value);
                     }
                 },
             )
@@ -587,7 +606,7 @@ mod tests {
                 &3,
                 hash(3),
                 || None,
-                |_| async { Ok((Arc::new(33), FillOrigin::Backend)) },
+                |_| async { Ok(filled(33, FillOrigin::Backend)) },
                 |_, _| {},
             )
             .await

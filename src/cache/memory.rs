@@ -10,6 +10,8 @@ use std::{
 
 use parking_lot::RwLock;
 
+use super::ttl::{Ttl, TtlPolicy};
+
 const MAX_FREQ: u8 = 3;
 const SMALL_QUEUE_PERCENT: u64 = 10;
 const MIN_GHOST_ENTRIES: usize = 16;
@@ -51,6 +53,7 @@ pub(crate) struct InsertMeta {
     pub(crate) hash128: [u64; 2],
     pub(crate) weight: u64,
     pub(crate) disk_eligible: bool,
+    pub(crate) epoch: u64,
 }
 
 #[derive(Debug)]
@@ -60,6 +63,7 @@ pub(crate) struct Evicted<K, V> {
     pub(crate) value: Arc<V>,
     pub(crate) disk_eligible: bool,
     pub(crate) from_main: bool,
+    pub(crate) epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +81,13 @@ struct Entry<V> {
     queue: QueueKind,
     disk_eligible: bool,
     generation: u64,
+    epoch: u64,
+}
+
+impl<V> Entry<V> {
+    fn is_expired(&self, ttl_now: Option<(TtlPolicy, u64)>) -> bool {
+        ttl_now.is_some_and(|(policy, now_ms)| !policy.is_epoch_live(self.epoch, now_ms))
+    }
 }
 
 struct GhostQueue {
@@ -168,7 +179,37 @@ where
         }
     }
 
-    fn evict_one_from_small(&mut self, evicted: &mut Vec<Evicted<K, V>>) {
+    fn retain_live_queues(&mut self) {
+        if self.map.is_empty() {
+            self.small.clear();
+            self.main.clear();
+        } else if self.small.len() + self.main.len() > self.map.len() {
+            self.small.retain(|(k, g)| {
+                self.map
+                    .get(k)
+                    .is_some_and(|e| e.generation == *g && e.queue == QueueKind::Small)
+            });
+            self.main.retain(|(k, g)| {
+                self.map
+                    .get(k)
+                    .is_some_and(|e| e.generation == *g && e.queue == QueueKind::Main)
+            });
+        }
+        debug_assert_eq!(self.small.len() + self.main.len(), self.map.len());
+    }
+
+    fn compact_queues_if_needed(&mut self) {
+        if self.small.len() + self.main.len() > self.map.len().saturating_mul(2).max(64) {
+            self.retain_live_queues();
+        }
+    }
+
+    fn evict_one_from_small(
+        &mut self,
+        ttl_now: Option<(TtlPolicy, u64)>,
+        evicted: &mut Vec<Evicted<K, V>>,
+        dropped: &mut Vec<(Arc<K>, Arc<V>)>,
+    ) {
         while let Some((key_arc, generation)) = self.small.pop_front() {
             let hash_map::Entry::Occupied(mut occupied) = self.map.entry(key_arc) else {
                 continue;
@@ -176,6 +217,12 @@ where
             let entry = occupied.get_mut();
             if entry.generation != generation || entry.queue != QueueKind::Small {
                 continue;
+            }
+            if entry.is_expired(ttl_now) {
+                let (key_arc, entry) = occupied.remove_entry();
+                self.small_bytes -= entry.weight;
+                dropped.push((key_arc, entry.value));
+                return;
             }
             if entry.freq.load(Ordering::Relaxed) > 0 {
                 let weight = entry.weight;
@@ -197,12 +244,18 @@ where
                 value: entry.value,
                 disk_eligible: entry.disk_eligible,
                 from_main: false,
+                epoch: entry.epoch,
             });
             return;
         }
     }
 
-    fn evict_one_from_main(&mut self, evicted: &mut Vec<Evicted<K, V>>) {
+    fn evict_one_from_main(
+        &mut self,
+        ttl_now: Option<(TtlPolicy, u64)>,
+        evicted: &mut Vec<Evicted<K, V>>,
+        dropped: &mut Vec<(Arc<K>, Arc<V>)>,
+    ) {
         while let Some((key_arc, generation)) = self.main.pop_front() {
             let hash_map::Entry::Occupied(occupied) = self.map.entry(key_arc) else {
                 continue;
@@ -210,6 +263,12 @@ where
             let entry = occupied.get();
             if entry.generation != generation || entry.queue != QueueKind::Main {
                 continue;
+            }
+            if entry.is_expired(ttl_now) {
+                let (key_arc, entry) = occupied.remove_entry();
+                self.main_bytes -= entry.weight;
+                dropped.push((key_arc, entry.value));
+                return;
             }
             let freq = entry.freq.load(Ordering::Relaxed);
             if freq > 0 {
@@ -226,6 +285,7 @@ where
                 value: entry.value,
                 disk_eligible: entry.disk_eligible,
                 from_main: true,
+                epoch: entry.epoch,
             });
             return;
         }
@@ -236,18 +296,18 @@ where
         key_arc: Arc<K>,
         value: Arc<V>,
         meta: InsertMeta,
+        ttl_now: Option<(TtlPolicy, u64)>,
         evicted: &mut Vec<Evicted<K, V>>,
-    ) -> Option<Arc<V>> {
+        dropped: &mut Vec<(Arc<K>, Arc<V>)>,
+    ) {
         if meta.weight > self.capacity {
-            return None;
+            return;
         }
 
-        let replaced = if let Some(old) = self.map.remove(key_arc.as_ref()) {
+        if let Some((old_key, old)) = self.map.remove_entry(key_arc.as_ref()) {
             self.subtract_queue_bytes(old.queue, old.weight);
-            Some(old.value)
-        } else {
-            None
-        };
+            dropped.push((old_key, old.value));
+        }
 
         let target = if self.ghost.remove(meta.hash64) {
             QueueKind::Main
@@ -258,12 +318,12 @@ where
         while self.total_bytes() > self.capacity - meta.weight {
             if self.small_bytes >= self.small_capacity || self.main_bytes == 0 {
                 if self.small.is_empty() {
-                    self.evict_one_from_main(evicted);
+                    self.evict_one_from_main(ttl_now, evicted, dropped);
                 } else {
-                    self.evict_one_from_small(evicted);
+                    self.evict_one_from_small(ttl_now, evicted, dropped);
                 }
             } else {
-                self.evict_one_from_main(evicted);
+                self.evict_one_from_main(ttl_now, evicted, dropped);
             }
         }
 
@@ -292,23 +352,36 @@ where
                 queue: target,
                 disk_eligible: meta.disk_eligible,
                 generation,
+                epoch: meta.epoch,
             },
         );
 
-        if self.small.len() + self.main.len() > self.map.len().saturating_mul(2).max(64) {
-            self.small.retain(|(k, g)| {
-                self.map
-                    .get(k)
-                    .is_some_and(|e| e.generation == *g && e.queue == QueueKind::Small)
-            });
-            self.main.retain(|(k, g)| {
-                self.map
-                    .get(k)
-                    .is_some_and(|e| e.generation == *g && e.queue == QueueKind::Main)
-            });
-        }
+        self.compact_queues_if_needed();
+    }
 
-        replaced
+    fn purge_expired(
+        &mut self,
+        policy: TtlPolicy,
+        now_ms: u64,
+        dropped: &mut Vec<(Arc<K>, Arc<V>)>,
+    ) -> u64 {
+        let mut next_min_epoch = u64::MAX;
+        for (key_arc, entry) in self.map.extract_if(|_, entry| {
+            if policy.is_epoch_live(entry.epoch, now_ms) {
+                next_min_epoch = next_min_epoch.min(entry.epoch);
+                false
+            } else {
+                true
+            }
+        }) {
+            match entry.queue {
+                QueueKind::Small => self.small_bytes -= entry.weight,
+                QueueKind::Main => self.main_bytes -= entry.weight,
+            }
+            dropped.push((key_arc, entry.value));
+        }
+        self.retain_live_queues();
+        next_min_epoch
     }
 
     #[cfg(test)]
@@ -320,6 +393,7 @@ where
                 value: entry.value,
                 disk_eligible: entry.disk_eligible,
                 from_main: entry.queue == QueueKind::Main,
+                epoch: entry.epoch,
             });
         }
         self.small.clear();
@@ -334,19 +408,31 @@ struct ShardSlot<K, V> {
     shard: RwLock<Shard<K, V>>,
     bytes: AtomicU64,
     entries: AtomicU64,
+    min_epoch: AtomicU64,
 }
 
 pub(crate) struct MemoryCache<K, V> {
     shards: Box<[ShardSlot<K, V>]>,
     shard_mask: usize,
     limit_bytes: u64,
+    ttl: Option<Ttl>,
 }
 
 impl<K, V> MemoryCache<K, V>
 where
     K: Clone + Eq + Hash,
 {
+    #[cfg(test)]
     pub(crate) fn new(capacity_bytes: u64, target_shard_bytes: u64, max_shards: usize) -> Self {
+        Self::with_ttl(capacity_bytes, target_shard_bytes, max_shards, None)
+    }
+
+    pub(crate) fn with_ttl(
+        capacity_bytes: u64,
+        target_shard_bytes: u64,
+        max_shards: usize,
+        ttl: Option<Ttl>,
+    ) -> Self {
         let shard_count = adaptive_shard_count(capacity_bytes, target_shard_bytes, max_shards);
         let base = capacity_bytes / shard_count as u64;
         let remainder = capacity_bytes % shard_count as u64;
@@ -357,6 +443,7 @@ where
                     shard: RwLock::new(Shard::new(cap)),
                     bytes: AtomicU64::new(0),
                     entries: AtomicU64::new(0),
+                    min_epoch: AtomicU64::new(u64::MAX),
                 }
             })
             .collect::<Vec<_>>()
@@ -365,6 +452,7 @@ where
             shards,
             shard_mask: shard_count - 1,
             limit_bytes: capacity_bytes,
+            ttl,
         }
     }
 
@@ -380,6 +468,11 @@ where
     {
         let shard = self.shards[self.shard_index(hash64)].shard.read();
         let entry = shard.map.get(key)?;
+        if let Some(ttl) = &self.ttl
+            && !ttl.is_live(entry.epoch)
+        {
+            return None;
+        }
         if entry.freq.load(Ordering::Relaxed) < MAX_FREQ {
             let _ = entry
                 .freq
@@ -397,17 +490,49 @@ where
         meta: InsertMeta,
     ) -> Vec<Evicted<K, V>> {
         let mut evicted = Vec::new();
+        let mut dropped = Vec::new();
         let slot = &self.shards[self.shard_index(meta.hash64)];
-        let replaced = {
+        {
             let mut shard = slot.shard.write();
-            let replaced = shard.insert(key.into(), value, meta, &mut evicted);
-            slot.bytes.store(shard.total_bytes(), Ordering::Relaxed);
-            slot.entries
-                .store(shard.map.len() as u64, Ordering::Relaxed);
-            replaced
-        };
-        drop(replaced);
+            let ttl_now = self.ttl.as_ref().map(|ttl| (ttl.policy(), ttl.now_ms()));
+            if ttl_now.is_none_or(|(policy, now_ms)| policy.is_epoch_live(meta.epoch, now_ms)) {
+                shard.insert(key.into(), value, meta, ttl_now, &mut evicted, &mut dropped);
+                slot.bytes.store(shard.total_bytes(), Ordering::Relaxed);
+                slot.entries
+                    .store(shard.map.len() as u64, Ordering::Relaxed);
+                if ttl_now.is_some()
+                    && meta.weight <= shard.capacity
+                    && meta.epoch < slot.min_epoch.load(Ordering::Relaxed)
+                {
+                    slot.min_epoch.store(meta.epoch, Ordering::Release);
+                }
+            }
+        }
+        drop(dropped);
         evicted
+    }
+
+    pub(crate) fn purge_expired(&self) {
+        let Some(ttl) = &self.ttl else {
+            return;
+        };
+        let mut dropped = Vec::new();
+        let check_now_ms = ttl.now_ms();
+        for slot in &self.shards {
+            let min_epoch = slot.min_epoch.load(Ordering::Acquire);
+            if min_epoch == u64::MAX || ttl.policy().is_epoch_live(min_epoch, check_now_ms) {
+                continue;
+            }
+            {
+                let mut shard = slot.shard.write();
+                let next_min = shard.purge_expired(ttl.policy(), ttl.now_ms(), &mut dropped);
+                slot.bytes.store(shard.total_bytes(), Ordering::Relaxed);
+                slot.entries
+                    .store(shard.map.len() as u64, Ordering::Relaxed);
+                slot.min_epoch.store(next_min, Ordering::Release);
+            }
+            dropped.clear();
+        }
     }
 
     pub(crate) fn stats(&self) -> MemoryStats {
@@ -432,6 +557,7 @@ where
             shard.evict_all(&mut evicted);
             slot.bytes.store(0, Ordering::Relaxed);
             slot.entries.store(0, Ordering::Relaxed);
+            slot.min_epoch.store(u64::MAX, Ordering::Release);
         }
         evicted
     }
@@ -449,14 +575,20 @@ fn adaptive_shard_count(capacity_bytes: u64, target_shard_bytes: u64, max_shards
 mod tests {
     use std::{
         collections::{HashMap, VecDeque},
-        sync::Arc,
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
     };
 
     use proptest::{arbitrary::any, collection, prop_assert, prop_assert_eq, proptest};
 
     use super::{GhostQueue, InsertMeta, MemoryCache, adaptive_shard_count};
+    use crate::cache::ttl::{CacheClock, Ttl, TtlPolicy};
 
     fn meta(key: u64, weight: u64) -> InsertMeta {
+        meta_with_epoch(key, weight, 0)
+    }
+
+    fn meta_with_epoch(key: u64, weight: u64, epoch: u64) -> InsertMeta {
         let hash64 = xxhash_rust::xxh3::xxh3_64(&key.to_le_bytes());
         let hash128 = xxhash_rust::xxh3::xxh3_128(&key.to_le_bytes());
         InsertMeta {
@@ -464,6 +596,7 @@ mod tests {
             hash128: [hash128 as u64, (hash128 >> 64) as u64],
             weight,
             disk_eligible: true,
+            epoch,
         }
     }
 
@@ -543,6 +676,105 @@ mod tests {
         assert_eq!(summary, vec![(1, true), (2, true)]);
     }
 
+    #[test]
+    fn ttl_expires_reads_skips_disk_eviction_and_purges_idle_entries() {
+        let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
+        let (clock, now_ms) = CacheClock::manual(0);
+        let cache: MemoryCache<u64, u64> =
+            MemoryCache::with_ttl(300, 300, 1, Some(Ttl::new(policy, clock)));
+
+        let m1 = meta_with_epoch(1, 100, 0);
+        let m2 = meta_with_epoch(2, 100, 1);
+        let m3 = meta_with_epoch(3, 100, 2);
+
+        cache.insert(1, Arc::new(10), m1);
+        // Access key 1 so it would normally promote to main on eviction.
+        assert_eq!(cache.get(&1, m1.hash64).as_deref(), Some(&10));
+        cache.insert(2, Arc::new(20), m2);
+        cache.insert(3, Arc::new(30), m3);
+
+        now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
+        assert!(cache.get(&1, m1.hash64).is_none());
+        assert_eq!(cache.get(&2, m2.hash64).as_deref(), Some(&20));
+
+        let m4 = meta_with_epoch(4, 100, policy.epoch_for(now_ms.load(Ordering::Acquire)));
+        let evicted = cache.insert(4, Arc::new(40), m4);
+        assert!(evicted.is_empty());
+
+        // Access key 2 again so inserting key 5 promotes key 2 to main; expiring epoch 1 then
+        // tests expired eviction from main without emitting it.
+        assert_eq!(cache.get(&2, m2.hash64).as_deref(), Some(&20));
+        let m5 = meta_with_epoch(5, 100, m4.epoch);
+        let evicted = cache.insert(5, Arc::new(50), m5);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, 3);
+
+        // Full-capacity insert drains small (live keys 4, 5) and main (expired key 2 dropped
+        // without being emitted).
+        now_ms.store(policy.epoch_expires_at(1), Ordering::Release);
+        let m6 = meta_with_epoch(6, 300, policy.epoch_for(now_ms.load(Ordering::Acquire)));
+        let evicted: Vec<u64> = cache
+            .insert(6, Arc::new(60), m6)
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(evicted, vec![4, 5]);
+        assert_eq!(cache.stats().entries, 1);
+
+        now_ms.store(policy.epoch_expires_at(m6.epoch), Ordering::Release);
+        cache.purge_expired();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().bytes, 0);
+
+        let stale = meta_with_epoch(9, 100, 0);
+        assert!(cache.insert(9, Arc::new(90), stale).is_empty());
+        assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn purge_expired_frees_expired_object_key_even_after_replacement_or_with_live_entries() {
+        let policy = TtlPolicy::new(Duration::from_hours(24)).unwrap();
+        let (clock, now_ms) = CacheClock::manual(0);
+        let cache: MemoryCache<String, Vec<u8>> =
+            MemoryCache::with_ttl(1024, 1024, 1, Some(Ttl::new(policy, clock)));
+
+        let key_old = Arc::new("bucket/sensitive-object-old".to_owned());
+        let weak_old_key = Arc::downgrade(&key_old);
+        let val_old = Arc::new(vec![1u8; 64]);
+        let weak_old_val = Arc::downgrade(&val_old);
+
+        let key_live = Arc::new("bucket/live-object".to_owned());
+        let weak_live_key = Arc::downgrade(&key_live);
+
+        cache.insert(key_old, val_old, meta_with_epoch(1, 100, 0));
+        cache.insert(
+            key_live,
+            Arc::new(vec![2u8; 64]),
+            meta_with_epoch(2, 100, 5),
+        );
+        assert!(weak_old_key.strong_count() >= 2);
+        assert_eq!(weak_old_val.strong_count(), 1);
+
+        now_ms.store(policy.epoch_expires_at(0), Ordering::Release);
+        cache.purge_expired();
+        assert_eq!(weak_old_key.strong_count(), 0);
+        assert_eq!(weak_old_val.strong_count(), 0);
+        assert_eq!(cache.stats().entries, 1);
+
+        // Replace key_live after epoch 5 expires so no expired map entry remains when purge runs;
+        // purge must still compact queues and release the old Arc<String>.
+        now_ms.store(policy.epoch_expires_at(5), Ordering::Release);
+        let fresh_epoch = policy.epoch_for(now_ms.load(Ordering::Acquire));
+        cache.insert(
+            Arc::new("bucket/live-object".to_owned()),
+            Arc::new(vec![3u8; 64]),
+            meta_with_epoch(2, 100, fresh_epoch),
+        );
+        cache.purge_expired();
+        assert_eq!(weak_live_key.strong_count(), 0);
+        assert_eq!(cache.stats().entries, 1);
+    }
+
     proptest! {
         #[test]
         fn prop_adaptive_shard_count_invariants(
@@ -599,34 +831,53 @@ mod tests {
 
         #[test]
         fn prop_memory_cache_invariants_and_value_consistency(
-            ops in collection::vec((any::<bool>(), 0u64..32, 1u64..=160), 1..300),
+            with_ttl in any::<bool>(),
+            ops in collection::vec((0u8..4, 0u64..32, 1u64..=160), 1..300),
         ) {
             const SHARD_CAP: u64 = 128;
             const CAP: u64 = SHARD_CAP * 4;
-            let cache: MemoryCache<u64, u64> = MemoryCache::new(CAP, SHARD_CAP, 4);
-            let mut latest = HashMap::<u64, u64>::new();
+            let policy = TtlPolicy::new(Duration::from_secs(10)).unwrap();
+            let (clock, now_ms) = CacheClock::manual(0);
+            let ttl = with_ttl.then(|| Ttl::new(policy, clock));
+            let cache: MemoryCache<u64, u64> =
+                MemoryCache::with_ttl(CAP, SHARD_CAP, 4, ttl.clone());
+            let mut latest = HashMap::<u64, (u64, u64)>::new();
             let mut seq = 0u64;
 
-            for (is_get, key, weight) in ops {
-                let m = meta(key, weight);
-                if is_get {
-                    if let Some(val) = cache.get(&key, m.hash64) {
-                        prop_assert_eq!(Some(*val), latest.get(&key).copied());
-                    }
-                } else {
-                    seq += 1;
-                    let before = cache.stats();
-                    let evicted = cache.insert(key, Arc::new(seq), m);
-                    if weight > SHARD_CAP {
-                        prop_assert!(evicted.is_empty());
-                        let after = cache.stats();
-                        prop_assert_eq!(after.bytes, before.bytes);
-                        prop_assert_eq!(after.entries, before.entries);
-                    } else {
-                        for item in &evicted {
-                            prop_assert_eq!(Some(*item.value), latest.get(&item.key).copied());
+            for (op, key, weight) in ops {
+                match op {
+                    0 => {
+                        let m = meta(key, weight);
+                        if let Some(val) = cache.get(&key, m.hash64) {
+                            let (expected_val, epoch) = latest[&key];
+                            prop_assert_eq!(*val, expected_val);
+                            prop_assert!(ttl.as_ref().is_none_or(|t| t.is_live(epoch)));
                         }
-                        latest.insert(key, seq);
+                    }
+                    1 | 2 => {
+                        seq += 1;
+                        let epoch = ttl.as_ref().map_or(0, Ttl::current_epoch);
+                        let m = meta_with_epoch(key, weight, epoch);
+                        let before = cache.stats();
+                        let evicted = cache.insert(key, Arc::new(seq), m);
+                        if weight > SHARD_CAP {
+                            prop_assert!(evicted.is_empty());
+                            let after = cache.stats();
+                            prop_assert_eq!(after.bytes, before.bytes);
+                            prop_assert_eq!(after.entries, before.entries);
+                        } else {
+                            for item in &evicted {
+                                prop_assert_eq!(Some(*item.value), latest.get(&item.key).map(|v| v.0));
+                                prop_assert!(ttl.as_ref().is_none_or(|t| t.is_live(item.epoch)));
+                            }
+                            latest.insert(key, (seq, epoch));
+                        }
+                    }
+                    _ => {
+                        if ttl.is_some() {
+                            now_ms.fetch_add(policy.epoch_ms() * 4, Ordering::AcqRel);
+                            cache.purge_expired();
+                        }
                     }
                 }
 
@@ -637,7 +888,10 @@ mod tests {
             let mut shard_entries = 0u64;
             for slot in &cache.shards {
                 let shard = slot.shard.read();
+                let map_bytes: u64 = shard.map.values().map(|e| e.weight).sum();
+                prop_assert_eq!(shard.total_bytes(), map_bytes);
                 prop_assert!(shard.total_bytes() <= shard.capacity);
+                prop_assert!(shard.small.len() + shard.main.len() >= shard.map.len());
                 prop_assert!(
                     shard.small.len() + shard.main.len()
                         <= shard.map.len().saturating_mul(2).max(64)
@@ -651,7 +905,7 @@ mod tests {
             let drained = cache.evict_all();
             prop_assert_eq!(drained.len() as u64, shard_entries);
             for item in &drained {
-                prop_assert_eq!(Some(*item.value), latest.get(&item.key).copied());
+                prop_assert_eq!(Some(*item.value), latest.get(&item.key).map(|v| v.0));
             }
             prop_assert_eq!(cache.stats().bytes, 0);
             prop_assert_eq!(cache.stats().entries, 0);

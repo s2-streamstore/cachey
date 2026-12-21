@@ -506,6 +506,7 @@ impl CacheyService {
             download_resources: Arc::clone(&resources),
             metrics: vec![replica_registry.clone()],
         };
+        let mut max_download_timeout = Duration::ZERO;
         for registration in config.backends {
             registration.validate_name()?;
             let RegisteredBackend {
@@ -519,6 +520,11 @@ impl CacheyService {
             eyre::ensure!(
                 backends.get(&name).is_none(),
                 "Duplicate backend name '{name}'"
+            );
+            max_download_timeout = max_download_timeout.max(
+                download_policy
+                    .download_timeout
+                    .unwrap_or(config.download_limits.download_timeout),
             );
             let scheduler = resources
                 .scheduler_with_overrides(download_policy, priority)
@@ -538,6 +544,16 @@ impl CacheyService {
             }
         }
         let cache = Arc::new(Cache::new(&config.cache, cache_layout)?);
+        if let Some(min_usable_ttl) = cache.min_usable_ttl()
+            && min_usable_ttl <= max_download_timeout
+        {
+            tracing::warn!(
+                min_usable_ttl_ms = min_usable_ttl.as_millis() as u64,
+                download_timeout_ms =
+                    u64::try_from(max_download_timeout.as_millis()).unwrap_or(u64::MAX),
+                "minimum usable cache TTL is not greater than download timeout; slow fetches may finish already expired"
+            );
+        }
         backends.metrics.push(cache.metrics_registry());
         Ok(Self {
             cache,
@@ -2919,6 +2935,7 @@ mod tests {
                             capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
                             index_memory: None,
                         }),
+                        ttl: None,
                     },
                     download_limits: DownloadLimits {
                         hedge_budget_percent: 0,

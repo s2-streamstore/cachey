@@ -80,6 +80,11 @@ struct Args {
     #[command(flatten)]
     disk_cache: DiskCacheGroup,
 
+    /// Maximum retention time for cached entries (e.g., "24h", "1d", "30m", "90s"; minimum 1s),
+    /// disabled by default
+    #[arg(long, value_parser = parse_ttl)]
+    ttl: Option<Duration>,
+
     /// Maximum time for a download's copies to one replica, from first admission through body
     /// validation, in milliseconds.
     #[arg(long, default_value = "5000", value_parser = clap::value_parser!(u64).range(1..))]
@@ -124,6 +129,36 @@ fn parse_bytes(s: &str) -> Result<ByteSize, String> {
     s.parse::<ByteSize>().map_err(|e| {
         format!("Invalid memory size: {e}. Use formats like '512MiB', '2GB', '1.5GiB'")
     })
+}
+
+fn parse_ttl(s: &str) -> Result<Duration, String> {
+    const UNITS: [(&str, u64); 5] = [
+        ("ms", 1),
+        ("s", 1_000),
+        ("m", 60 * 1_000),
+        ("h", 60 * 60 * 1_000),
+        ("d", 24 * 60 * 60 * 1_000),
+    ];
+    const USAGE: &str = "Use formats like '24h', '1d', '30m', '90s', '1500ms'";
+
+    let trimmed = s.trim();
+    let (digits, unit_ms) = UNITS
+        .iter()
+        .find_map(|(suffix, unit_ms)| {
+            trimmed
+                .strip_suffix(suffix)
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .map(|d| (d, *unit_ms))
+        })
+        .ok_or_else(|| format!("Invalid TTL '{s}'. {USAGE}"))?;
+    let total_ms = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(unit_ms))
+        .ok_or_else(|| format!("Invalid TTL '{s}': duration overflow"))?;
+    let ttl = Duration::from_millis(total_ms);
+    crate::cache::validate_ttl(ttl).map_err(|err| format!("Invalid TTL '{s}': {err}"))?;
+    Ok(ttl)
 }
 
 /// Register the default AWS SDK client as `s3` and serve it alongside any additional storage
@@ -197,6 +232,7 @@ fn build_service_config(
             memory_size: args.memory,
             high_priority_memory_percent: args.high_priority_memory_percent,
             disk_cache,
+            ttl: args.ttl,
         },
         download_limits: DownloadLimits {
             replica_timeout: Duration::from_millis(args.replica_timeout_ms),
@@ -442,6 +478,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["custom"]
         );
+    }
+
+    #[rstest]
+    #[case::empty(&["server", "--ttl", ""])]
+    #[case::zero_seconds(&["server", "--ttl", "0s"])]
+    #[case::below_minimum(&["server", "--ttl", "500ms"])]
+    #[case::missing_unit(&["server", "--ttl", "3600"])]
+    #[case::unknown_unit(&["server", "--ttl", "24w"])]
+    #[case::uppercase_m_ambiguous(&["server", "--ttl", "1M"])]
+    #[case::compound(&["server", "--ttl", "1h30m"])]
+    #[case::negative(&["server", "--ttl", "-1h"])]
+    #[case::fractional(&["server", "--ttl", "1.5h"])]
+    #[case::overflow(&["server", "--ttl", "999999999999999999d"])]
+    fn cli_rejects_invalid_ttl_flags(#[case] argv: &[&str]) {
+        assert!(Args::try_parse_from(argv).is_err());
+    }
+
+    #[rstest]
+    #[case::default_disabled(&["server"], None)]
+    #[case::hours(&["server", "--ttl", "24h"], Some(Duration::from_hours(24)))]
+    #[case::days(&["server", "--ttl", "1d"], Some(Duration::from_hours(24)))]
+    #[case::minutes(&["server", "--ttl", "30m"], Some(Duration::from_mins(30)))]
+    #[case::seconds(&["server", "--ttl", "90s"], Some(Duration::from_secs(90)))]
+    #[case::millis(&["server", "--ttl", "1500ms"], Some(Duration::from_millis(1_500)))]
+    fn cli_parses_ttl_flag(#[case] argv: &[&str], #[case] expected: Option<Duration>) {
+        let args = Args::try_parse_from(argv).unwrap();
+        let cfg = build_service_config(&args, [RegisteredBackend::new("custom", DummyBackend)]);
+        assert_eq!(cfg.cache.ttl, expected);
     }
 
     #[tokio::test(start_paused = true)]
