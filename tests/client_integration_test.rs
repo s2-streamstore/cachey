@@ -1,0 +1,256 @@
+use std::{collections::HashMap, future::ready, net::SocketAddr};
+
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use bytes::Bytes;
+use bytesize::ByteSize;
+use cachey::{
+    cache::CacheConfig,
+    object_store::{
+        Backend, DownloadError, DownloadLimits, ObjectPiece, PrepareRequest, ReadRequest,
+    },
+    service::{CacheyService, Checksum, RegisteredBackend, ResponseLimits, ServiceConfig},
+    types::ReplicaName,
+};
+use cachey_client::{
+    CacheyClient, ClientConfig, ClientError, Digest64, Endpoint, FetchHints, PoolClass, Profile,
+    TlsMode,
+};
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+
+#[derive(Debug)]
+struct MemoryBackend {
+    objects: HashMap<String, Bytes>,
+}
+
+impl Backend for MemoryBackend {
+    type Config = ();
+    type Replica = ();
+    type Request = ();
+
+    fn resolve_replica(&self, name: &ReplicaName) -> Option<()> {
+        (name.as_ref() == "r0").then_some(())
+    }
+
+    fn prepare_request(&self, request: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        if request.object.starts_with("bad-") {
+            return Err("rejected by backend prepare_request");
+        }
+        Ok(())
+    }
+
+    fn read(
+        &self,
+        request: ReadRequest<'_, Self>,
+    ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send {
+        let Some(data) = self.objects.get(&**request.object) else {
+            return ready(Err(DownloadError::NoSuchKey));
+        };
+        let object_size = data.len() as u64;
+        let end = request.range.end.min(object_size);
+        if request.range.start >= end {
+            return ready(Err(DownloadError::RangeNotSatisfied {
+                requested: request.range.clone(),
+                object_size: Some(object_size),
+            }));
+        }
+        ready(Ok(ObjectPiece {
+            mtime: 1_700_000_000,
+            data: data.slice(request.range.start as usize..end as usize),
+            object_size,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Xxh3Digest(Xxh3);
+
+impl Digest64 for Xxh3Digest {
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    fn finalize(self) -> u64 {
+        self.0.digest()
+    }
+
+    fn oneshot(data: &[u8]) -> u64 {
+        xxh3_64(data)
+    }
+}
+
+async fn spawn_tls_cachey_server(
+    objects: HashMap<String, Bytes>,
+) -> (Endpoint, axum_server::Handle<SocketAddr>) {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let rustls_config = RustlsConfig::from_pem(
+        cert.pem().into_bytes(),
+        signing_key.serialize_pem().into_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let handle = axum_server::Handle::new();
+    let service = CacheyService::new(
+        ServiceConfig {
+            backends: vec![RegisteredBackend::new("mem", MemoryBackend { objects })],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(32),
+                disk_cache: None,
+                ..CacheConfig::default()
+            },
+            download_limits: DownloadLimits::default(),
+            response_limits: ResponseLimits::default(),
+        },
+        handle.clone(),
+    )
+    .unwrap();
+    let app = service.into_router();
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let server_handle = handle.clone();
+    tokio::spawn(async move {
+        axum_server::from_tcp(std_listener)
+            .unwrap()
+            .handle(server_handle)
+            .acceptor(RustlsAcceptor::new(rustls_config))
+            .serve(app.into_make_service())
+            .await
+            .unwrap();
+    });
+
+    (Endpoint::try_from(addr).unwrap(), handle)
+}
+
+async fn assert_error_statuses(client: &CacheyClient, profile: &Profile, len: u64, crc: Checksum) {
+    let Checksum::Crc64Nvme(crc_val) = crc;
+    let wrong_crc = FetchHints {
+        object_size: Some(len),
+        checksum: Some(Checksum::Crc64Nvme(crc_val ^ 1)),
+        exact: false,
+    };
+    let sized = FetchHints {
+        object_size: Some(len),
+        ..FetchHints::default()
+    };
+    for (key, range, hints, expected) in [
+        ("chunk-1", 0..16, wrong_crc, ClientError::Conflict),
+        (
+            "missing",
+            0..16,
+            FetchHints::default(),
+            ClientError::NotFound,
+        ),
+        (
+            "bad-key",
+            0..16,
+            FetchHints::default(),
+            ClientError::InvalidRequest,
+        ),
+        (
+            "chunk-1",
+            len..(len + 16),
+            sized,
+            ClientError::RangeNotSatisfiable,
+        ),
+    ] {
+        let err = client.fetch(profile, key, range, hints).await.unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&expected),
+            "{key}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cachey_client_end_to_end_over_tls_http2() {
+    let payload = Bytes::from(vec![b'k'; 300 * 1024]);
+    let crc = Checksum::Crc64Nvme(crc_turbo::checksum(
+        crc_turbo::CrcAlgorithm::Crc64Nvme,
+        &payload,
+    ));
+    let (endpoint, handle) =
+        spawn_tls_cachey_server(HashMap::from([("chunk-1".to_owned(), payload.clone())])).await;
+
+    let client = CacheyClient::from_static(
+        ClientConfig {
+            tls: TlsMode::InsecureSelfSigned,
+            ..ClientConfig::default()
+        },
+        [endpoint],
+    )
+    .unwrap();
+
+    let profile = Profile::new("chunks", ["r0"], PoolClass::LowLatency)
+        .unwrap()
+        .with_backend("mem")
+        .unwrap();
+
+    let hints = |checksum, exact| FetchHints {
+        object_size: Some(payload.len() as u64),
+        checksum,
+        exact,
+    };
+
+    // Multi-frame fetch with whole-object C0-Checksum + client-side streaming Xxh3 verification.
+    let len = payload.len() as u64;
+    let got = client
+        .fetch_verified::<_, Xxh3Digest>(
+            &profile,
+            "chunk-1",
+            0..len,
+            xxh3_64(&payload),
+            hints(Some(crc), true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(
+        client
+            .fetch(&profile, "chunk-1", 10..26, hints(Some(crc), false))
+            .await
+            .unwrap(),
+        payload.slice(10..26)
+    );
+
+    // EOF-clipped fetch returns remaining bytes without object_size, while fetch_verified enforces
+    // the exact requested length.
+    let tail_range = (len - 32)..(len - 32 + 1024);
+    let expected_tail = payload.slice(payload.len() - 32..);
+    assert_eq!(
+        client
+            .fetch(
+                &profile,
+                "chunk-1",
+                tail_range.clone(),
+                FetchHints::default()
+            )
+            .await
+            .unwrap(),
+        expected_tail
+    );
+    assert!(matches!(
+        client
+            .fetch_verified::<_, Xxh3Digest>(
+                &profile,
+                "chunk-1",
+                tail_range,
+                xxh3_64(&expected_tail),
+                FetchHints::default(),
+            )
+            .await,
+        Err(ClientError::LengthMismatch {
+            expected: 1024,
+            actual: 32,
+        })
+    ));
+
+    assert_error_statuses(&client, &profile, len, crc).await;
+    handle.shutdown();
+}

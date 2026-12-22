@@ -130,3 +130,9 @@ jobs:
 
       - name: Run clippy
         run: just clippy
+
+      - name: Check standalone workspace crates
+        run: |
+          cargo check --locked -p cachey-proto
+          cargo check --locked -p cachey-client
+          cargo check --locked -p cachey-client --features metrics

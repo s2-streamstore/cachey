@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/cachey-proto"]
-default-members = [".", "crates/cachey-proto"]
+members = [".", "crates/cachey-proto", "crates/cachey-client"]
+default-members = [".", "crates/cachey-proto", "crates/cachey-client"]
 resolver = "3"
 
 [workspace.package]
@@ -78,6 +78,7 @@ jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ct
 
 [dev-dependencies]
 aws-smithy-types = { version = "1.10", features = ["test-util"] }
+cachey-client = { path = "crates/cachey-client" }
 hyper = "1.13"
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http2", "tokio"] }
 itertools = "0.16"

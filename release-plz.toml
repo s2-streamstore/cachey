@@ -17,3 +17,11 @@ publish = false
 git_release_latest = false
 git_tag_name = "cachey-proto-v{{ version }}"
 git_release_name = "cachey-proto v{{ version }}"
+
+[[package]]
+name = "cachey-client"
+# Enable once cachey-client is created on crates.io and Trusted Publishing is configured.
+publish = false
+git_release_latest = false
+git_tag_name = "cachey-client-v{{ version }}"
+git_release_name = "cachey-client v{{ version }}"
