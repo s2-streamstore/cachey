@@ -5,14 +5,14 @@ use std::{
 
 use futures::future::BoxFuture;
 
-use super::ServiceError;
+use super::{FetchRequest, ServiceError};
 use crate::{
     cache::CacheTier,
     object_store::{
-        Backend, DownloadError, DownloadPolicyOverrides, ObjectPiece, PreparedRead, ReadAttempt,
-        resolve_replicas,
+        Backend, DownloadError, DownloadPolicyOverrides, ObjectPiece, PrepareRequest, PreparedRead,
+        ReadAttempt, resolve_replicas,
     },
-    types::{Priority, ReplicaList},
+    types::Priority,
 };
 
 /// A configured storage client selected by `C0-Backend`. Names must match
@@ -125,8 +125,7 @@ impl RegisteredBackend {
 pub(super) trait ErasedBackend: std::fmt::Debug + Send + Sync {
     fn prepare(
         self: Arc<Self>,
-        names: &ReplicaList,
-        config: Option<http::HeaderValue>,
+        request: &mut FetchRequest,
     ) -> Result<Box<dyn PreparedRead>, ServiceError>;
 }
 
@@ -144,11 +143,12 @@ impl<B: Backend> std::fmt::Debug for Adapter<B> {
 impl<B: Backend> ErasedBackend for Adapter<B> {
     fn prepare(
         self: Arc<Self>,
-        names: &ReplicaList,
-        config: Option<http::HeaderValue>,
+        request: &mut FetchRequest,
     ) -> Result<Box<dyn PreparedRead>, ServiceError> {
-        let replicas = resolve_replicas(&self.backend, names)?;
-        let config = config
+        let replicas = resolve_replicas(&self.backend, &request.replicas)?;
+        let config = request
+            .config
+            .take()
             .map(|header| {
                 let value = header.to_str().map_err(|_| {
                     ServiceError::InvalidConfig("Invalid C0-Config header encoding")
@@ -158,10 +158,22 @@ impl<B: Backend> ErasedBackend for Adapter<B> {
                     .map_err(ServiceError::InvalidConfig)
             })
             .transpose()?;
+        let prepared = self
+            .backend
+            .prepare_request(PrepareRequest {
+                object: &request.object,
+                byterange: &request.byterange,
+                object_size: request.object_size,
+                checksum: request.checksum,
+                exact: request.exact,
+                config: config.as_ref().unwrap_or(&self.default),
+            })
+            .map_err(ServiceError::InvalidRequest)?;
         Ok(Box::new(ResolvedRead {
             client: self,
             replicas,
             config,
+            prepared,
         }))
     }
 }
@@ -170,6 +182,7 @@ struct ResolvedRead<B: Backend> {
     client: Arc<Adapter<B>>,
     replicas: Vec<B::Replica>,
     config: Option<B::Config>,
+    prepared: B::Request,
 }
 
 impl<B: Backend> PreparedRead for ResolvedRead<B> {
@@ -178,6 +191,6 @@ impl<B: Backend> PreparedRead for ResolvedRead<B> {
         attempt: ReadAttempt<'a>,
     ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
         let config = self.config.as_ref().unwrap_or(&self.client.default);
-        attempt.execute(&self.client.backend, config, &self.replicas)
+        attempt.execute(&self.client.backend, config, &self.replicas, &self.prepared)
     }
 }

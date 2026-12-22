@@ -142,6 +142,61 @@ impl DownloadError {
     }
 }
 
+/// Request metadata passed to [`Backend::prepare_request`] once before cache lookup.
+#[non_exhaustive]
+pub struct PrepareRequest<'a, B: Backend + ?Sized> {
+    pub object: &'a ObjectKey,
+    /// Full caller-requested byte range (`start < end <= MAX_RANGE_END`), unclipped by
+    /// `object_size`. May span multiple cache pages or start at or past `object_size` (those
+    /// ranges fail later with `RangeNotSatisfied` if `prepare_request` succeeds).
+    pub byterange: &'a Range<u64>,
+    /// Expected full object size from `C0-Object-Size`, when provided by the caller.
+    pub object_size: Option<u64>,
+    /// Expected whole-object checksum from `C0-Checksum`, when provided. Already validated by
+    /// Cachey's single-page checksum rules before `prepare_request` runs.
+    pub checksum: Option<Checksum>,
+    /// Whether `C0-Exact` requested this exact range as a single cache entry.
+    pub exact: bool,
+    /// Parsed `C0-Config` overrides, or the backend's default settings when omitted.
+    pub config: &'a B::Config,
+}
+
+impl<'a, B: Backend + ?Sized> PrepareRequest<'a, B> {
+    #[must_use]
+    pub const fn new(
+        object: &'a ObjectKey,
+        byterange: &'a Range<u64>,
+        config: &'a B::Config,
+    ) -> Self {
+        Self {
+            object,
+            byterange,
+            object_size: None,
+            checksum: None,
+            exact: false,
+            config,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_object_size(mut self, object_size: Option<u64>) -> Self {
+        self.object_size = object_size;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_checksum(mut self, checksum: Option<Checksum>) -> Self {
+        self.checksum = checksum;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+}
+
 /// A storage client that reads immutable objects from the replica Cachey selects for each attempt.
 /// Cachey owns admission, deadlines and hedging. Dropping the future cancels the attempt.
 pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
@@ -152,6 +207,14 @@ pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
     /// Per-replica state, such as a client handle. Use `()` if the name alone is sufficient.
     type Replica: Send + Sync + 'static;
 
+    /// Per-request state parsed once before cache lookup and shared across all pages, retries,
+    /// and hedges. Use `()` for a backend without request-level preparation.
+    ///
+    /// Coalesced cache fills reuse the initiating caller's prepared state across all waiters, so
+    /// [`Backend::read`] must always read [`ReadRequest::range`] rather than a caller byte range
+    /// captured in `Self::Request`.
+    type Request: Send + Sync + 'static;
+
     /// Resolve each distinct name once before cache lookup. Returning `None` rejects the request.
     fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica>;
 
@@ -160,6 +223,14 @@ pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
     fn parse_config(&self, _value: &str) -> Result<Self::Config, &'static str> {
         Err("This backend does not support C0-Config")
     }
+
+    /// Validate and parse request-level inputs once before cache lookup. Clients see errors as
+    /// HTTP 400 (`ServiceError::InvalidRequest`). Coalesced cache fills share the initiating
+    /// caller's prepared state across concurrent waiters.
+    fn prepare_request(
+        &self,
+        request: PrepareRequest<'_, Self>,
+    ) -> Result<Self::Request, &'static str>;
 
     /// Verify the response before returning the requested bytes, clipped at EOF.
     fn read(
@@ -181,6 +252,8 @@ pub struct ReadRequest<'a, B: Backend + ?Sized> {
     pub checksum: Option<Checksum>,
     pub deadline: Instant,
     pub config: &'a B::Config,
+    /// State returned by [`Backend::prepare_request`] for this read.
+    pub prepared: &'a B::Request,
     /// Only an early, latency-triggered hedge. Fallback and rescue copies get normal retries.
     pub is_hedge: bool,
     timeline: &'a RequestTimeline,
@@ -204,6 +277,7 @@ impl<'a> ReadAttempt<'a> {
         backend: &'a B,
         config: &'a B::Config,
         replicas: &'a [B::Replica],
+        prepared: &'a B::Request,
     ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
         Box::pin(backend.read(ReadRequest {
             replica_name: self.replica_name,
@@ -215,6 +289,7 @@ impl<'a> ReadAttempt<'a> {
             deadline: self.deadline,
             is_hedge: self.is_hedge,
             config,
+            prepared,
             timeline: self.timeline,
         }))
     }
@@ -255,6 +330,7 @@ struct DirectRead<'a, B: Backend> {
     backend: &'a B,
     config: &'a B::Config,
     replicas: Vec<B::Replica>,
+    prepared: &'a B::Request,
 }
 
 impl<B: Backend> PreparedRead for DirectRead<'_, B> {
@@ -262,7 +338,7 @@ impl<B: Backend> PreparedRead for DirectRead<'_, B> {
         &'a self,
         attempt: ReadAttempt<'a>,
     ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
-        attempt.execute(self.backend, self.config, &self.replicas)
+        attempt.execute(self.backend, self.config, &self.replicas, self.prepared)
     }
 }
 
@@ -452,9 +528,12 @@ impl<B: Backend> Downloader<B> {
     ///
     /// A known object size sets how much of the range the read is expected to return, by
     /// which it is admitted and timed. The whole range is still requested, so a wrong size
-    /// never shortens the download, but a range starting at or past it fails at once. Direct
-    /// calls do not perform whole-object checksum validation; use [`CacheyService`](crate::service::CacheyService)
-    /// when `C0-Checksum` verification is required.
+    /// never shortens the download, but a range starting at or past it fails at once.
+    ///
+    /// Direct calls do not run [`Backend::parse_config`], [`Backend::prepare_request`], or
+    /// whole-object checksum validation; use [`CacheyService`](crate::service::CacheyService) for
+    /// HTTP/service validation, or [`Self::download_with_request`] to pass pre-prepared
+    /// [`Backend::Request`] state explicitly.
     pub async fn download(
         &self,
         replicas: &ReplicaList,
@@ -462,11 +541,31 @@ impl<B: Backend> Downloader<B> {
         byterange: &Range<u64>,
         object_size: Option<u64>,
         config: &B::Config,
+    ) -> Result<DownloadOutput, DownloadError>
+    where
+        B: Backend<Request = ()>,
+    {
+        self.download_with_request(replicas, object, byterange, object_size, config, &())
+            .await
+    }
+
+    /// Like [`Self::download`], passing pre-prepared [`Backend::Request`] state to every attempt.
+    /// Does not invoke [`Backend::prepare_request`]; callers construct `prepared` directly (for
+    /// example via [`Backend::prepare_request`] with [`PrepareRequest::new`]).
+    pub async fn download_with_request(
+        &self,
+        replicas: &ReplicaList,
+        object: ObjectKey,
+        byterange: &Range<u64>,
+        object_size: Option<u64>,
+        config: &B::Config,
+        prepared: &B::Request,
     ) -> Result<DownloadOutput, DownloadError> {
         let read = DirectRead {
             backend: self.backend.as_ref(),
             config,
             replicas: resolve_replicas(self.backend.as_ref(), replicas)?,
+            prepared,
         };
         self.scheduler
             .download_prepared(
@@ -928,7 +1027,7 @@ mod tests {
     }
 
     async fn fetch_with_config(
-        downloader: &Downloader<impl Backend<Config = S3RequestConfig>>,
+        downloader: &Downloader<impl Backend<Config = S3RequestConfig, Request = ()>>,
         replicas: &[&str],
         config: &S3RequestConfig,
     ) -> Result<DownloadOutput, DownloadError> {
@@ -936,7 +1035,7 @@ mod tests {
     }
 
     async fn fetch_range(
-        downloader: &Downloader<impl Backend<Config = S3RequestConfig>>,
+        downloader: &Downloader<impl Backend<Config = S3RequestConfig, Request = ()>>,
         replicas: &[&str],
         range: Range<u64>,
         object_size: Option<u64>,
@@ -1304,12 +1403,20 @@ mod tests {
         impl Backend for Buffered {
             type Config = Duration;
             type Replica = usize;
+            type Request = ();
 
             fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
                 self.resolutions.fetch_add(1, Ordering::Relaxed);
                 ["local", "peer"]
                     .iter()
                     .position(|&zone| zone == name.as_ref())
+            }
+
+            fn prepare_request(
+                &self,
+                _: super::PrepareRequest<'_, Self>,
+            ) -> Result<(), &'static str> {
+                Ok(())
             }
 
             async fn read(
@@ -1580,9 +1687,17 @@ mod tests {
         impl Backend for TimedOut {
             type Config = S3RequestConfig;
             type Replica = ();
+            type Request = ();
 
             fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
                 Some(())
+            }
+
+            fn prepare_request(
+                &self,
+                _: super::PrepareRequest<'_, Self>,
+            ) -> Result<(), &'static str> {
+                Ok(())
             }
 
             async fn read(
@@ -1651,9 +1766,14 @@ mod tests {
     impl Backend for DelayedTestBackend {
         type Config = ();
         type Replica = Option<Duration>;
+        type Request = ();
 
         fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
             self.delays.get(name.as_ref()).copied()
+        }
+
+        fn prepare_request(&self, _: super::PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(
@@ -4196,6 +4316,7 @@ mod tests {
             backend: downloader.backend.as_ref(),
             config: &config,
             replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
+            prepared: &(),
         };
         let object = ObjectKey::new("segment").unwrap();
         let range = 0..PAGE_SIZE;

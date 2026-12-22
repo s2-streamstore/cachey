@@ -1072,6 +1072,7 @@ dependencies = [
  "reqwest",
  "rstest",
  "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

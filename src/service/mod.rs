@@ -441,12 +441,12 @@ impl FetchPlan {
             .backends
             .get(request.backend_name()?)
             .ok_or(ServiceError::UnknownBackend)?;
-        let read = client
-            .backend
-            .clone()
-            .prepare(&request.replicas, request.config.take())?;
+        let read = client.backend.clone().prepare(&mut request)?;
 
-        metrics::fetch_request_bytes(&request.kind, byterange.end - byterange.start);
+        metrics::fetch_request_bytes(
+            &request.kind,
+            request.byterange.end - request.byterange.start,
+        );
 
         if let Some(object_size) = request.object_size
             && object_size > MAX_OBJECT_SIZE
@@ -458,16 +458,19 @@ impl FetchPlan {
             }));
         }
 
-        let end = byterange.end.min(request.object_size.unwrap_or(u64::MAX));
-        if byterange.start >= end {
+        let end = request
+            .byterange
+            .end
+            .min(request.object_size.unwrap_or(u64::MAX));
+        if request.byterange.start >= end {
             metrics::fetch_request_entries(&request.kind, 0);
             return Err(ServiceError::Download(DownloadError::RangeNotSatisfied {
-                requested: byterange.clone(),
+                requested: request.byterange.clone(),
                 object_size: request.object_size,
             }));
         }
 
-        let start = byterange.start;
+        let start = request.byterange.start;
         let executor = EntryGetExecutor {
             client: client.clone(),
             read,
@@ -645,7 +648,8 @@ impl CacheyService {
 
     /// Fetches up to `concurrency` cache entries at a time. A range starting at or past a known
     /// object size fails without a download. The caller initiating a shared fill chooses the
-    /// backend, replica order and configuration. All waiters share the result, including failures.
+    /// backend, replica order, configuration, and prepared request state. All waiters share the
+    /// result, including failures.
     ///
     /// # Panics
     ///
@@ -1133,7 +1137,8 @@ mod tests {
     use crate::{
         cache::{CacheConfig, CacheKey, CacheTier, CacheValue},
         object_store::{
-            Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, ReadRequest,
+            Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, PrepareRequest,
+            ReadRequest,
         },
         types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaList, ReplicaName},
     };
@@ -2042,6 +2047,7 @@ mod tests {
     impl Backend for TestBackend {
         type Config = u32;
         type Replica = TestReplica;
+        type Request = ();
 
         fn parse_config(&self, value: &str) -> Result<u32, &'static str> {
             self.parses.fetch_add(1, Ordering::Relaxed);
@@ -2056,6 +2062,10 @@ mod tests {
                 "good" => Some(TestReplica::Good),
                 _ => None,
             }
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         fn read(
@@ -2190,9 +2200,14 @@ mod tests {
         impl Backend for Paged {
             type Config = ();
             type Replica = AtomicUsize;
+            type Request = ();
 
             fn resolve_replica(&self, _: &ReplicaName) -> Option<Self::Replica> {
                 Some(AtomicUsize::new(0))
+            }
+
+            fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+                Ok(())
             }
 
             fn read(
@@ -2355,9 +2370,14 @@ mod tests {
     impl Backend for DelayedServiceBackend {
         type Config = ();
         type Replica = Option<Duration>;
+        type Request = ();
 
         fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
             self.delays.get(name.as_ref()).copied()
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
@@ -2399,9 +2419,14 @@ mod tests {
     impl Backend for GatedBackend {
         type Config = ();
         type Replica = ();
+        type Request = ();
 
         fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
             Some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(
@@ -2441,9 +2466,14 @@ mod tests {
     impl Backend for ScriptedDelayBackend {
         type Config = ();
         type Replica = ();
+        type Request = ();
 
         fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
             Some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(
@@ -3205,9 +3235,14 @@ mod tests {
     impl Backend for ChecksumTestBackend {
         type Config = ();
         type Replica = ();
+        type Request = ();
 
         fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
             Some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
@@ -3396,5 +3431,330 @@ mod tests {
         ] {
             assert!(seen.contains(&expected), "{seen:?}");
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ParsedRequest {
+        id: u64,
+        config_tag: u32,
+        byterange: std::ops::Range<u64>,
+        exact: bool,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct ValidatingBackend {
+        payload: Bytes,
+        prepares: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+        seen_prepared: Arc<parking_lot::Mutex<Vec<ParsedRequest>>>,
+    }
+
+    impl Backend for ValidatingBackend {
+        type Config = u32;
+        type Replica = bool;
+        type Request = ParsedRequest;
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<bool> {
+            match name.as_ref() {
+                "miss" => Some(false),
+                "hit" => Some(true),
+                _ => None,
+            }
+        }
+
+        fn parse_config(&self, value: &str) -> Result<u32, &'static str> {
+            value.parse().map_err(|_| "invalid numeric config")
+        }
+
+        fn prepare_request(
+            &self,
+            request: PrepareRequest<'_, Self>,
+        ) -> Result<ParsedRequest, &'static str> {
+            self.prepares.fetch_add(1, Ordering::Relaxed);
+            if request.object.starts_with("page-") {
+                return Ok(ParsedRequest {
+                    id: 0,
+                    config_tag: *request.config,
+                    byterange: request.byterange.clone(),
+                    exact: request.exact,
+                });
+            }
+            let id = request
+                .object
+                .strip_prefix("chunk-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("invalid chunk key")?;
+            request
+                .object_size
+                .filter(|&size| (1..=1024).contains(&size))
+                .ok_or("missing or out-of-range C0-Object-Size")?;
+            let Some(Checksum::Crc64Nvme(_)) = request.checksum else {
+                return Err("C0-Checksum crc64nvme is required");
+            };
+            Ok(ParsedRequest {
+                id,
+                config_tag: *request.config,
+                byterange: request.byterange.clone(),
+                exact: request.exact,
+            })
+        }
+
+        fn read(
+            &self,
+            request: ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.seen_prepared.lock().push(request.prepared.clone());
+            if !*request.replica {
+                return ready(Err(DownloadError::NoSuchKey));
+            }
+            if request.object.starts_with("page-") {
+                let object_size = PAGE_SIZE + 16;
+                let end = request.range.end.min(object_size);
+                return ready(Ok(ObjectPiece {
+                    mtime: 1,
+                    data: Bytes::from(vec![b'p'; (end - request.range.start) as usize]),
+                    object_size,
+                }));
+            }
+            ready(Ok(ObjectPiece {
+                mtime: 1,
+                data: self.payload.clone(),
+                object_size: self.payload.len() as u64,
+            }))
+        }
+    }
+
+    struct StrictReq<'a> {
+        method: http::Method,
+        key: &'a str,
+        replicas: &'a [&'a str],
+        size: Option<usize>,
+        checksum: Option<Checksum>,
+        cfg: Option<&'a str>,
+    }
+
+    async fn send_strict(router: &axum::Router, req: StrictReq<'_>) -> (StatusCode, Bytes) {
+        use http_body_util::BodyExt as _;
+
+        let mut builder = axum::http::Request::builder()
+            .method(req.method)
+            .uri(format!("/fetch/strict-kind/{}", req.key))
+            .header("range", "bytes=0-3")
+            .header("c0-backend", "strict");
+        for replica in req.replicas {
+            builder = builder.header("c0-replica", *replica);
+        }
+        if let Some(size) = req.size {
+            builder = builder.header("c0-object-size", size);
+        }
+        if let Some(checksum) = req.checksum {
+            builder = builder.header("c0-checksum", checksum.to_string());
+        }
+        if let Some(cfg) = req.cfg {
+            builder = builder.header("c0-config", cfg);
+        }
+        let resp = oneshot(router, builder).await;
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn prepare_request_validates_before_cache_lookup_and_reuses_parsed_state() {
+        use http::Method;
+
+        let payload = Bytes::from_static(b"validated-chunk");
+        let len = payload.len();
+        let crc = Checksum::crc64nvme(&payload);
+        let backend = ValidatingBackend {
+            payload: payload.clone(),
+            ..ValidatingBackend::default()
+        };
+        let router = service_with_backends(
+            ByteSize::mib(16),
+            vec![RegisteredBackend::new("strict", backend.clone())],
+        )
+        .unwrap()
+        .into_router();
+
+        let valid = |cfg| StrictReq {
+            method: Method::GET,
+            key: "chunk-7",
+            replicas: &["miss", "hit"],
+            size: Some(len),
+            checksum: Some(crc),
+            cfg,
+        };
+        let ok = (StatusCode::PARTIAL_CONTENT, Bytes::from_static(b"vali"));
+
+        // Miss prepares once, falls back across replicas reusing parsed state, and caches.
+        assert_eq!(send_strict(&router, valid(Some("99"))).await, ok);
+        assert_eq!(
+            (
+                backend.prepares.load(Ordering::Relaxed),
+                backend.reads.load(Ordering::Relaxed)
+            ),
+            (1, 2)
+        );
+        let expected = ParsedRequest {
+            id: 7,
+            config_tag: 99,
+            byterange: 0..4,
+            exact: false,
+        };
+        assert_eq!(
+            *backend.seen_prepared.lock(),
+            vec![expected.clone(), expected]
+        );
+
+        // Valid cache hit runs `prepare_request` with default config and performs zero I/O.
+        assert_eq!(send_strict(&router, valid(None)).await, ok);
+        assert_eq!(
+            (
+                backend.prepares.load(Ordering::Relaxed),
+                backend.reads.load(Ordering::Relaxed)
+            ),
+            (2, 2)
+        );
+
+        // Malformed GET and HEAD against cached `chunk-7` reject with 400 before cache lookup.
+        let size_err = "missing or out-of-range C0-Object-Size";
+        for (method, key, size, checksum, msg) in [
+            (
+                Method::GET,
+                "bad-key",
+                Some(len),
+                Some(crc),
+                "invalid chunk key",
+            ),
+            (Method::GET, "chunk-7", None, Some(crc), size_err),
+            (Method::HEAD, "chunk-7", None, Some(crc), ""),
+            (Method::GET, "chunk-7", Some(2048), Some(crc), size_err),
+            (
+                Method::GET,
+                "chunk-7",
+                Some(len),
+                None,
+                "C0-Checksum crc64nvme is required",
+            ),
+        ] {
+            let req = StrictReq {
+                method,
+                key,
+                replicas: &["hit"],
+                size,
+                checksum,
+                cfg: None,
+            };
+            assert_eq!(
+                send_strict(&router, req).await,
+                (StatusCode::BAD_REQUEST, Bytes::from(msg))
+            );
+        }
+
+        // Unknown replica and invalid C0-Config reject before `prepare_request` runs.
+        let prepares_before = backend.prepares.load(Ordering::Relaxed);
+        for (replica, cfg) in [("unknown", None), ("hit", Some("not-a-number"))] {
+            let req = StrictReq {
+                method: Method::GET,
+                key: "bad-key",
+                replicas: &[replica],
+                size: None,
+                checksum: None,
+                cfg,
+            };
+            assert_eq!(send_strict(&router, req).await.0, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(backend.prepares.load(Ordering::Relaxed), prepares_before);
+        assert_eq!(backend.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn prepare_request_runs_once_across_multipage_and_direct_download() {
+        let payload = Bytes::from_static(b"validated-chunk");
+        let crc = Checksum::crc64nvme(&payload);
+        let backend = ValidatingBackend {
+            payload: payload.clone(),
+            ..ValidatingBackend::default()
+        };
+        let service = service_with_backends(
+            ByteSize::mib(64),
+            vec![RegisteredBackend::new("strict", backend.clone())],
+        )
+        .unwrap();
+
+        // Multi-page read runs prepare_request once and shares parsed state across both pages.
+        let mut mp = exact_fetch_request(Some("strict"), "mp", "page-big", &["hit"]);
+        mp.byterange = (PAGE_SIZE - 4)..(PAGE_SIZE + 4);
+        mp.object_size = None;
+        mp.exact = false;
+        let chunks: Vec<_> = service
+            .clone()
+            .get(mp, NonZeroUsize::MIN)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(backend.prepares.load(Ordering::Relaxed), 1);
+        let expected_mp = ParsedRequest {
+            id: 0,
+            config_tag: 0,
+            byterange: (PAGE_SIZE - 4)..(PAGE_SIZE + 4),
+            exact: false,
+        };
+        assert_eq!(
+            *backend.seen_prepared.lock(),
+            vec![expected_mp.clone(), expected_mp]
+        );
+
+        // C0-Exact forwards `exact: true` to prepare_request.
+        backend.seen_prepared.lock().clear();
+        let mut exact_req = exact_fetch_request(Some("strict"), "mp", "page-small", &["hit"]);
+        exact_req.byterange = 2..10;
+        exact_req.object_size = None;
+        let chunks: Vec<_> = service
+            .get(exact_req, NonZeroUsize::MIN)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            *backend.seen_prepared.lock(),
+            vec![ParsedRequest {
+                id: 0,
+                config_tag: 0,
+                byterange: 2..10,
+                exact: true
+            }]
+        );
+
+        // Direct `PrepareRequest::new` + `Downloader::download_with_request` passes prepared state.
+        backend.seen_prepared.lock().clear();
+        let key = ObjectKey::new("chunk-42").unwrap();
+        let range = 0..payload.len() as u64;
+        let direct_req = backend
+            .prepare_request(
+                PrepareRequest::new(&key, &range, &7)
+                    .with_object_size(Some(payload.len() as u64))
+                    .with_checksum(Some(crc))
+                    .with_exact(true),
+            )
+            .unwrap();
+        let downloader =
+            Downloader::new(backend.clone(), DownloadLimits::default(), Arc::default()).unwrap();
+        let out = downloader
+            .download_with_request(
+                &ReplicaList::from(ReplicaName::new("hit").unwrap()),
+                key,
+                &range,
+                Some(payload.len() as u64),
+                &7,
+                &direct_req,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.piece.data, payload);
+        assert_eq!(*backend.seen_prepared.lock(), vec![direct_req]);
     }
 }

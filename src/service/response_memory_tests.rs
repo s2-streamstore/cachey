@@ -20,7 +20,9 @@ use super::{
 };
 use crate::{
     cache::{CacheConfig, DiskCacheConfig, DiskCapacity},
-    object_store::{Backend, DownloadError, DownloadLimits, ObjectPiece, ReadRequest},
+    object_store::{
+        Backend, DownloadError, DownloadLimits, ObjectPiece, PrepareRequest, ReadRequest,
+    },
     types::ReplicaName,
 };
 
@@ -46,9 +48,14 @@ impl MapBackend {
 impl Backend for MapBackend {
     type Config = ();
     type Replica = ();
+    type Request = ();
 
     fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
         Some(())
+    }
+
+    fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     fn read(
@@ -87,9 +94,14 @@ struct GatedMapBackend {
 impl Backend for GatedMapBackend {
     type Config = ();
     type Replica = ();
+    type Request = ();
 
     fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
         Some(())
+    }
+
+    fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
@@ -123,9 +135,14 @@ struct Page1GatedBackend {
 impl Backend for Page1GatedBackend {
     type Config = ();
     type Replica = ();
+    type Request = ();
 
     fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
         Some(())
+    }
+
+    fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {

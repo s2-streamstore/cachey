@@ -161,12 +161,23 @@ fn parse_ttl(s: &str) -> Result<Duration, String> {
     Ok(ttl)
 }
 
+fn ensure_rustls_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 /// Register the default AWS SDK client as `s3` and serve it alongside any additional storage
 /// clients. `C0-Backend` selects the client used for a cache fill. Use
 /// [`RegisteredBackend::metrics_registry`] to expose client metrics.
 ///
 /// To customize the `s3` backend, share one [`aws_sdk_s3::Client`] across multiple backend
 /// registrations, or omit AWS S3 altogether, use [`run_with_backends`].
+///
+/// Idempotently installs `rustls`'s `aws-lc-rs` process-wide default
+/// [`rustls::crypto::CryptoProvider`] if none is installed yet. Callers constructing TLS or AWS
+/// clients before invoking `run` (or using [`CacheyService`](crate::service::CacheyService) directly) should install a provider
+/// beforehand.
 ///
 /// ```no_run
 /// use cachey::{server, service::RegisteredBackend};
@@ -179,6 +190,7 @@ fn parse_ttl(s: &str) -> Result<Duration, String> {
 /// ```
 pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre::Result<()> {
     let args = Args::parse();
+    ensure_rustls_crypto_provider();
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let s3 = RegisteredBackend::new(DEFAULT_BACKEND, aws_sdk_s3::Client::new(&aws_config));
     run_with_args(args, std::iter::once(s3).chain(backends)).await
@@ -190,6 +202,10 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
 /// allowing callers to customize `s3`, share one [`aws_sdk_s3::Client`] across multiple backend
 /// registrations, or omit AWS S3 altogether. Include a backend named `"s3"` if requests omitting
 /// `C0-Backend` should be served.
+///
+/// Like [`run`], this idempotently installs `aws-lc-rs` as the process-wide default
+/// [`rustls::crypto::CryptoProvider`] if unset; construct any custom TLS/AWS clients after
+/// installing a provider if they depend on the process default before `run_with_backends` runs.
 ///
 /// ```no_run
 /// use cachey::{
@@ -257,6 +273,7 @@ async fn run_with_args(
     args: Args,
     backends: impl IntoIterator<Item = RegisteredBackend>,
 ) -> eyre::Result<()> {
+    ensure_rustls_crypto_provider();
     let service_config = build_service_config(&args, backends);
     if service_config.cache.disk_cache.is_none() {
         info!("disk cache disabled");
@@ -397,10 +414,13 @@ mod tests {
     use clap::Parser;
     use rstest::rstest;
 
-    use super::{Args, MAX_CONCURRENT_STREAMS, build_service_config, http_server};
+    use super::{
+        Args, MAX_CONCURRENT_STREAMS, build_service_config, ensure_rustls_crypto_provider,
+        http_server,
+    };
     use crate::{
         cache::{DEFAULT_DISK_CAPACITY_PERCENT, DiskCapacity},
-        object_store::{Backend, DownloadError, ObjectPiece, ReadRequest},
+        object_store::{Backend, DownloadError, ObjectPiece, PrepareRequest, ReadRequest},
         service::RegisteredBackend,
         types::ReplicaName,
     };
@@ -411,9 +431,14 @@ mod tests {
     impl Backend for DummyBackend {
         type Replica = ();
         type Config = ();
+        type Request = ();
 
         fn resolve_replica(&self, _name: &ReplicaName) -> Option<Self::Replica> {
             Some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         fn read(
@@ -506,6 +531,22 @@ mod tests {
         let args = Args::try_parse_from(argv).unwrap();
         let cfg = build_service_config(&args, [RegisteredBackend::new("custom", DummyBackend)]);
         assert_eq!(cfg.cache.ttl, expected);
+    }
+
+    #[tokio::test]
+    async fn ensure_rustls_crypto_provider_is_idempotent_and_enables_self_signed_tls() {
+        ensure_rustls_crypto_provider();
+        ensure_rustls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        axum_server::tls_rustls::RustlsConfig::from_pem(
+            cert.pem().into_bytes(),
+            signing_key.serialize_pem().into_bytes(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

@@ -146,7 +146,7 @@ async fn simulate(scenario: Scenario, seed: u64, native_reservoir: bool, trace: 
     }
 }
 
-async fn run<B: Backend>(
+async fn run<B: Backend<Request = ()>>(
     backend: &SimulatedBackend,
     client: B,
     config: &B::Config,
@@ -230,7 +230,7 @@ async fn run<B: Backend>(
         .await
 }
 
-async fn calibrate<B: Backend>(
+async fn calibrate<B: Backend<Request = ()>>(
     backend: &SimulatedBackend,
     downloader: &Downloader<B>,
     replicas: &ReplicaList,
@@ -272,7 +272,7 @@ async fn calibrate<B: Backend>(
     backend.reset();
 }
 
-async fn simulate_read<B: Backend>(
+async fn simulate_read<B: Backend<Request = ()>>(
     backend: &SimulatedBackend,
     downloader: &Downloader<B>,
     replicas: &ReplicaList,
