@@ -11,14 +11,17 @@ ARG JEMALLOC_SYS_WITH_LG_PAGE
 ARG JEMALLOC_SYS_WITH_MALLOC_CONF="background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
 
 # Use Docker BuildKit cache mounts for faster builds
-RUN --mount=type=bind,source=src,target=/build/src \
+RUN --mount=type=bind,source=common,target=/build/common \
+    --mount=type=bind,source=server,target=/build/server \
+    --mount=type=bind,source=client,target=/build/client \
+    --mount=type=bind,source=README.md,target=/build/README.md \
     --mount=type=bind,source=Cargo.toml,target=/build/Cargo.toml \
     --mount=type=bind,source=Cargo.lock,target=/build/Cargo.lock \
     --mount=type=cache,id=cachey-rust,sharing=locked,target=/build/target \
     --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,sharing=locked,target=/usr/local/cargo/git \
     if [ -z "${JEMALLOC_SYS_WITH_LG_PAGE:-}" ]; then unset JEMALLOC_SYS_WITH_LG_PAGE; fi && \
-    cargo build --locked --release --bin server --features jemalloc
+    cargo build --locked --release -p cachey --bin server --features jemalloc
 
 # Copy the binary from the cache volume
 RUN --mount=type=cache,id=cachey-rust,sharing=locked,target=/cache \

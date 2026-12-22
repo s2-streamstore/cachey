@@ -17,7 +17,6 @@ use std::{
 
 use aligned_vec::{AVec, RuntimeAlign};
 use bytes::Bytes;
-use compact_str::CompactString;
 use parking_lot::{Condvar, Mutex, RwLock};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -1073,6 +1072,7 @@ const fn checksum_encoded_len(checksum: Option<Checksum>) -> usize {
     match checksum {
         None => 0,
         Some(Checksum::Crc64Nvme(_)) => 8,
+        Some(_) => unreachable!(),
     }
 }
 
@@ -1107,6 +1107,7 @@ fn write_inner_payload(dst: &mut [u8], key: &CacheKey, value: &CacheValue) {
             crc_buf = crc.to_be_bytes();
             (CHECKSUM_ALG_CRC64NVME, &crc_buf)
         }
+        Some(_) => unreachable!("unsupported checksum algorithm"),
     };
 
     dst[0..2].copy_from_slice(&(kind.len() as u16).to_be_bytes());
@@ -1286,8 +1287,7 @@ fn decode_entry(
 
     let replica_str = std::str::from_utf8(&raw[replica_start..data_start_in_body])
         .map_err(|_| DecodeError::Corrupt)?;
-    let replica =
-        ReplicaName::new(CompactString::new(replica_str)).map_err(|_| DecodeError::Corrupt)?;
+    let replica = ReplicaName::new(replica_str).map_err(|_| DecodeError::Corrupt)?;
 
     let data_start = body_start + data_start_in_body;
     let data_end = data_start + data_len;
@@ -2903,6 +2903,7 @@ mod tests {
             wrong_crc_key.checksum = match checksum {
                 None => Some(Checksum::Crc64Nvme(0)),
                 Some(Checksum::Crc64Nvme(value)) => Some(Checksum::Crc64Nvme(value.wrapping_add(1))),
+                Some(_) => unreachable!(),
             };
             prop_assert!(matches!(
                 decode_entry(buf.clone(), lead, loc, &wrong_crc_key, &ring),

@@ -125,29 +125,30 @@ fn validate_checksum_headers(
         target.object_size,
         object_size,
     )?;
-    match checksum {
-        Checksum::Crc64Nvme(expected_crc) => {
-            if let Some(header_crc) = output.checksum_crc64_nvme() {
-                let Some(actual_crc) = decode_crc64nvme_base64(header_crc) else {
-                    warn!(
-                        bucket = %target.bucket,
-                        object = ?target.object,
-                        header = header_crc,
-                        "ignoring undecodable x-amz-checksum-crc64nvme header"
-                    );
-                    return Ok(());
-                };
-                if actual_crc != expected_crc {
-                    warn!(
-                        bucket = %target.bucket,
-                        object = ?target.object,
-                        expected = %checksum,
-                        actual = %Checksum::Crc64Nvme(actual_crc),
-                        "S3 checksum header mismatch"
-                    );
-                    return Err(DownloadError::Conflict);
-                }
-            }
+    let Checksum::Crc64Nvme(expected_crc) = checksum else {
+        return Err(DownloadError::InvalidObjectState(
+            "Unsupported C0-Checksum algorithm".to_owned(),
+        ));
+    };
+    if let Some(header_crc) = output.checksum_crc64_nvme() {
+        let Some(actual_crc) = decode_crc64nvme_base64(header_crc) else {
+            warn!(
+                bucket = %target.bucket,
+                object = ?target.object,
+                header = header_crc,
+                "ignoring undecodable x-amz-checksum-crc64nvme header"
+            );
+            return Ok(());
+        };
+        if actual_crc != expected_crc {
+            warn!(
+                bucket = %target.bucket,
+                object = ?target.object,
+                expected = %checksum,
+                actual = %Checksum::Crc64Nvme(actual_crc),
+                "S3 checksum header mismatch"
+            );
+            return Err(DownloadError::Conflict);
         }
     }
     Ok(())

@@ -30,8 +30,8 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 | `CACHEY_SIM_NATIVE_RESERVOIR` | `1` uses production sampling for all latency histograms |
 | `CACHEY_SIM_TRACE` | `1` includes every read, admitted copy, and wire attempt |
 
-[Fixtures](../../tests/scenarios/replica_reads.json) inherit omitted fields from
-[model defaults](../../src/object_store/simulation/model.rs). Reports include the
+[Fixtures](../../server/tests/scenarios/replica_reads.json) inherit omitted fields from
+[model defaults](../../server/src/object_store/simulation/model.rs). Reports include the
 resolved configuration, seed, sampling mode, Git revision, and dirty-tree flag.
 
 ## Reading a report

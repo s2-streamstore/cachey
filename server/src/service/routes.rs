@@ -21,6 +21,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::{Bytes, BytesMut};
+use cachey_common::headers::{
+    C0_BACKEND as C0_BACKEND_HEADER, C0_BUCKET as C0_BUCKET_HEADER,
+    C0_CHECKSUM as C0_CHECKSUM_HEADER, C0_CONFIG as C0_CONFIG_HEADER, C0_EXACT as C0_EXACT_HEADER,
+    C0_OBJECT_SIZE as C0_OBJECT_SIZE_HEADER, C0_REPLICA as C0_REPLICA_HEADER,
+    C0_STATUS as C0_STATUS_HEADER,
+};
 use futures::StreamExt;
 use http_body::{Frame, SizeHint};
 use http_body_util::StreamBody;
@@ -31,20 +37,13 @@ use tracing::{debug, instrument, warn};
 use crate::{
     object_store::DownloadError,
     service::{
-        CacheyService, Chunk, FetchPlan, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE,
-        ResponseMemoryUtilization, ServiceError, SlidingThroughput, metrics,
+        CacheyService, Chunk, FetchPlan, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError,
+        SlidingThroughput, metrics,
     },
     types::{Checksum, ObjectKey, ObjectKind, ReplicaList, ReplicaName},
 };
 
 const CONTENT_TYPE: &str = "application/octet-stream";
-static C0_BACKEND_HEADER: HeaderName = HeaderName::from_static("c0-backend");
-static C0_REPLICA_HEADER: HeaderName = HeaderName::from_static("c0-replica");
-static C0_BUCKET_HEADER: HeaderName = HeaderName::from_static("c0-bucket");
-static C0_CONFIG_HEADER: HeaderName = HeaderName::from_static("c0-config");
-static C0_OBJECT_SIZE_HEADER: HeaderName = HeaderName::from_static("c0-object-size");
-static C0_CHECKSUM_HEADER: HeaderName = HeaderName::from_static("c0-checksum");
-static C0_EXACT_HEADER: HeaderName = HeaderName::from_static("c0-exact");
 
 /// Records egress when Hyper polls the chunk rather than when the response is built.
 struct SingleChunkBody {
@@ -463,7 +462,7 @@ pub async fn fetch(
         while let Some(chunk) = chunks.next().await {
             match chunk {
                 Ok(chunk) => {
-                    trailers.append("c0-status", c0_status(&chunk));
+                    trailers.append(C0_STATUS_HEADER, c0_status(&chunk));
                     let is_last_chunk = chunk.range.end == byterange.end.min(chunk.object_size);
                     if is_last_chunk {
                         drop(chunks);
@@ -525,7 +524,7 @@ fn chunk_response_headers(chunk: &Chunk, byterange: &Range<u64>) -> HeaderMap {
         ))
         .unwrap(),
     );
-    headers.insert("c0-status", c0_status(chunk));
+    headers.insert(C0_STATUS_HEADER, c0_status(chunk));
     headers
 }
 
@@ -553,16 +552,9 @@ pub async fn metrics(State(service): State<CacheyService>) -> impl IntoResponse 
     )
 }
 
-#[derive(serde::Serialize)]
-pub struct StatusBody {
-    pub egress_throughput_10s_bps: f64,
-    pub ingress_throughput_10s_bps: f64,
-    pub response_memory_utilization: ResponseMemoryUtilization,
-}
-
 pub async fn stats(State(service): State<CacheyService>) -> impl IntoResponse {
     const LOOKBACK: Duration = Duration::from_secs(10);
-    Json(StatusBody {
+    Json(cachey_common::Stats {
         egress_throughput_10s_bps: service.egress_throughput_bps(LOOKBACK),
         ingress_throughput_10s_bps: service.ingress_throughput_bps(LOOKBACK),
         response_memory_utilization: service.response_admission.utilization(),

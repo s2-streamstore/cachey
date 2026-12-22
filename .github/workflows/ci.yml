@@ -87,7 +87,9 @@ jobs:
         uses: taiki-e/install-action@d5f9268ff7620505a81ada10ddf18cdd72240185 # nextest
 
       - name: Run tests
-        run: cargo nextest run --locked --all-features
+        run: |
+          cargo nextest run --locked --workspace --all-features
+          cargo test --locked --workspace --doc
 
   rustfmt:
     name: rustfmt
@@ -101,11 +103,8 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Install just
-        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-
       - name: Check formatting
-        run: just fmt
+        run: cargo +nightly fmt --check
 
   clippy:
     name: clippy
@@ -130,3 +129,11 @@ jobs:
 
       - name: Run clippy
         run: just clippy
+
+      - name: Check standalone workspace crates
+        run: |
+          cargo check --locked -p cachey-common
+          cargo check --locked -p cachey-client
+          cargo check --locked -p cachey-client --features metrics
+          cargo clippy --locked -p cachey-client --no-default-features --all-targets -- -D warnings --allow deprecated
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps

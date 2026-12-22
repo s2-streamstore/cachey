@@ -13,6 +13,12 @@ High-performance read-through cache for object storage.
 
 [Motivating context](https://www.reddit.com/r/databasedevelopment/comments/1nh1goo/cachey_a_readthrough_cache_for_s3)
 
+## Workspace crates
+
+- [`server/`](server/Cargo.toml) (`cachey`) — read-through cache server binary and embeddable Rust library
+- [`client/`](client/Cargo.toml) (`cachey-client`) — lightweight HTTP/2 client (TLS 1.3 or plaintext `h2c`) with pack-and-spill pooling and `/stats`-driven routing
+- [`common/`](common/Cargo.toml) (`cachey-common`) — shared wire-protocol constants, `C0-*` headers, validated types, and `/stats` schemas
+
 ## API
 
 ### Fetching data
@@ -182,10 +188,10 @@ Options:
 Use Cargo dependency commands so that the three-day publication cooldown applies:
 
 ```bash
-cargo add <crate>
+cargo add -p <package> <crate>
 cargo update
 cargo update -p <crate>
-cargo remove <crate>
+cargo remove -p <package> <crate>
 cargo generate-lockfile
 ```
 
