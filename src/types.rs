@@ -210,9 +210,103 @@ impl std::ops::Deref for ReplicaList {
     }
 }
 
+/// Expected whole-object checksum verified before caching or serving a single-page read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Checksum {
+    Crc64Nvme(u64),
+}
+
+impl Checksum {
+    pub(crate) fn crc64nvme(data: &[u8]) -> Self {
+        Self::Crc64Nvme(crc_turbo::checksum(
+            crc_turbo::CrcAlgorithm::Crc64Nvme,
+            data,
+        ))
+    }
+
+    pub(crate) fn compute_matching(self, data: &[u8]) -> Self {
+        match self {
+            Self::Crc64Nvme(_) => Self::crc64nvme(data),
+        }
+    }
+}
+
+fn parse_lowercase_hex_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut checksum = 0u64;
+    for &byte in bytes {
+        let nibble = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => return None,
+        };
+        checksum = (checksum << 4) | u64::from(nibble);
+    }
+    Some(checksum)
+}
+
+impl std::fmt::Display for Checksum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Crc64Nvme(value) => write!(f, "crc64nvme:{value:016x}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Checksum {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let Some((algorithm, digest)) = value.split_once(':') else {
+            return Err("Invalid C0-Checksum header: expected '<algorithm>:<digest>'");
+        };
+        match algorithm {
+            "crc64nvme" => parse_lowercase_hex_u64(digest.as_bytes())
+                .map(Self::Crc64Nvme)
+                .ok_or(
+                    "Invalid C0-Checksum crc64nvme digest: expected 16 lowercase hex characters",
+                ),
+            _ => Err("Unsupported C0-Checksum algorithm"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ObjectKey, ObjectKind, ReplicaName};
+    use proptest::{arbitrary::any, prop_assert_eq, proptest};
+
+    use super::{Checksum, ObjectKey, ObjectKind, ReplicaName};
+
+    proptest! {
+        #[test]
+        fn checksum_display_and_from_str_roundtrip(value in any::<u64>()) {
+            let checksum = Checksum::Crc64Nvme(value);
+            let encoded = checksum.to_string();
+            prop_assert_eq!(encoded.len(), "crc64nvme:".len() + 16);
+            prop_assert_eq!(encoded.parse::<Checksum>(), Ok(checksum));
+        }
+    }
+
+    #[test]
+    fn checksum_from_str_rejects_malformed_inputs() {
+        for raw in [
+            "",
+            "ae8b14860a799888",
+            "CRC64NVME:ae8b14860a799888",
+            "crc32c:01234567",
+            "crc64nvme:0123456789abcde",
+            "crc64nvme:0123456789abcdef0",
+            "crc64nvme:0123456789ABCDEF",
+            "crc64nvme:0123456789abcdeg",
+            " crc64nvme:0123456789abcdef",
+            "crc64nvme:0123456789abcdef:extra",
+        ] {
+            assert!(raw.parse::<Checksum>().is_err(), "{raw:?}");
+        }
+    }
 
     #[test]
     fn replica_names_require_printable_ascii() {

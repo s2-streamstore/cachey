@@ -25,7 +25,7 @@ HEAD|GET /fetch/{kind}/{object}
 - `kind` (up to 64 bytes) identifies the cache namespace. If you omit the replica headers, Cachey also uses `kind` as the S3 bucket name.
 - `object` is the S3 object key.
 
-Cachey keys entries by kind, object and byte range. Every replica must return the same bytes for a given key. Cached entries do not persist across restarts; if you replace objects under existing keys while running, use a new kind or restart the server.
+Cachey keys entries by kind, object, byte range, and optional `C0-Checksum`. Every replica must return the same bytes for a given key. Cached entries do not persist across restarts; if you replace objects under existing keys while running, use a new kind or restart the server.
 
 | Header | Required | Description |
 |--------|----------|-------------|
@@ -34,6 +34,7 @@ Cachey keys entries by kind, object and byte range. Every replica must return th
 | `C0-Replica` | no | S3 bucket name, repeated in preference order |
 | `C0-Config` | no | S3 request overrides |
 | `C0-Object-Size` | no | Size of the object in bytes |
+| `C0-Checksum` | no | Expected whole-object checksum (`crc64nvme:<16-lowercase-hex>`) |
 | `C0-Exact` | no | `true` to fetch and cache exactly the requested range, up to 16 MiB |
 
 #### Choosing replicas
@@ -49,11 +50,16 @@ Cachey keys entries by kind, object and byte range. Every replica must return th
 - A page of a small object is admitted and timed at its own size, though the whole page is still requested
 - Admission trusts the size, so one that understates the object lets a read hold more than it reserved
 - A range starting at or past the size returns 416 without contacting a bucket
-- A bucket reporting a different size returns 409, or 416 for a range past the object's actual end; other readers of the entry are unaffected
+- A bucket reporting a different size returns 409, or 416 for a range past the object's actual end; other readers of the entry are unaffected unless `C0-Checksum` is also set
 
 `C0-Exact` behavior:
 - The range is downloaded and cached as one entry instead of as the 16 MiB pages it spans
 - Only a request for the same range hits that entry, so use it when an object's ranges are always read whole
+
+`C0-Checksum` behavior:
+- Accepts `<algorithm>:<digest>` (currently `crc64nvme:<16-lowercase-hex>`) and verifies the complete object before caching or serving
+- Single-page objects only (at most 16 MiB): returns 400 for invalid combinations with `Range`, `C0-Object-Size`, or sub-range `C0-Exact`, and 422 if an unsized object exceeds 16 MiB
+- Mismatches return 409 without caching or falling back; entries are keyed by checksum so validated and unvalidated reads stay isolated
 
 See [replica reads](docs/replica-reads.md) for selection, fallback, hedging, and download limits.
 

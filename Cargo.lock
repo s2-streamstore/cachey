@@ -812,6 +812,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1039,10 +1045,12 @@ dependencies = [
  "aws-smithy-types",
  "axum",
  "axum-server",
+ "base64ct",
  "bytes",
  "bytesize",
  "clap",
  "compact_str",
+ "crc-turbo",
  "dashmap",
  "eyre",
  "futures",
@@ -1308,6 +1316,16 @@ name = "crc-fast"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
+dependencies = [
+ "digest 0.10.7",
+ "spin",
+]
+
+[[package]]
+name = "crc-turbo"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b973af6315ecc0b0851777bea276f27b8d65c615ab4938047d589f476e45894e"
 dependencies = [
  "digest 0.10.7",
  "spin",

@@ -6,7 +6,9 @@ use bytes::{Bytes, BytesMut};
 use bytesize::ByteSize;
 use cachey::{
     cache::{CacheConfig, DiskCacheConfig, DiskCapacity},
-    service::{CacheyService, PAGE_SIZE, RegisteredBackend, ResponseLimits, ServiceConfig},
+    service::{
+        CacheyService, Checksum, PAGE_SIZE, RegisteredBackend, ResponseLimits, ServiceConfig,
+    },
 };
 use common::{RustfsTestContext, upload_test_object};
 use http_body_util::BodyExt;
@@ -498,4 +500,63 @@ async fn cached_object_expires_after_ttl_and_returns_not_found_after_deletion() 
         .await
         .unwrap();
     assert_eq!(expired.status(), 404);
+}
+
+#[tokio::test]
+async fn test_fetch_endpoint_checksum_validation_and_head() {
+    let ctx = setup_test_server().await;
+    let data = Bytes::from_static(b"123456789");
+    let key = "checksum-object";
+    let (bucket, url) = (
+        &ctx.rustfs.bucket_name,
+        format!("{}/fetch/{}/{key}", ctx.server_url, ctx.rustfs.bucket_name),
+    );
+    upload_test_object(&ctx.rustfs.client, bucket, key, data.clone()).await;
+
+    let good = Checksum::Crc64Nvme(0xae8b_1486_0a79_9888).to_string();
+    let bad = Checksum::Crc64Nvme(0xae8b_1486_0a79_9889).to_string();
+    let client = reqwest::Client::new();
+    let send = |method, range: &str, size: Option<&str>, crc: Option<&str>| {
+        let mut req = client.request(method, &url).header("Range", range);
+        if let Some(size) = size {
+            req = req.header("C0-Object-Size", size);
+        }
+        if let Some(crc) = crc {
+            req = req.header("C0-Checksum", crc);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            let miss = r
+                .headers()
+                .get("c0-status")
+                .is_some_and(|v| v.to_str().unwrap().ends_with("; 0"));
+            (status, miss, r.bytes().await.unwrap())
+        }
+    };
+
+    assert_eq!(
+        send(reqwest::Method::GET, "bytes=0-8", None, None).await,
+        (206, true, data)
+    );
+    assert_eq!(
+        send(reqwest::Method::GET, "bytes=0-8", None, Some(&bad))
+            .await
+            .0,
+        409
+    );
+    let head = send(reqwest::Method::HEAD, "bytes=0-8", Some("9"), Some(&good)).await;
+    assert_eq!(head, (206, true, Bytes::new()));
+
+    ctx.rustfs
+        .client
+        .delete_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+
+    let hit = send(reqwest::Method::GET, "bytes=2-5", Some("9"), Some(&good)).await;
+    assert_eq!(hit, (206, false, Bytes::from_static(b"3456")));
 }

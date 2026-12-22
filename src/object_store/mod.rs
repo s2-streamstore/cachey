@@ -22,8 +22,11 @@ pub use downloader::{
     Backend, DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase, ObjectPiece, ReadRequest,
 };
 pub(crate) use downloader::{
-    DownloadResources, DownloadScheduler, PreparedRead, ReadAttempt, resolve_replicas,
+    DownloadRequest, DownloadResources, DownloadScheduler, PreparedRead, ReadAttempt,
+    resolve_replicas,
 };
 pub use stats::{
     LatencyEstimate, Predictions, QUANTILES, REPORTED_SIZES, ReplicaMetrics, SizeLatency,
 };
+
+pub use crate::types::Checksum;

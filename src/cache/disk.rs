@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     service::{MAX_OBJECT_SIZE, PAGE_SIZE},
-    types::{ObjectKey, ObjectKind, Priority, ReplicaName},
+    types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaName},
 };
 
 const IO_ALIGN: usize = 4096;
@@ -57,7 +57,10 @@ const INDEX_MEMORY_PERCENT: u64 = 4;
 const MIN_INDEX_ENTRIES: u64 = 65_536;
 const SMALL_READ_COPY_LIMIT: usize = 64 * 1024;
 
-const DISK_MAGIC: [u8; 4] = *b"C0E1";
+const DISK_MAGIC: [u8; 4] = *b"C0E2";
+const CHECKSUM_ALG_NONE: u8 = 0;
+const CHECKSUM_ALG_CRC64NVME: u8 = 1;
+const MAX_CHECKSUM_LEN: usize = 8;
 const NONCE_OFFSET: usize = 16;
 const TAG_OFFSET: usize = NONCE_OFFSET + DISK_AEAD_NONCE_LEN;
 const OUTER_HEADER_LEN: usize = TAG_OFFSET + DISK_AEAD_TAG_LEN;
@@ -65,6 +68,7 @@ const INNER_HEADER_LEN: usize = 44;
 const ENTRY_HEADER_LEN: usize = OUTER_HEADER_LEN + INNER_HEADER_LEN;
 const _: () = assert!(
     ENTRY_HEADER_LEN
+        + MAX_CHECKSUM_LEN
         + ObjectKind::MAX_LEN
         + ObjectKey::MAX_LEN
         + ReplicaName::MAX_LEN
@@ -1065,8 +1069,20 @@ fn preallocate_ephemeral_file(_file: &File, _dir: &Path, _len: u64) -> eyre::Res
     Ok(())
 }
 
+const fn checksum_encoded_len(checksum: Option<Checksum>) -> usize {
+    match checksum {
+        None => 0,
+        Some(Checksum::Crc64Nvme(_)) => 8,
+    }
+}
+
 fn entry_encoded_len(key: &CacheKey, value: &CacheValue) -> usize {
-    ENTRY_HEADER_LEN + key.kind.len() + key.object.len() + value.replica.len() + value.data.len()
+    ENTRY_HEADER_LEN
+        + checksum_encoded_len(key.checksum)
+        + key.kind.len()
+        + key.object.len()
+        + value.replica.len()
+        + value.data.len()
 }
 
 fn entry_aad(loc: SlotLocation) -> [u8; 20] {
@@ -1084,11 +1100,20 @@ fn write_inner_payload(dst: &mut [u8], key: &CacheKey, value: &CacheValue) {
     let object = key.object.as_bytes();
     let replica = value.replica.as_bytes();
     let data = value.data.as_ref();
+    let crc_buf;
+    let (checksum_alg, checksum_bytes): (u8, &[u8]) = match key.checksum {
+        None => (CHECKSUM_ALG_NONE, &[]),
+        Some(Checksum::Crc64Nvme(crc)) => {
+            crc_buf = crc.to_be_bytes();
+            (CHECKSUM_ALG_CRC64NVME, &crc_buf)
+        }
+    };
 
     dst[0..2].copy_from_slice(&(kind.len() as u16).to_be_bytes());
     dst[2..4].copy_from_slice(&(object.len() as u16).to_be_bytes());
     dst[4..6].copy_from_slice(&(replica.len() as u16).to_be_bytes());
-    dst[6..8].copy_from_slice(&0u16.to_be_bytes());
+    dst[6] = checksum_alg;
+    dst[7] = checksum_bytes.len() as u8;
     dst[8..16].copy_from_slice(&key.range.start.to_be_bytes());
     dst[16..24].copy_from_slice(&key.range.end.to_be_bytes());
     dst[24..32].copy_from_slice(&value.object_size.to_be_bytes());
@@ -1097,6 +1122,8 @@ fn write_inner_payload(dst: &mut [u8], key: &CacheKey, value: &CacheValue) {
     dst[40..44].copy_from_slice(&(data.len() as u32).to_be_bytes());
 
     let mut pos = INNER_HEADER_LEN;
+    dst[pos..pos + checksum_bytes.len()].copy_from_slice(checksum_bytes);
+    pos += checksum_bytes.len();
     dst[pos..pos + kind.len()].copy_from_slice(kind);
     pos += kind.len();
     dst[pos..pos + object.len()].copy_from_slice(object);
@@ -1203,6 +1230,8 @@ fn decode_entry(
     let kind_len = usize::from(u16::from_be_bytes(raw[0..2].try_into().unwrap()));
     let object_len = usize::from(u16::from_be_bytes(raw[2..4].try_into().unwrap()));
     let replica_len = usize::from(u16::from_be_bytes(raw[4..6].try_into().unwrap()));
+    let checksum_alg = raw[6];
+    let checksum_len = usize::from(raw[7]);
     let range_start = u64::from_be_bytes(raw[8..16].try_into().unwrap());
     let range_end = u64::from_be_bytes(raw[16..24].try_into().unwrap());
     let object_size = u64::from_be_bytes(raw[24..32].try_into().unwrap());
@@ -1211,12 +1240,14 @@ fn decode_entry(
     let data_len = u32::from_be_bytes(raw[40..44].try_into().unwrap()) as usize;
 
     let total = INNER_HEADER_LEN
-        .checked_add(kind_len)
+        .checked_add(checksum_len)
+        .and_then(|n| n.checked_add(kind_len))
         .and_then(|n| n.checked_add(object_len))
         .and_then(|n| n.checked_add(replica_len))
         .and_then(|n| n.checked_add(data_len))
         .ok_or(DecodeError::Corrupt)?;
     if total != body_len
+        || checksum_len > MAX_CHECKSUM_LEN
         || object_size > MAX_OBJECT_SIZE
         || data_len > PAGE_SIZE as usize
         || kind_len == 0
@@ -1229,13 +1260,24 @@ fn decode_entry(
         return Err(DecodeError::Corrupt);
     }
 
-    let kind_start = INNER_HEADER_LEN;
+    let checksum_start = INNER_HEADER_LEN;
+    let kind_start = checksum_start + checksum_len;
     let object_start = kind_start + kind_len;
     let replica_start = object_start + object_len;
     let data_start_in_body = replica_start + replica_len;
 
+    let checksum = match (checksum_alg, &raw[checksum_start..kind_start]) {
+        (CHECKSUM_ALG_NONE, []) => None,
+        (CHECKSUM_ALG_CRC64NVME, bytes) => {
+            let bytes: [u8; 8] = bytes.try_into().map_err(|_| DecodeError::Corrupt)?;
+            Some(Checksum::Crc64Nvme(u64::from_be_bytes(bytes)))
+        }
+        _ => return Err(DecodeError::Corrupt),
+    };
+
     if range_start != expected_key.range.start
         || range_end != expected_key.range.end
+        || checksum != expected_key.checksum
         || &raw[kind_start..object_start] != expected_key.kind.as_bytes()
         || &raw[object_start..replica_start] != expected_key.object.as_bytes()
     {
@@ -1667,11 +1709,12 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        DecodeError, DiskCache, DiskIndex, DiskKey, DiskMetricsObserver, DiskReadHit,
-        DiskReadOutcome, DiskReclaimReason, DiskShared, DiskWriteOutcome,
-        ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN, MIN_INDEX_ENTRIES, REGION_SIZE, ReadQueue,
-        RegionState, SlotLocation, WriteCommand, WriteItem, WriteQueue, WriterState, decode_entry,
-        encode_entry, entry_encoded_len, resolve_max_index_entries, zeroed_aligned_buf,
+        CHECKSUM_ALG_CRC64NVME, CHECKSUM_ALG_NONE, DecodeError, DiskCache, DiskIndex, DiskKey,
+        DiskMetricsObserver, DiskReadHit, DiskReadOutcome, DiskReclaimReason, DiskShared,
+        DiskWriteOutcome, ESTIMATED_INDEX_BYTES_PER_ENTRY, IO_ALIGN, MIN_INDEX_ENTRIES,
+        REGION_SIZE, ReadQueue, RegionState, SlotLocation, WriteCommand, WriteItem, WriteQueue,
+        WriterState, decode_entry, encode_entry, entry_encoded_len, resolve_max_index_entries,
+        zeroed_aligned_buf,
     };
     use crate::{
         cache::{
@@ -1680,7 +1723,7 @@ mod tests {
             ttl::{CacheClock, EpochKeyRing, SealError, Ttl, TtlPolicy},
         },
         service::PAGE_SIZE,
-        types::{ObjectKey, ObjectKind, Priority, ReplicaName},
+        types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaName},
     };
 
     #[derive(Default)]
@@ -1762,6 +1805,7 @@ mod tests {
             kind: ObjectKind::new("segments").unwrap(),
             object: ObjectKey::new(format!("obj-{id}")).unwrap(),
             range: 0..data_len.max(1) as u64,
+            checksum: None,
         };
         let value = CacheValue {
             replica: ReplicaName::new("bucket-a").unwrap(),
@@ -1798,6 +1842,7 @@ mod tests {
                     kind: ObjectKind::new("k".repeat(64)).unwrap(),
                     object: ObjectKey::new("o".repeat(1024)).unwrap(),
                     range: id * PAGE_SIZE..(id + 1) * PAGE_SIZE,
+                    checksum: None,
                 };
                 let value = CacheValue {
                     replica: ReplicaName::new("r".repeat(64)).unwrap(),
@@ -2798,6 +2843,7 @@ mod tests {
             replica in "[a-z0-9.-]{1,64}",
             start in any::<u64>(),
             end in any::<u64>(),
+            crc in any::<Option<u64>>(),
             object_size in 0u64..=crate::service::MAX_OBJECT_SIZE,
             mtime in any::<u32>(),
             cached_at in any::<u32>(),
@@ -2813,10 +2859,12 @@ mod tests {
             let ttl = with_ttl.then(|| Ttl::new(TtlPolicy::new(Duration::from_hours(24)).unwrap(), clock));
             let epoch = ttl.as_ref().map_or(0, Ttl::current_epoch);
             let ring = EpochKeyRing::new(ttl).unwrap();
+            let checksum = crc.map(Checksum::Crc64Nvme);
             let key = CacheKey {
                 kind: ObjectKind::new(kind).unwrap(),
                 object: ObjectKey::new(object).unwrap(),
                 range: start..end,
+                checksum,
             };
             let value = CacheValue {
                 replica: ReplicaName::new(replica).unwrap(),
@@ -2848,6 +2896,16 @@ mod tests {
             wrong_key.range.end = end.wrapping_add(1);
             prop_assert!(matches!(
                 decode_entry(buf.clone(), lead, loc, &wrong_key, &ring),
+                Err(DecodeError::KeyMismatch)
+            ));
+
+            let mut wrong_crc_key = key.clone();
+            wrong_crc_key.checksum = match checksum {
+                None => Some(Checksum::Crc64Nvme(0)),
+                Some(Checksum::Crc64Nvme(value)) => Some(Checksum::Crc64Nvme(value.wrapping_add(1))),
+            };
+            prop_assert!(matches!(
+                decode_entry(buf.clone(), lead, loc, &wrong_crc_key, &ring),
                 Err(DecodeError::KeyMismatch)
             ));
 
@@ -2919,6 +2977,7 @@ mod tests {
             kind: ObjectKind::new("tenant-secret-kind").unwrap(),
             object: ObjectKey::new("customer/12345/sensitive-object-key").unwrap(),
             range: 0..secret_payload.len() as u64,
+            checksum: None,
         };
         let val_old = CacheValue {
             replica: ReplicaName::new("private-replica-east").unwrap(),
@@ -3230,5 +3289,91 @@ mod tests {
         writer.stage_item(&make_item(&key_exp, &val_exp, 0));
         assert_eq!(obs.write_expired.load(Ordering::Relaxed), 1);
         assert!(shared.index.get(hash_key_128(&key_exp)).is_none());
+    }
+
+    #[tokio::test]
+    async fn disk_cache_roundtrips_and_isolates_checksum_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = Arc::new(TestObserver::default());
+        let (clock, _) = CacheClock::manual(0);
+        let disk = open_test_encrypted_disk(
+            dir.path(),
+            clock,
+            TtlPolicy::new(Duration::from_hours(24)).unwrap(),
+            obs.clone(),
+        );
+        let variants = [
+            (None, b"unvalidated".as_slice()),
+            (Some(Checksum::Crc64Nvme(0)), b"zero-crc".as_slice()),
+            (Some(Checksum::Crc64Nvme(42)), b"verified".as_slice()),
+        ];
+        let entry = |checksum, payload: &[u8]| {
+            let (mut key, mut value) = make_entry(1, payload.len());
+            key.range = 0..PAGE_SIZE;
+            key.checksum = checksum;
+            value.data = Bytes::copy_from_slice(payload);
+            (key, value)
+        };
+        for (checksum, payload) in variants {
+            let (key, value) = entry(checksum, payload);
+            disk.enqueue_evicted(key.clone(), hash_key_128(&key), value, 0, false);
+        }
+        disk.flush().await;
+        assert_eq!(obs.written.load(Ordering::Relaxed), 3);
+
+        for (checksum, payload) in variants {
+            let (key, _) = entry(checksum, payload);
+            let hit = disk
+                .read(Priority::Normal, key.clone(), hash_key_128(&key))
+                .await;
+            assert_eq!(hit.unwrap().value.data.as_ref(), payload);
+        }
+        let (missing, _) = entry(Some(Checksum::Crc64Nvme(99)), b"verified");
+        assert!(
+            disk.read(Priority::Normal, missing.clone(), hash_key_128(&missing))
+                .await
+                .is_none()
+        );
+    }
+
+    #[rstest]
+    #[case::unknown_alg(2, 8)]
+    #[case::none_with_len(CHECKSUM_ALG_NONE, 8)]
+    #[case::crc64_short_len(CHECKSUM_ALG_CRC64NVME, 4)]
+    fn disk_decode_rejects_invalid_checksum_header(#[case] alg: u8, #[case] len: u8) {
+        let ring = EpochKeyRing::new(None).unwrap();
+        let (mut key, value) = make_entry(1, 4);
+        key.checksum = Some(Checksum::Crc64Nvme(0x0123_4567_89ab_cdef));
+        let entry_len = entry_encoded_len(&key, &value);
+        let loc = SlotLocation {
+            region_id: 0,
+            generation: 1,
+            offset: 0,
+            len: entry_len as u32,
+            ttl_epoch: 0,
+        };
+
+        let mut buf = zeroed_aligned_buf(entry_len.next_multiple_of(IO_ALIGN));
+        let raw = &mut buf.as_mut_slice()[..entry_len];
+        super::write_inner_payload(&mut raw[super::OUTER_HEADER_LEN..], &key, &value);
+        raw[super::OUTER_HEADER_LEN + 6] = alg;
+        raw[super::OUTER_HEADER_LEN + 7] = len;
+        let sealed = ring
+            .seal_for_epoch(
+                0,
+                &super::entry_aad(loc),
+                &mut raw[super::OUTER_HEADER_LEN..],
+            )
+            .unwrap();
+        raw[0..4].copy_from_slice(&super::DISK_MAGIC);
+        raw[4..8].copy_from_slice(&loc.generation.to_be_bytes());
+        raw[8..16].copy_from_slice(&0u64.to_be_bytes());
+        raw[super::NONCE_OFFSET..super::TAG_OFFSET].copy_from_slice(&sealed.nonce);
+        raw[super::TAG_OFFSET..super::OUTER_HEADER_LEN].copy_from_slice(&sealed.tag);
+
+        assert!(matches!(
+            decode_entry(buf, 0, loc, &key, &ring),
+            Err(DecodeError::Corrupt)
+        ));
     }
 }

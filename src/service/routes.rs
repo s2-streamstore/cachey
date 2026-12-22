@@ -34,7 +34,7 @@ use crate::{
         CacheyService, Chunk, FetchPlan, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE,
         ResponseMemoryUtilization, ServiceError, SlidingThroughput, metrics,
     },
-    types::{ObjectKey, ObjectKind, ReplicaList, ReplicaName},
+    types::{Checksum, ObjectKey, ObjectKind, ReplicaList, ReplicaName},
 };
 
 const CONTENT_TYPE: &str = "application/octet-stream";
@@ -43,6 +43,7 @@ static C0_REPLICA_HEADER: HeaderName = HeaderName::from_static("c0-replica");
 static C0_BUCKET_HEADER: HeaderName = HeaderName::from_static("c0-bucket");
 static C0_CONFIG_HEADER: HeaderName = HeaderName::from_static("c0-config");
 static C0_OBJECT_SIZE_HEADER: HeaderName = HeaderName::from_static("c0-object-size");
+static C0_CHECKSUM_HEADER: HeaderName = HeaderName::from_static("c0-checksum");
 static C0_EXACT_HEADER: HeaderName = HeaderName::from_static("c0-exact");
 
 /// Records egress when Hyper polls the chunk rather than when the response is built.
@@ -93,6 +94,7 @@ fn on_chunk_error(
     let mut headers = HeaderMap::new();
     let (status_code, metric_code) = match error {
         ServiceError::InvalidConfig(_) => (StatusCode::BAD_REQUEST, "invalid_config"),
+        ServiceError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
         ServiceError::UnknownBackend => (StatusCode::BAD_REQUEST, "unknown_backend"),
         ServiceError::Download(DownloadError::UnknownReplica) => {
             (StatusCode::BAD_REQUEST, "unknown_replica")
@@ -295,6 +297,39 @@ where
     }
 }
 
+#[derive(Debug)]
+pub struct ChecksumHeader(pub Option<Checksum>);
+
+impl<S> FromRequestParts<S> for ChecksumHeader
+where
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let mut values = parts.headers.get_all(&C0_CHECKSUM_HEADER).iter();
+        let Some(value) = values.next() else {
+            return Ok(Self(None));
+        };
+        if values.next().is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "C0-Checksum must appear at most once",
+            ));
+        }
+        let value = value.to_str().map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid C0-Checksum header encoding",
+            )
+        })?;
+        let checksum = value
+            .parse::<Checksum>()
+            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+        Ok(Self(Some(checksum)))
+    }
+}
+
 #[instrument(skip(service, config))]
 #[allow(clippy::too_many_lines)]
 pub async fn fetch(
@@ -303,6 +338,7 @@ pub async fn fetch(
     method: axum::http::Method,
     ReadRange { byterange, exact }: ReadRange,
     ObjectSizeHeader(object_size): ObjectSizeHeader,
+    ChecksumHeader(checksum): ChecksumHeader,
     BackendHeaders {
         backend,
         replicas,
@@ -333,6 +369,7 @@ pub async fn fetch(
         replicas,
         byterange: byterange.clone(),
         object_size,
+        checksum,
         exact,
         config,
     };
@@ -592,14 +629,16 @@ mod tests {
         extract::FromRequestParts,
         http::{HeaderValue, Method, Request, StatusCode, header},
     };
+    use rstest::rstest;
 
     use super::{
-        C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ObjectSizeHeader, ReadRange, on_chunk_error,
+        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ChecksumHeader,
+        ObjectSizeHeader, ReadRange, on_chunk_error,
     };
     use crate::{
         object_store::DownloadError,
-        service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, metrics},
-        types::{ObjectKind, ReplicaList, ReplicaName},
+        service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, metrics, validate_checksum_request},
+        types::{Checksum, ObjectKind, ReplicaList, ReplicaName},
     };
 
     #[tokio::test]
@@ -784,5 +823,58 @@ mod tests {
                 .map_err(|(status, _)| status);
             assert_eq!(result, expected, "{size}");
         }
+    }
+
+    #[rstest]
+    #[case::absent(&[], Ok(None))]
+    #[case::valid(
+        &[b"crc64nvme:ae8b14860a799888".as_slice()],
+        Ok(Some(Checksum::Crc64Nvme(0xae8b_1486_0a79_9888)))
+    )]
+    #[case::malformed(&[b"bad".as_slice()], Err(StatusCode::BAD_REQUEST))]
+    #[case::non_utf8(&[[0xffu8; 26].as_slice()], Err(StatusCode::BAD_REQUEST))]
+    #[case::repeated(
+        &[b"crc64nvme:0123456789abcdef".as_slice(), b"crc64nvme:0123456789abcdef".as_slice()],
+        Err(StatusCode::BAD_REQUEST)
+    )]
+    #[tokio::test]
+    async fn c0_checksum_header_extraction(
+        #[case] headers: &[&[u8]],
+        #[case] expected: Result<Option<Checksum>, StatusCode>,
+    ) {
+        let mut request = Request::builder().body(()).unwrap();
+        for &raw in headers {
+            request
+                .headers_mut()
+                .append(&C0_CHECKSUM_HEADER, HeaderValue::from_bytes(raw).unwrap());
+        }
+        let (mut parts, ()) = request.into_parts();
+        let result = ChecksumHeader::from_request_parts(&mut parts, &())
+            .await
+            .map(|header| header.0)
+            .map_err(|(status, _)| status);
+        assert_eq!(result, expected);
+    }
+
+    #[rstest]
+    #[case::unsized_range(0..20, None, false, true)]
+    #[case::subrange_non_exact(5..15, Some(20), false, true)]
+    #[case::exact_full_page(0..PAGE_SIZE, Some(PAGE_SIZE), true, true)]
+    #[case::zero_size(0..20, Some(0), false, false)]
+    #[case::oversized_header(0..20, Some(PAGE_SIZE + 1), false, false)]
+    #[case::range_past_page(0..PAGE_SIZE + 1, None, false, false)]
+    #[case::exact_subrange_end(0..10, Some(20), true, false)]
+    #[case::exact_subrange_start(1..20, Some(20), true, false)]
+    #[case::exact_unsized(0..20, None, true, false)]
+    fn c0_checksum_request_constraints(
+        #[case] range: Range<u64>,
+        #[case] object_size: Option<u64>,
+        #[case] exact: bool,
+        #[case] valid: bool,
+    ) {
+        assert_eq!(
+            validate_checksum_request(&range, object_size, exact).is_ok(),
+            valid
+        );
     }
 }

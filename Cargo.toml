@@ -46,6 +46,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zeroize = "1.9.2"
+crc-turbo = { version = "1.13.1", default-features = false, features = ["std"] }
+base64ct = "1.8.3"
 
 [features]
 jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ctl"]
