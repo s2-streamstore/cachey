@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 mod backend;
 use backend::ErasedBackend;
 pub use backend::RegisteredBackend;
-mod metrics;
+pub(crate) mod metrics;
 mod response_memory;
 #[cfg(test)]
 mod response_memory_tests;
@@ -313,7 +313,6 @@ struct BackendClient {
 struct Backends {
     clients: Vec<Arc<BackendClient>>,
     download_resources: Arc<DownloadResources>,
-    metrics: Vec<prometheus::Registry>,
 }
 
 impl Backends {
@@ -329,6 +328,7 @@ pub struct CacheyService {
     response_admission: Arc<ResponseAdmission>,
     ingress_throughput: Arc<Mutex<SlidingThroughput>>,
     egress_throughput: Arc<Mutex<SlidingThroughput>>,
+    kind_metrics: Arc<metrics::KindMetricsCache>,
     server_handle: axum_server::Handle<SocketAddr>,
 }
 
@@ -426,7 +426,16 @@ pub(crate) enum FetchPlan {
 }
 
 impl FetchPlan {
-    fn new(service: &CacheyService, mut request: FetchRequest) -> Result<Self, ServiceError> {
+    fn new(service: &CacheyService, request: FetchRequest) -> Result<Self, ServiceError> {
+        let kind_metrics = service.kind_metrics(&request.kind);
+        Self::new_with_metrics(service, request, kind_metrics)
+    }
+
+    fn new_with_metrics(
+        service: &CacheyService,
+        mut request: FetchRequest,
+        kind_metrics: metrics::KindMetricsHandle,
+    ) -> Result<Self, ServiceError> {
         let byterange = &request.byterange;
         assert!(byterange.start < byterange.end);
         assert!(byterange.end <= MAX_RANGE_END);
@@ -441,40 +450,46 @@ impl FetchPlan {
             .backends
             .get(request.backend_name()?)
             .ok_or(ServiceError::UnknownBackend)?;
-        let read = client
-            .backend
-            .clone()
-            .prepare(&request.replicas, request.config.take())?;
+        let read = client.backend.clone().prepare(&mut request)?;
 
-        metrics::fetch_request_bytes(&request.kind, byterange.end - byterange.start);
+        kind_metrics.fetch_request_bytes(
+            &request.kind,
+            request.byterange.end - request.byterange.start,
+        );
 
         if let Some(object_size) = request.object_size
             && object_size > MAX_OBJECT_SIZE
         {
-            metrics::fetch_request_entries(&request.kind, 0);
+            kind_metrics.fetch_request_entries(&request.kind, 0);
             return Err(ServiceError::Download(DownloadError::ObjectTooLarge {
                 object_size,
                 max_object_size: MAX_OBJECT_SIZE,
             }));
         }
 
-        let end = byterange.end.min(request.object_size.unwrap_or(u64::MAX));
-        if byterange.start >= end {
-            metrics::fetch_request_entries(&request.kind, 0);
+        let end = request
+            .byterange
+            .end
+            .min(request.object_size.unwrap_or(u64::MAX));
+        if request.byterange.start >= end {
+            kind_metrics.fetch_request_entries(&request.kind, 0);
             return Err(ServiceError::Download(DownloadError::RangeNotSatisfied {
-                requested: byterange.clone(),
+                requested: request.byterange.clone(),
                 object_size: request.object_size,
             }));
         }
 
-        let start = byterange.start;
+        let start = request.byterange.start;
         let executor = EntryGetExecutor {
             client: client.clone(),
             read,
+            kind_metrics,
             request,
         };
         if executor.request.exact {
-            metrics::fetch_request_entries(&executor.request.kind, 1);
+            executor
+                .kind_metrics
+                .fetch_request_entries(&executor.request.kind, 1);
             let entry_range = executor.request.byterange.clone();
             return Ok(Self::Single(SingleEntryFetch {
                 executor,
@@ -484,7 +499,9 @@ impl FetchPlan {
 
         let pages = pagerange(&(start..end));
         let count = pages.len();
-        metrics::fetch_request_entries(&executor.request.kind, count);
+        executor
+            .kind_metrics
+            .fetch_request_entries(&executor.request.kind, count);
         if count == 1 {
             let entry_range = page_byterange(*pages.start());
             Ok(Self::Single(SingleEntryFetch {
@@ -535,11 +552,9 @@ impl CacheyService {
         let egress_throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let resources = DownloadResources::new(config.download_limits, ingress_throughput.clone())?;
         let response_admission = ResponseAdmission::new(config.response_limits);
-        let replica_registry = prometheus::Registry::new();
         let mut backends = Backends {
             clients: Vec::with_capacity(config.backends.len()),
             download_resources: Arc::clone(&resources),
-            metrics: vec![replica_registry.clone()],
         };
         let mut max_download_timeout = Duration::ZERO;
         for registration in config.backends {
@@ -550,7 +565,6 @@ impl CacheyService {
                 download_policy,
                 cache_tier,
                 priority,
-                metrics,
             } = registration;
             eyre::ensure!(
                 backends.get(&name).is_none(),
@@ -566,17 +580,15 @@ impl CacheyService {
                 .map_err(|error| {
                     eyre::eyre!("Invalid download limits for backend '{name}': {error}")
                 })?;
+            warn_if_replica_bytes_below_page(&name, download_policy.replica_limits);
             backends.clients.push(Arc::new(BackendClient {
-                metrics: metrics::ReplicaCollectors::register(&name, &replica_registry)?,
+                metrics: metrics::ReplicaCollectors::new(&name),
                 name,
                 backend,
                 scheduler,
                 cache_tier,
                 priority,
             }));
-            if let Some(registry) = metrics.into_inner() {
-                backends.metrics.push(registry);
-            }
         }
         let cache = Arc::new(Cache::new(&config.cache, cache_layout)?);
         if let Some(min_usable_ttl) = cache.min_usable_ttl()
@@ -589,27 +601,44 @@ impl CacheyService {
                 "minimum usable cache TTL is not greater than download timeout; slow fetches may finish already expired"
             );
         }
-        backends.metrics.push(cache.metrics_registry());
+        crate::metrics::ensure_installed();
         Ok(Self {
             cache,
             backends: Arc::new(backends),
             response_admission,
             ingress_throughput,
             egress_throughput,
+            kind_metrics: Arc::new(metrics::KindMetricsCache::default()),
             server_handle,
         })
     }
 
-    /// Returns the Prometheus text served at `/metrics`, including the default registry,
-    /// this service's replica and cache metrics, and each registered backend's metrics.
-    pub fn metrics_text(&self) -> prometheus::Result<Bytes> {
+    pub(crate) fn kind_metrics(&self, kind: &ObjectKind) -> metrics::KindMetricsHandle {
+        self.kind_metrics.get(kind)
+    }
+
+    /// Refreshes all scrape-time gauges (replica health/latency/admission, cache usage,
+    /// throughput, connections, admission memory, jemalloc, and process metrics) against the
+    /// installed `metrics` recorder.
+    ///
+    /// Metrics are recorded against the process-wide `metrics` recorder, so multiple
+    /// `CacheyService` instances in the same process share exported series. Embedders rendering
+    /// Prometheus metrics from their own `metrics` exporter should call this immediately before
+    /// rendering; [`Self::metrics_text`] calls it automatically.
+    pub fn observe_metrics(&self) {
         for client in &self.backends.clients {
             client.scheduler.observe_replica_metrics(|replica, stats| {
                 client.metrics.set_replica_stats(replica, stats);
             });
+            client
+                .scheduler
+                .observe_replica_admission_metrics(|replica, admission| {
+                    client.metrics.set_replica_admission(replica, admission);
+                });
         }
 
         metrics::observe_jemalloc_metrics();
+        crate::metrics::observe_process_metrics();
 
         for (direction, throughput) in [
             ("egress", &self.egress_throughput),
@@ -630,7 +659,18 @@ impl CacheyService {
         metrics::observe_download_memory(&self.backends.download_resources.download_memory());
         metrics::observe_response_memory(&self.response_admission.memory_stats());
         self.cache.observe_metrics();
-        metrics::gather(&self.backends.metrics)
+    }
+
+    /// Refreshes scrape-time gauges and renders the Prometheus text served at `/metrics` from
+    /// Cachey's installed `metrics` exporter.
+    ///
+    /// Returns empty bytes if the application installed its own `metrics` recorder instead of
+    /// [`crate::metrics::builder`]; in that setup, call [`Self::observe_metrics`] before rendering
+    /// from your own exporter.
+    #[must_use]
+    pub fn metrics_text(&self) -> Bytes {
+        self.observe_metrics();
+        crate::metrics::render()
     }
 
     #[must_use]
@@ -645,7 +685,8 @@ impl CacheyService {
 
     /// Fetches up to `concurrency` cache entries at a time. A range starting at or past a known
     /// object size fails without a download. The caller initiating a shared fill chooses the
-    /// backend, replica order and configuration. All waiters share the result, including failures.
+    /// backend, replica order, configuration, and prepared request state. All waiters share the
+    /// result, including failures.
     ///
     /// # Panics
     ///
@@ -687,34 +728,57 @@ impl CacheyService {
     }
 }
 
+fn warn_if_replica_bytes_below_page(
+    backend: &str,
+    replica_limits: Option<crate::object_store::ReplicaLimits>,
+) {
+    if let Some(limits) = replica_limits
+        && let Some(max_bytes) = limits.max_inflight_bytes
+        && max_bytes < limits.charge_bytes(PAGE_SIZE)
+    {
+        tracing::warn!(
+            backend,
+            max_inflight_bytes = max_bytes,
+            per_request_overhead_bytes = limits.per_request_overhead_bytes,
+            min_unsized_page_bytes = limits.charge_bytes(PAGE_SIZE),
+            "per-replica max_inflight_bytes is smaller than one unsized cache page plus overhead; backend prepare_request must enforce a bounded C0-Object-Size or unsized reads will fail with HTTP 422"
+        );
+    }
+}
+
 fn record_entry_success(
+    kind_metrics: &metrics::KindMetricsHandle,
     kind: &ObjectKind,
     outcome: LookupOutcome,
     cached_at: u32,
 ) -> Option<NonZeroU32> {
-    metrics::entry_request_count(kind, EntryRequestType::Success);
+    kind_metrics.entry_request(kind, EntryRequestType::Success);
     match outcome {
         LookupOutcome::Memory => {
-            metrics::entry_request_count(kind, EntryRequestType::CacheHit);
-            metrics::entry_request_count(kind, EntryRequestType::CacheHitMemory);
+            kind_metrics.entry_request(kind, EntryRequestType::CacheHit);
+            kind_metrics.entry_request(kind, EntryRequestType::CacheHitMemory);
             NonZeroU32::new(cached_at)
         }
         LookupOutcome::Disk => {
-            metrics::entry_request_count(kind, EntryRequestType::CacheHit);
-            metrics::entry_request_count(kind, EntryRequestType::CacheHitDisk);
+            kind_metrics.entry_request(kind, EntryRequestType::CacheHit);
+            kind_metrics.entry_request(kind, EntryRequestType::CacheHitDisk);
             NonZeroU32::new(cached_at)
         }
         LookupOutcome::Backend => None,
         LookupOutcome::Coalesced => {
-            metrics::entry_request_count(kind, EntryRequestType::Coalesced);
+            kind_metrics.entry_request(kind, EntryRequestType::Coalesced);
             None
         }
     }
 }
 
-fn record_memory_hit_metrics(kind: &ObjectKind, cached_at: u32) -> Option<NonZeroU32> {
-    metrics::entry_request_count(kind, EntryRequestType::Access);
-    record_entry_success(kind, LookupOutcome::Memory, cached_at)
+fn record_memory_hit_metrics(
+    kind_metrics: &metrics::KindMetricsHandle,
+    kind: &ObjectKind,
+    cached_at: u32,
+) -> Option<NonZeroU32> {
+    kind_metrics.entry_request(kind, EntryRequestType::Access);
+    record_entry_success(kind_metrics, kind, LookupOutcome::Memory, cached_at)
 }
 
 fn build_chunk(
@@ -795,6 +859,7 @@ fn try_bind_immediate(
 struct EntryGetExecutor {
     read: Box<dyn PreparedRead>,
     client: Arc<BackendClient>,
+    kind_metrics: metrics::KindMetricsHandle,
     request: FetchRequest,
 }
 
@@ -802,11 +867,12 @@ impl EntryGetExecutor {
     async fn download_entry(&self, range: &Range<u64>) -> Result<CacheValue, ServiceError> {
         let Self {
             client,
+            kind_metrics,
             request,
             read,
         } = self;
 
-        metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
+        kind_metrics.entry_request(&request.kind, metrics::EntryRequestType::Download);
         let out = client
             .scheduler
             .download_prepared(
@@ -820,9 +886,9 @@ impl EntryGetExecutor {
                 read.as_ref(),
             )
             .await?;
-        metrics::download_latency(&request.kind, out.latency);
+        kind_metrics.download_latency(&request.kind, out.latency);
         if out.hedged {
-            metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Hedged);
+            kind_metrics.entry_request(&request.kind, metrics::EntryRequestType::Hedged);
         }
         if let Some(hedge) = out.hedge {
             client.metrics.hedge_count(
@@ -832,10 +898,10 @@ impl EntryGetExecutor {
             );
         }
         if out.primary_replica_idx == 0 {
-            metrics::entry_request_count(&request.kind, metrics::EntryRequestType::ClientPref);
+            kind_metrics.entry_request(&request.kind, metrics::EntryRequestType::ClientPref);
         }
         if out.used_replica_idx != out.primary_replica_idx {
-            metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Fallback);
+            kind_metrics.entry_request(&request.kind, metrics::EntryRequestType::Fallback);
         }
         Ok(CacheValue {
             replica: request.replicas[out.used_replica_idx].clone(),
@@ -880,7 +946,9 @@ async fn fetch_via_cache(
     cache_key: &CacheKey,
     executor: &Arc<EntryGetExecutor>,
 ) -> Result<(Arc<CachedEntry>, Option<NonZeroU32>), ServiceError> {
-    metrics::entry_request_count(&cache_key.kind, EntryRequestType::Access);
+    executor
+        .kind_metrics
+        .entry_request(&cache_key.kind, EntryRequestType::Access);
 
     let (entry, outcome) = cache
         .get_or_fetch(
@@ -899,7 +967,12 @@ async fn fetch_via_cache(
             SingleflightError::TaskPanicked => ServiceError::FillPanicked,
         })?;
 
-    let cached_at = record_entry_success(&cache_key.kind, outcome, entry.value.cached_at);
+    let cached_at = record_entry_success(
+        &executor.kind_metrics,
+        &cache_key.kind,
+        outcome,
+        entry.value.cached_at,
+    );
     Ok((entry, cached_at))
 }
 
@@ -949,9 +1022,14 @@ enum EntryMetricState {
 }
 
 impl EntryMetricState {
-    fn resolve(self, kind: &ObjectKind, cached_at: u32) -> Option<NonZeroU32> {
+    fn resolve(
+        self,
+        kind_metrics: &metrics::KindMetricsHandle,
+        kind: &ObjectKind,
+        cached_at: u32,
+    ) -> Option<NonZeroU32> {
         match self {
-            Self::UnrecordedMemoryHit => record_memory_hit_metrics(kind, cached_at),
+            Self::UnrecordedMemoryHit => record_memory_hit_metrics(kind_metrics, kind, cached_at),
             Self::Recorded(cached_at) => cached_at,
         }
     }
@@ -969,6 +1047,7 @@ async fn wait_for_permit_or_lease(
     mut entry: Arc<CachedEntry>,
     mut slice: ValidatedSlice,
     metric_state: EntryMetricState,
+    kind_metrics: &metrics::KindMetricsHandle,
 ) -> Result<WaitForEntry, ServiceError> {
     let admission = &service.response_admission;
     let deadline = admission.deadline()?;
@@ -982,7 +1061,8 @@ async fn wait_for_permit_or_lease(
             let mut notified = std::pin::pin!(lease_notify.notified());
             notified.as_mut().enable();
             if let Some(lease) = entry.egress_lease.existing() {
-                let cached_at = metric_state.resolve(&lookup.key.kind, entry.value.cached_at);
+                let cached_at =
+                    metric_state.resolve(kind_metrics, &lookup.key.kind, entry.value.cached_at);
                 let data = wrap_shared_bytes(lease, slice.slice_from(&entry.value.data));
                 return Ok(WaitForEntry::Shared(build_chunk(
                     &entry.value,
@@ -1013,7 +1093,8 @@ async fn wait_for_permit_or_lease(
         };
         let next_slice = validate_entry_slice(lookup, &next_entry.value)?;
         if let Some(lease) = next_entry.egress_lease.existing() {
-            let cached_at = metric_state.resolve(&lookup.key.kind, next_entry.value.cached_at);
+            let cached_at =
+                metric_state.resolve(kind_metrics, &lookup.key.kind, next_entry.value.cached_at);
             let data = wrap_shared_bytes(lease, next_slice.slice_from(&next_entry.value.data));
             return Ok(WaitForEntry::Shared(build_chunk(
                 &next_entry.value,
@@ -1034,6 +1115,7 @@ async fn fetch_single_reserved(
 ) -> Result<Chunk, ServiceError> {
     let admission = &service.response_admission;
     let priority = executor.client.priority;
+    let kind_metrics = &executor.kind_metrics;
     let lookup = EntryLookup {
         key: &cache_key,
         byterange: &executor.request.byterange,
@@ -1053,25 +1135,32 @@ async fn fetch_single_reserved(
     let slice = match validate_entry_slice(lookup, &entry.value) {
         Ok(slice) => slice,
         Err(err) => {
-            let _ = metric_state.resolve(&cache_key.kind, entry.value.cached_at);
+            let _ = metric_state.resolve(kind_metrics, &cache_key.kind, entry.value.cached_at);
             return Err(err);
         }
     };
     if let Some(data) = try_bind_immediate(&entry, &slice, admission, priority) {
-        let cached_at = metric_state.resolve(&cache_key.kind, entry.value.cached_at);
+        let cached_at = metric_state.resolve(kind_metrics, &cache_key.kind, entry.value.cached_at);
         return Ok(build_chunk(&entry.value, data, slice.range, cached_at));
     }
 
-    let (permit, prior_notify) =
-        match wait_for_permit_or_lease(service, priority, lookup, entry, slice, metric_state)
-            .await?
-        {
-            WaitForEntry::Shared(chunk) => return Ok(chunk),
-            WaitForEntry::Permit(permit, prior_notify) => (permit, prior_notify),
-        };
+    let (permit, prior_notify) = match wait_for_permit_or_lease(
+        service,
+        priority,
+        lookup,
+        entry,
+        slice,
+        metric_state,
+        kind_metrics,
+    )
+    .await?
+    {
+        WaitForEntry::Shared(chunk) => return Ok(chunk),
+        WaitForEntry::Permit(permit, prior_notify) => (permit, prior_notify),
+    };
 
     let (entry, cached_at) = if let Some(entry) = service.cache.get_memory(priority, &cache_key) {
-        let cached_at = metric_state.resolve(&cache_key.kind, entry.value.cached_at);
+        let cached_at = metric_state.resolve(kind_metrics, &cache_key.kind, entry.value.cached_at);
         (entry, cached_at)
     } else {
         fetch_via_cache(&service.cache, &cache_key, &executor).await?
@@ -1133,7 +1222,8 @@ mod tests {
     use crate::{
         cache::{CacheConfig, CacheKey, CacheTier, CacheValue},
         object_store::{
-            Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, ReadRequest,
+            Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, PrepareRequest,
+            ReadRequest, ReplicaLimits,
         },
         types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaList, ReplicaName},
     };
@@ -1333,7 +1423,7 @@ mod tests {
             },
             NonZeroUsize::MIN,
         ));
-        let snapshot = metrics::gather(&[]).unwrap();
+        let snapshot = crate::metrics::render();
         assert!(
             std::str::from_utf8(&snapshot)
                 .unwrap()
@@ -1606,7 +1696,7 @@ mod tests {
             assert_eq!(chunks[0].range, range);
             assert_eq!(chunks[0].cached_at, None);
         }
-        let snapshot = super::metrics::gather(&[]).unwrap();
+        let snapshot = crate::metrics::render();
         let text = std::str::from_utf8(&snapshot).unwrap();
         for (typ, expected) in [
             ("access", 2),
@@ -1882,7 +1972,7 @@ mod tests {
             assert_eq!(send(invalid).await.status(), StatusCode::BAD_REQUEST);
         }
         assert_eq!(reads.load(Ordering::Relaxed), 2);
-        let snapshot = metrics::gather(&[]).unwrap();
+        let snapshot = crate::metrics::render();
         let text = std::str::from_utf8(&snapshot).unwrap();
         assert!(text.contains("cachey_fetch_request_bytes_count{kind=\"photos;archive\"} 4\n"));
         assert!(text.contains("cachey_fetch_request_entries_count{kind=\"photos;archive\"} 4\n"));
@@ -1951,52 +2041,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backend_metrics_are_namespaced_and_first_registration_wins() -> eyre::Result<()> {
-        use prometheus::register_int_gauge_with_registry;
-
+    async fn metrics_facade_exports_cachey_and_custom_metrics_together() -> eyre::Result<()> {
         let fetch = RegisteredBackend::new("fetch", TestBackend::default());
-        let request = RegisteredBackend::new("fetch_request", TestBackend::default());
-        let first = fetch.metrics_registry()?;
-        let second = request.metrics_registry()?.clone();
-        register_int_gauge_with_registry!("request_bytes", "First", first)?.set(1);
-        register_int_gauge_with_registry!("bytes", "Second", second)?.set(2);
-
-        let service = service_with_backends(ByteSize::mib(16), vec![fetch, request])?;
-        register_int_gauge_with_registry!("retries", "Retries", second)?.set(3);
+        let service = service_with_backends(ByteSize::mib(16), vec![fetch])?;
         metrics::fetch_request_bytes(&ObjectKind::new("test").unwrap(), 42);
-        let snapshot = service.metrics_text()?;
+        ::metrics::counter!("custom_backend_retries_total", "backend" => "fetch").increment(3);
+        let snapshot = service.metrics_text();
         let text = std::str::from_utf8(&snapshot)?;
         assert!(text.contains("# TYPE cachey_fetch_request_bytes histogram"));
-        assert_eq!(
-            text.matches("# TYPE cachey_backend_fetch_request_bytes ")
-                .count(),
-            1
-        );
-        assert!(text.contains("cachey_backend_fetch_request_bytes 1\n"));
-        assert!(text.contains("cachey_backend_fetch_request_retries 3\n"));
+        assert!(text.contains("custom_backend_retries_total{backend=\"fetch\"} 3\n"));
+        assert!(text.contains("cachey_connections "));
+        assert!(text.contains("process_cpu_seconds_total "), "{text}");
         Ok(())
     }
 
     #[tokio::test]
-    async fn default_backend_exports_its_registry_and_shares_replica_metrics_across_kinds() {
+    async fn default_backend_shares_replica_metrics_across_kinds_and_supports_isolated_observe() {
         use http_body_util::BodyExt as _;
 
         let backend = RegisteredBackend::new("s3", TestBackend::default());
-        let calls = AtomicUsize::new(0);
-        let gauge = prometheus::PullingGauge::new(
-            "scrapes",
-            "Backend metric collections",
-            Box::new(move || (calls.fetch_add(1, Ordering::Relaxed) + 1) as f64),
-        )
-        .unwrap();
-        backend
-            .metrics_registry()
-            .unwrap()
-            .register(Box::new(gauge))
-            .unwrap();
-        let router = service_with_backends(ByteSize::mib(16), vec![backend])
-            .unwrap()
-            .into_router();
+        let service = service_with_backends(ByteSize::mib(16), vec![backend]).unwrap();
+        let router = service.clone().into_router();
         for (index, kind) in ["one", "two"].into_iter().enumerate() {
             let request = http::Request::get(format!("/fetch/{kind}/object"))
                 .header("range", "bytes=2-4")
@@ -2017,13 +2082,18 @@ mod tests {
                 text.lines().any(|line| line == failures),
                 "expected {failures}"
             );
-            assert_eq!(
-                text.matches("# TYPE cachey_backend_s3_scrapes gauge")
-                    .count(),
-                1
-            );
-            assert!(text.contains(&format!("cachey_backend_s3_scrapes {count}\n")));
         }
+
+        // Embedders using their own metrics recorder can call observe_metrics() directly.
+        let recorder = crate::metrics::builder().build_recorder().unwrap();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || service.observe_metrics());
+        let isolated = handle.render();
+        assert!(
+            isolated
+                .contains(r#"cachey_replica_consecutive_failures{backend="s3",replica="short"} 2"#),
+            "{isolated}"
+        );
     }
 
     enum TestReplica {
@@ -2042,6 +2112,7 @@ mod tests {
     impl Backend for TestBackend {
         type Config = u32;
         type Replica = TestReplica;
+        type Request = ();
 
         fn parse_config(&self, value: &str) -> Result<u32, &'static str> {
             self.parses.fetch_add(1, Ordering::Relaxed);
@@ -2056,6 +2127,10 @@ mod tests {
                 "good" => Some(TestReplica::Good),
                 _ => None,
             }
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         fn read(
@@ -2190,9 +2265,14 @@ mod tests {
         impl Backend for Paged {
             type Config = ();
             type Replica = AtomicUsize;
+            type Request = ();
 
             fn resolve_replica(&self, _: &ReplicaName) -> Option<Self::Replica> {
                 Some(AtomicUsize::new(0))
+            }
+
+            fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+                Ok(())
             }
 
             fn read(
@@ -2322,6 +2402,15 @@ mod tests {
                     .with_hedge_budget_percent(101),
                 "hedge budget must be between 0 and 100 percent",
             ),
+            (
+                RegisteredBackend::new("native", TestBackend::default()).with_replica_limits(
+                    ReplicaLimits {
+                        max_inflight_requests: Some(0),
+                        ..ReplicaLimits::default()
+                    },
+                ),
+                "max_inflight_requests",
+            ),
         ] {
             let error = service_with_backends(ByteSize::mib(16), vec![backend])
                 .err()
@@ -2355,9 +2444,14 @@ mod tests {
     impl Backend for DelayedServiceBackend {
         type Config = ();
         type Replica = Option<Duration>;
+        type Request = ();
 
         fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
             self.delays.get(name.as_ref()).copied()
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
@@ -2399,9 +2493,14 @@ mod tests {
     impl Backend for GatedBackend {
         type Config = ();
         type Replica = ();
+        type Request = ();
 
         fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
             Some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(
@@ -2441,9 +2540,14 @@ mod tests {
     impl Backend for ScriptedDelayBackend {
         type Config = ();
         type Replica = ();
+        type Request = ();
 
         fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
             Some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(
@@ -2523,7 +2627,7 @@ mod tests {
                 .expect("fallback should succeed on cold pod");
             assert_eq!(first[0].replica.as_ref(), "az_b");
 
-            let metrics = service.metrics_text().unwrap();
+            let metrics = service.metrics_text();
             let text = std::str::from_utf8(&metrics).unwrap();
             assert!(
                 text.lines().any(|line| {
@@ -3045,7 +3149,7 @@ mod tests {
         assert_eq!(s3_chunks_calls.load(Ordering::Relaxed), 2);
         assert_eq!(express_calls.load(Ordering::Relaxed), 2);
 
-        let metrics_bytes = service.metrics_text().unwrap();
+        let metrics_bytes = service.metrics_text();
         let metrics_text = std::str::from_utf8(&metrics_bytes).unwrap();
         assert!(metrics_text.contains("kind=\"batch-disk\",type=\"cache_hit_disk\""));
         assert!(metrics_text.contains("kind=\"serving-disk\",type=\"cache_hit_disk\""));
@@ -3205,9 +3309,14 @@ mod tests {
     impl Backend for ChecksumTestBackend {
         type Config = ();
         type Replica = ();
+        type Request = ();
 
         fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
             Some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
@@ -3312,7 +3421,7 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await;
         assert!(matches!(err, Err(ServiceError::InvalidRequest(_))));
-        let snap = metrics::gather(&[]).unwrap();
+        let snap = crate::metrics::render();
         assert!(std::str::from_utf8(&snap).unwrap().contains(
             "cachey_fetch_requests_total{kind=\"crc-static\",method=\"GET\",status=\"failed:init:invalid_request\"} 1\n"
         ));
@@ -3396,5 +3505,401 @@ mod tests {
         ] {
             assert!(seen.contains(&expected), "{seen:?}");
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ParsedRequest {
+        id: u64,
+        config_tag: u32,
+        byterange: std::ops::Range<u64>,
+        exact: bool,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct ValidatingBackend {
+        payload: Bytes,
+        prepares: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+        seen_prepared: Arc<parking_lot::Mutex<Vec<ParsedRequest>>>,
+    }
+
+    impl Backend for ValidatingBackend {
+        type Config = u32;
+        type Replica = bool;
+        type Request = ParsedRequest;
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<bool> {
+            match name.as_ref() {
+                "miss" => Some(false),
+                "hit" => Some(true),
+                _ => None,
+            }
+        }
+
+        fn parse_config(&self, value: &str) -> Result<u32, &'static str> {
+            value.parse().map_err(|_| "invalid numeric config")
+        }
+
+        fn prepare_request(
+            &self,
+            request: PrepareRequest<'_, Self>,
+        ) -> Result<ParsedRequest, &'static str> {
+            self.prepares.fetch_add(1, Ordering::Relaxed);
+            if request.object.starts_with("page-") {
+                return Ok(ParsedRequest {
+                    id: 0,
+                    config_tag: *request.config,
+                    byterange: request.byterange.clone(),
+                    exact: request.exact,
+                });
+            }
+            let id = request
+                .object
+                .strip_prefix("chunk-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("invalid chunk key")?;
+            request
+                .object_size
+                .filter(|&size| (1..=1024).contains(&size))
+                .ok_or("missing or out-of-range C0-Object-Size")?;
+            let Some(Checksum::Crc64Nvme(_)) = request.checksum else {
+                return Err("C0-Checksum crc64nvme is required");
+            };
+            Ok(ParsedRequest {
+                id,
+                config_tag: *request.config,
+                byterange: request.byterange.clone(),
+                exact: request.exact,
+            })
+        }
+
+        fn read(
+            &self,
+            request: ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.seen_prepared.lock().push(request.prepared.clone());
+            if !*request.replica {
+                return ready(Err(DownloadError::NoSuchKey));
+            }
+            if request.object.starts_with("page-") {
+                let object_size = PAGE_SIZE + 16;
+                let end = request.range.end.min(object_size);
+                return ready(Ok(ObjectPiece {
+                    mtime: 1,
+                    data: Bytes::from(vec![b'p'; (end - request.range.start) as usize]),
+                    object_size,
+                }));
+            }
+            ready(Ok(ObjectPiece {
+                mtime: 1,
+                data: self.payload.clone(),
+                object_size: self.payload.len() as u64,
+            }))
+        }
+    }
+
+    struct StrictReq<'a> {
+        method: http::Method,
+        key: &'a str,
+        replicas: &'a [&'a str],
+        size: Option<usize>,
+        checksum: Option<Checksum>,
+        cfg: Option<&'a str>,
+    }
+
+    async fn send_strict(router: &axum::Router, req: StrictReq<'_>) -> (StatusCode, Bytes) {
+        use http_body_util::BodyExt as _;
+
+        let mut builder = axum::http::Request::builder()
+            .method(req.method)
+            .uri(format!("/fetch/strict-kind/{}", req.key))
+            .header("range", "bytes=0-3")
+            .header("c0-backend", "strict");
+        for replica in req.replicas {
+            builder = builder.header("c0-replica", *replica);
+        }
+        if let Some(size) = req.size {
+            builder = builder.header("c0-object-size", size);
+        }
+        if let Some(checksum) = req.checksum {
+            builder = builder.header("c0-checksum", checksum.to_string());
+        }
+        if let Some(cfg) = req.cfg {
+            builder = builder.header("c0-config", cfg);
+        }
+        let resp = oneshot(router, builder).await;
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn prepare_request_validates_before_cache_lookup_and_reuses_parsed_state() {
+        use http::Method;
+
+        let payload = Bytes::from_static(b"validated-chunk");
+        let len = payload.len();
+        let crc = Checksum::crc64nvme(&payload);
+        let backend = ValidatingBackend {
+            payload: payload.clone(),
+            ..ValidatingBackend::default()
+        };
+        let router = service_with_backends(
+            ByteSize::mib(16),
+            vec![RegisteredBackend::new("strict", backend.clone())],
+        )
+        .unwrap()
+        .into_router();
+
+        let valid = |cfg| StrictReq {
+            method: Method::GET,
+            key: "chunk-7",
+            replicas: &["miss", "hit"],
+            size: Some(len),
+            checksum: Some(crc),
+            cfg,
+        };
+        let ok = (StatusCode::PARTIAL_CONTENT, Bytes::from_static(b"vali"));
+
+        // Miss prepares once, falls back across replicas reusing parsed state, and caches.
+        assert_eq!(send_strict(&router, valid(Some("99"))).await, ok);
+        assert_eq!(
+            (
+                backend.prepares.load(Ordering::Relaxed),
+                backend.reads.load(Ordering::Relaxed)
+            ),
+            (1, 2)
+        );
+        let expected = ParsedRequest {
+            id: 7,
+            config_tag: 99,
+            byterange: 0..4,
+            exact: false,
+        };
+        assert_eq!(
+            *backend.seen_prepared.lock(),
+            vec![expected.clone(), expected]
+        );
+
+        // Valid cache hit runs `prepare_request` with default config and performs zero I/O.
+        assert_eq!(send_strict(&router, valid(None)).await, ok);
+        assert_eq!(
+            (
+                backend.prepares.load(Ordering::Relaxed),
+                backend.reads.load(Ordering::Relaxed)
+            ),
+            (2, 2)
+        );
+
+        // Malformed GET and HEAD against cached `chunk-7` reject with 400 before cache lookup.
+        let size_err = "missing or out-of-range C0-Object-Size";
+        for (method, key, size, checksum, msg) in [
+            (
+                Method::GET,
+                "bad-key",
+                Some(len),
+                Some(crc),
+                "invalid chunk key",
+            ),
+            (Method::GET, "chunk-7", None, Some(crc), size_err),
+            (Method::HEAD, "chunk-7", None, Some(crc), ""),
+            (Method::GET, "chunk-7", Some(2048), Some(crc), size_err),
+            (
+                Method::GET,
+                "chunk-7",
+                Some(len),
+                None,
+                "C0-Checksum crc64nvme is required",
+            ),
+        ] {
+            let req = StrictReq {
+                method,
+                key,
+                replicas: &["hit"],
+                size,
+                checksum,
+                cfg: None,
+            };
+            assert_eq!(
+                send_strict(&router, req).await,
+                (StatusCode::BAD_REQUEST, Bytes::from(msg))
+            );
+        }
+
+        // Unknown replica and invalid C0-Config reject before `prepare_request` runs.
+        let prepares_before = backend.prepares.load(Ordering::Relaxed);
+        for (replica, cfg) in [("unknown", None), ("hit", Some("not-a-number"))] {
+            let req = StrictReq {
+                method: Method::GET,
+                key: "bad-key",
+                replicas: &[replica],
+                size: None,
+                checksum: None,
+                cfg,
+            };
+            assert_eq!(send_strict(&router, req).await.0, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(backend.prepares.load(Ordering::Relaxed), prepares_before);
+        assert_eq!(backend.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn prepare_request_runs_once_across_multipage_and_direct_download() {
+        let payload = Bytes::from_static(b"validated-chunk");
+        let crc = Checksum::crc64nvme(&payload);
+        let backend = ValidatingBackend {
+            payload: payload.clone(),
+            ..ValidatingBackend::default()
+        };
+        let service = service_with_backends(
+            ByteSize::mib(64),
+            vec![RegisteredBackend::new("strict", backend.clone())],
+        )
+        .unwrap();
+
+        // Multi-page read runs prepare_request once and shares parsed state across both pages.
+        let mut mp = exact_fetch_request(Some("strict"), "mp", "page-big", &["hit"]);
+        mp.byterange = (PAGE_SIZE - 4)..(PAGE_SIZE + 4);
+        mp.object_size = None;
+        mp.exact = false;
+        let chunks: Vec<_> = service
+            .clone()
+            .get(mp, NonZeroUsize::MIN)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(backend.prepares.load(Ordering::Relaxed), 1);
+        let expected_mp = ParsedRequest {
+            id: 0,
+            config_tag: 0,
+            byterange: (PAGE_SIZE - 4)..(PAGE_SIZE + 4),
+            exact: false,
+        };
+        assert_eq!(
+            *backend.seen_prepared.lock(),
+            vec![expected_mp.clone(), expected_mp]
+        );
+
+        // C0-Exact forwards `exact: true` to prepare_request.
+        backend.seen_prepared.lock().clear();
+        let mut exact_req = exact_fetch_request(Some("strict"), "mp", "page-small", &["hit"]);
+        exact_req.byterange = 2..10;
+        exact_req.object_size = None;
+        let chunks: Vec<_> = service
+            .get(exact_req, NonZeroUsize::MIN)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            *backend.seen_prepared.lock(),
+            vec![ParsedRequest {
+                id: 0,
+                config_tag: 0,
+                byterange: 2..10,
+                exact: true
+            }]
+        );
+
+        // Direct `PrepareRequest::new` + `Downloader::download_with_request` passes prepared state.
+        backend.seen_prepared.lock().clear();
+        let key = ObjectKey::new("chunk-42").unwrap();
+        let range = 0..payload.len() as u64;
+        let direct_req = backend
+            .prepare_request(
+                PrepareRequest::new(&key, &range, &7)
+                    .with_object_size(Some(payload.len() as u64))
+                    .with_checksum(Some(crc))
+                    .with_exact(true),
+            )
+            .unwrap();
+        let downloader =
+            Downloader::new(backend.clone(), DownloadLimits::default(), Arc::default()).unwrap();
+        let out = downloader
+            .download_with_request(
+                &ReplicaList::from(ReplicaName::new("hit").unwrap()),
+                key,
+                &range,
+                Some(payload.len() as u64),
+                &7,
+                &direct_req,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.piece.data, payload);
+        assert_eq!(*backend.seen_prepared.lock(), vec![direct_req]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn service_wires_registered_backend_replica_limits() {
+        let mk_backend = |delays: &[(&'static str, u64)]| {
+            let calls = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+            let backend = DelayedServiceBackend {
+                delays: delays
+                    .iter()
+                    .map(|&(k, ms)| (k, Some(Duration::from_millis(ms))))
+                    .collect(),
+                calls: Arc::clone(&calls),
+                observe_deadline: false,
+            };
+            (backend, calls)
+        };
+        let (capped, capped_calls) = mk_backend(&[("z0", 20), ("z1", 20)]);
+        let (uncapped, uncapped_calls) = mk_backend(&[("z0", 20)]);
+        let service = service_with_backends(
+            ByteSize::mib(16),
+            vec![
+                RegisteredBackend::new("capped", capped)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits {
+                        max_inflight_requests: Some(1),
+                        ..ReplicaLimits::default()
+                    }),
+                RegisteredBackend::new("uncapped", uncapped)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits::default()),
+            ],
+        )
+        .unwrap();
+        let fetch = |backend, key, replicas: &[&str]| {
+            service
+                .clone()
+                .get(
+                    exact_fetch_request(Some(backend), "k", key, replicas),
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+        };
+
+        let (a, b) = tokio::join!(
+            fetch("capped", "o1", &["z0", "z1"]),
+            fetch("capped", "o2", &["z0", "z1"]),
+        );
+        assert_ne!(a.unwrap()[0].replica, b.unwrap()[0].replica);
+        assert_eq!(
+            *capped_calls.lock(),
+            std::collections::HashMap::from([("z0".to_owned(), 1), ("z1".to_owned(), 1)])
+        );
+
+        let start = tokio::time::Instant::now();
+        let (u1, u2) = tokio::join!(
+            fetch("uncapped", "u1", &["z0"]),
+            fetch("uncapped", "u2", &["z0"])
+        );
+        assert!(u1.is_ok() && u2.is_ok() && start.elapsed() == Duration::from_millis(20));
+        assert_eq!(uncapped_calls.lock().get("z0").copied(), Some(2));
+
+        let metrics = String::from_utf8(service.metrics_text().to_vec()).unwrap();
+        assert!(
+            metrics
+                .contains(r#"cachey_replica_inflight_requests{backend="capped",replica="z0"} 0"#)
+        );
+        assert!(
+            metrics
+                .contains(r#"cachey_replica_admission_waiting{backend="capped",replica="z0"} 0"#)
+        );
+        assert!(!metrics.contains(r#"cachey_replica_inflight_requests{backend="uncapped""#));
     }
 }

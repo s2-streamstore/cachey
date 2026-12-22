@@ -113,14 +113,24 @@ fn on_chunk_error(
         ServiceError::Download(DownloadError::ObjectTooLarge { .. }) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "object_too_large")
         }
+        ServiceError::Download(DownloadError::AdmissionExhausted {
+            requested_bytes,
+            limit_bytes,
+        }) => {
+            warn!(
+                requested_bytes,
+                limit_bytes,
+                ?chunk_idx,
+                "request exceeded admission byte limit"
+            );
+            (StatusCode::UNPROCESSABLE_ENTITY, "admission_exhausted")
+        }
         ServiceError::Download(DownloadError::Timeout { .. }) => {
             (StatusCode::GATEWAY_TIMEOUT, "timeout")
         }
-        ServiceError::Download(
-            DownloadError::AdmissionTimeout
-            | DownloadError::AdmissionExhausted { .. }
-            | DownloadError::Overloaded(_),
-        ) => (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
+        ServiceError::Download(DownloadError::AdmissionTimeout | DownloadError::Overloaded(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+        }
         ServiceError::ResponseOverloaded => {
             (StatusCode::SERVICE_UNAVAILABLE, "response_overloaded")
         }
@@ -136,7 +146,7 @@ fn on_chunk_error(
     metrics::fetch_request_count(
         kind,
         method,
-        &format!(
+        format!(
             "failed:{}:{metric_code}",
             if chunk_idx == 0 { "init" } else { "later" },
         ),
@@ -359,7 +369,8 @@ pub async fn fetch(
 
     debug!(%kind, ?object, ?replicas, ?byterange, "processing");
 
-    metrics::fetch_request_count(&kind, &method, "start");
+    let kind_metrics = service.kind_metrics(&kind);
+    kind_metrics.fetch_request_start(&kind, &method);
 
     let egress_throughput = service.egress_throughput.clone();
     let request = FetchRequest {
@@ -375,16 +386,16 @@ pub async fn fetch(
     };
 
     let reserve_response = method != axum::http::Method::HEAD;
-    let multi = match FetchPlan::new(&service, request) {
+    let multi = match FetchPlan::new_with_metrics(&service, request, kind_metrics.clone()) {
         Err(err) => return error_response(&kind, &method, 0, &err),
         Ok(FetchPlan::Single(single)) => {
             let chunk = match single.execute(service, reserve_response).await {
                 Ok(chunk) => chunk,
                 Err(err) => return error_response(&kind, &method, 0, &err),
             };
-            metrics::first_chunk_latency(&kind, chunk.cached_at.is_some(), start.elapsed());
+            kind_metrics.first_chunk_latency(&kind, chunk.cached_at.is_some(), start.elapsed());
             let headers = chunk_response_headers(&chunk, &byterange);
-            metrics::fetch_request_count(&kind, &method, "success");
+            kind_metrics.fetch_request_success(&kind, &method);
             if method == axum::http::Method::HEAD {
                 return (StatusCode::PARTIAL_CONTENT, headers).into_response();
             }
@@ -424,18 +435,18 @@ pub async fn fetch(
         Ok(chunk) => chunk,
         Err(e) => return error_response(&kind, &method, 0, &e),
     };
-    metrics::first_chunk_latency(&kind, first_chunk.cached_at.is_some(), start.elapsed());
+    kind_metrics.first_chunk_latency(&kind, first_chunk.cached_at.is_some(), start.elapsed());
     let headers = chunk_response_headers(&first_chunk, &byterange);
 
     if method == axum::http::Method::HEAD {
-        metrics::fetch_request_count(&kind, &method, "success");
+        kind_metrics.fetch_request_success(&kind, &method);
         return (StatusCode::PARTIAL_CONTENT, headers).into_response();
     }
 
     if first_chunk.range.end == byterange.end.min(first_chunk.object_size) {
         // Stop waiting for pages beyond EOF; shared cache fills can continue.
         drop(chunks);
-        metrics::fetch_request_count(&kind, &method, "success");
+        kind_metrics.fetch_request_success(&kind, &method);
         return (
             StatusCode::PARTIAL_CONTENT,
             headers,
@@ -456,7 +467,7 @@ pub async fn fetch(
                     let is_last_chunk = chunk.range.end == byterange.end.min(chunk.object_size);
                     if is_last_chunk {
                         drop(chunks);
-                        metrics::fetch_request_count(&kind, &method, "success");
+                        kind_metrics.fetch_request_success(&kind, &method);
                         egress_throughput.lock().record(chunk.data.len());
                         yield Ok(Frame::data(chunk.data));
                         yield Ok(Frame::trailers(trailers));
@@ -535,14 +546,11 @@ fn c0_status(chunk: &Chunk) -> HeaderValue {
     HeaderValue::from_maybe_shared(buf.freeze()).expect("valid header value")
 }
 
-pub async fn metrics(
-    State(service): State<CacheyService>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let body = service.metrics_text().map_err(|error| {
-        warn!(%error, "Failed to encode Prometheus metrics");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body))
+pub async fn metrics(State(service): State<CacheyService>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        service.metrics_text(),
+    )
 }
 
 #[derive(serde::Serialize)]
@@ -637,7 +645,7 @@ mod tests {
     };
     use crate::{
         object_store::DownloadError,
-        service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, metrics, validate_checksum_request},
+        service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, validate_checksum_request},
         types::{Checksum, ObjectKind, ReplicaList, ReplicaName},
     };
 
@@ -762,48 +770,64 @@ mod tests {
 
     #[test]
     fn download_timeout_returns_gateway_timeout() {
+        let recorder = crate::metrics::builder().build_recorder().unwrap();
+        let handle = recorder.handle();
         let error = ServiceError::Download(DownloadError::Timeout {
             replica: ReplicaName::new("bucket").unwrap(),
             timeout: Duration::from_secs(5),
         });
         let kind = ObjectKind::new("timeout-error").unwrap();
-        for (chunk_idx, phase) in [(0, "init"), (1, "later")] {
-            let (status, _) = on_chunk_error(&kind, &Method::GET, chunk_idx, &error);
-            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-            let snapshot = metrics::gather(&[]).unwrap();
-            assert!(std::str::from_utf8(&snapshot).unwrap().contains(&format!(
-                "cachey_fetch_requests_total{{kind=\"timeout-error\",method=\"GET\",status=\"failed:{phase}:timeout\"}} 1\n"
-            )));
-        }
+        ::metrics::with_local_recorder(&recorder, || {
+            for (chunk_idx, phase) in [(0, "init"), (1, "later")] {
+                let (status, _) = on_chunk_error(&kind, &Method::GET, chunk_idx, &error);
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+                let snapshot = handle.render();
+                assert!(snapshot.contains(&format!(
+                    "cachey_fetch_requests_total{{kind=\"timeout-error\",method=\"GET\",status=\"failed:{phase}:timeout\"}} 1\n"
+                )), "{snapshot}");
+            }
+        });
     }
 
     #[test]
     fn download_admission_and_backend_overload_return_service_unavailable() {
-        for error in [
-            ServiceError::Download(DownloadError::AdmissionTimeout),
-            ServiceError::Download(DownloadError::AdmissionExhausted {
-                requested_bytes: 8,
-                limit_bytes: 4,
-            }),
-            ServiceError::Download(DownloadError::Overloaded("SlowDown".to_owned())),
-            ServiceError::ResponseOverloaded,
-        ] {
+        let recorder = crate::metrics::builder().build_recorder().unwrap();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || {
+            for error in [
+                ServiceError::Download(DownloadError::AdmissionTimeout),
+                ServiceError::Download(DownloadError::Overloaded("SlowDown".to_owned())),
+                ServiceError::ResponseOverloaded,
+            ] {
+                let (status, _) = on_chunk_error(
+                    &ObjectKind::new("overload-error").unwrap(),
+                    &Method::GET,
+                    0,
+                    &error,
+                );
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            }
             let (status, _) = on_chunk_error(
                 &ObjectKind::new("overload-error").unwrap(),
                 &Method::GET,
                 0,
-                &error,
+                &ServiceError::Download(DownloadError::AdmissionExhausted {
+                    requested_bytes: 8,
+                    limit_bytes: 4,
+                }),
             );
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let snapshot = metrics::gather(&[]).unwrap();
-        let snapshot = std::str::from_utf8(&snapshot).unwrap();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        });
+        let snapshot = handle.render();
         assert!(snapshot.contains(
-            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:overloaded\"} 3\n"
-        ));
+            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:overloaded\"} 2\n"
+        ), "{snapshot}");
+        assert!(snapshot.contains(
+            "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:admission_exhausted\"} 1\n"
+        ), "{snapshot}");
         assert!(snapshot.contains(
             "cachey_fetch_requests_total{kind=\"overload-error\",method=\"GET\",status=\"failed:init:response_overloaded\"} 1\n"
-        ));
+        ), "{snapshot}");
     }
 
     #[tokio::test]

@@ -15,12 +15,13 @@ use bytesize::ByteSize;
 use http_body_util::BodyExt as _;
 
 use super::{
-    CacheTier, CacheyService, PAGE_SIZE, Priority, RegisteredBackend, ResponseLimits,
-    ServiceConfig, metrics,
+    CacheTier, CacheyService, PAGE_SIZE, Priority, RegisteredBackend, ResponseLimits, ServiceConfig,
 };
 use crate::{
     cache::{CacheConfig, DiskCacheConfig, DiskCapacity},
-    object_store::{Backend, DownloadError, DownloadLimits, ObjectPiece, ReadRequest},
+    object_store::{
+        Backend, DownloadError, DownloadLimits, ObjectPiece, PrepareRequest, ReadRequest,
+    },
     types::ReplicaName,
 };
 
@@ -46,9 +47,14 @@ impl MapBackend {
 impl Backend for MapBackend {
     type Config = ();
     type Replica = ();
+    type Request = ();
 
     fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
         Some(())
+    }
+
+    fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     fn read(
@@ -87,9 +93,14 @@ struct GatedMapBackend {
 impl Backend for GatedMapBackend {
     type Config = ();
     type Replica = ();
+    type Request = ();
 
     fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
         Some(())
+    }
+
+    fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
@@ -123,9 +134,14 @@ struct Page1GatedBackend {
 impl Backend for Page1GatedBackend {
     type Config = ();
     type Replica = ();
+    type Request = ();
 
     fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
         Some(())
+    }
+
+    fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
@@ -296,7 +312,7 @@ async fn wait_for_reserved_bytes(service: &CacheyService, expected: u64) {
 }
 
 fn entry_request_metric(kind: &str, typ: &str) -> u64 {
-    let snapshot = metrics::gather(&[]).unwrap();
+    let snapshot = crate::metrics::render();
     let text = std::str::from_utf8(&snapshot).unwrap();
     let prefix = format!("cachey_entry_requests_total{{kind=\"{kind}\",type=\"{typ}\"}} ");
     text.lines()
@@ -319,7 +335,7 @@ async fn wait_for_entry_access(kind: &str, expected: u64) {
 }
 
 fn response_memory_waits(service: &CacheyService, priority: Priority) -> u64 {
-    let snapshot = service.metrics_text().unwrap();
+    let snapshot = service.metrics_text();
     let prefix = format!(
         "cachey_response_memory_waits_total{{priority=\"{}\"}} ",
         priority.as_label()
@@ -400,7 +416,7 @@ async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
     assert_eq!(r3.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-    let metrics_bytes = service.metrics_text().unwrap();
+    let metrics_bytes = service.metrics_text();
     let metrics_text = std::str::from_utf8(&metrics_bytes).unwrap();
     for expected in [
         format!("cachey_response_memory_bytes{{priority=\"normal\"}} {PAGE_SIZE}\n"),
@@ -1090,7 +1106,7 @@ async fn http2_coalesced_misses_share_single_exact_lease_without_holding_respons
                 service.response_admission.reserved_bytes(Priority::Normal),
                 PAGE_SIZE
             );
-            let active_metrics = service.metrics_text().unwrap();
+            let active_metrics = service.metrics_text();
             let active_text = std::str::from_utf8(&active_metrics).unwrap();
             assert!(
                 active_text.contains(&format!(
@@ -1116,7 +1132,7 @@ async fn http2_coalesced_misses_share_single_exact_lease_without_holding_respons
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     wait_for_reserved_bytes(&service, 2 * PAGE_SIZE).await;
 
-    let settled_metrics = service.metrics_text().unwrap();
+    let settled_metrics = service.metrics_text();
     let settled_text = std::str::from_utf8(&settled_metrics).unwrap();
     assert!(
         settled_text.contains("cachey_download_memory_bytes{priority=\"normal\"} 0\n"),
@@ -1809,7 +1825,7 @@ async fn http2_high_priority_backend_isolated_from_normal_saturation_and_reports
         serde_json::json!({ "normal": 1.0, "high": 0.75 })
     );
 
-    let m = service.metrics_text().unwrap();
+    let m = service.metrics_text();
     let text = std::str::from_utf8(&m).unwrap();
     for expected in [
         format!("cachey_response_memory_bytes{{priority=\"normal\"}} {n_cap}\n"),

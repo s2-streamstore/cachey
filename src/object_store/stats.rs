@@ -14,7 +14,10 @@ use tokio::{sync::SetOnce, time::Instant};
 pub use self::model::{LatencyEstimate, Predictions, QUANTILES, REPORTED_SIZES, SizeLatency};
 use self::model::{Median, SizeHistogram, SizeModel, TIMER_RESOLUTION};
 use crate::{
-    object_store::DownloadPolicy,
+    object_store::{
+        DownloadPolicy,
+        admission::{ReplicaAdmission, ReplicaHeadroom},
+    },
     types::{ReplicaList, ReplicaName},
 };
 
@@ -591,10 +594,13 @@ struct ReplicaSnapshot {
     median: Option<Duration>,
     /// p99 of a request for the routed size.
     tail: Option<Duration>,
+    /// Pre-locality routing latency estimate (used to estimate queue wait when saturated).
+    raw_latency: Duration,
     latency: Duration,
     deprioritized: bool,
     error_rate: f64,
     overloaded: bool,
+    headroom: ReplicaHeadroom,
 }
 
 /// A deadline rescue planned from the download's initial routing snapshot.
@@ -613,7 +619,7 @@ pub(super) struct RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
-    fn compare(&self, left: usize, right: usize, remaining: Duration) -> std::cmp::Ordering {
+    fn compare_base(&self, left: usize, right: usize, remaining: Duration) -> std::cmp::Ordering {
         let left_stats = &self.replicas[left];
         let right_stats = &self.replicas[right];
         (!self.feasible(left, remaining), left_stats.deprioritized)
@@ -625,7 +631,95 @@ impl RoutingSnapshot {
                     std::cmp::Ordering::Equal
                 }
             })
+    }
+
+    fn compare_without_headroom(
+        &self,
+        left: usize,
+        right: usize,
+        remaining: Duration,
+    ) -> std::cmp::Ordering {
+        let left_stats = &self.replicas[left];
+        let right_stats = &self.replicas[right];
+        self.compare_base(left, right, remaining)
             .then_with(|| (left_stats.latency, left).cmp(&(right_stats.latency, right)))
+    }
+
+    fn estimated_wait(raw_latency: Duration, headroom: ReplicaHeadroom) -> Duration {
+        headroom.predicted_wait.unwrap_or_else(|| {
+            raw_latency.saturating_mul(headroom.waiting.saturating_add(1)) / headroom.active.max(1)
+        })
+    }
+
+    fn effective_latency(&self, index: usize) -> Duration {
+        let stats = &self.replicas[index];
+        if stats.headroom.has_headroom {
+            return stats.latency;
+        }
+        stats
+            .latency
+            .saturating_add(Self::estimated_wait(stats.raw_latency, stats.headroom))
+    }
+
+    /// Whether spilling to `candidate` is preferable to queuing on `full_primary` given its
+    /// freshly observed `full_headroom`.
+    pub fn should_spill(
+        &self,
+        candidate: usize,
+        full_primary: usize,
+        full_headroom: ReplicaHeadroom,
+    ) -> bool {
+        if full_headroom.has_headroom {
+            return false;
+        }
+        let candidate_cost = self.effective_latency(candidate);
+        let primary = &self.replicas[full_primary];
+        let wait_cost = primary
+            .latency
+            .saturating_add(Self::estimated_wait(primary.raw_latency, full_headroom));
+        // At cold start (`wait_cost == 0`, `candidate_cost == 0`), spill to an unmeasured peer
+        // rather than piling onto one replica.
+        candidate_cost < wait_cost || (wait_cost.is_zero() && candidate_cost.is_zero())
+    }
+
+    fn compare(&self, left: usize, right: usize, remaining: Duration) -> std::cmp::Ordering {
+        let left_stats = &self.replicas[left];
+        let right_stats = &self.replicas[right];
+        self.compare_base(left, right, remaining).then_with(|| {
+            (
+                self.effective_latency(left),
+                !left_stats.headroom.has_headroom,
+                left_stats.headroom.waiting,
+                left_stats.latency,
+                left,
+            )
+                .cmp(&(
+                    self.effective_latency(right),
+                    !right_stats.headroom.has_headroom,
+                    right_stats.headroom.waiting,
+                    right_stats.latency,
+                    right,
+                ))
+        })
+    }
+
+    pub fn deprioritized(&self, index: usize) -> bool {
+        self.replicas[index].deprioritized
+    }
+
+    /// Whether escaping another replica's local queue for `index` could help.
+    pub fn worth_escaping_to(&self, index: usize, remaining: Duration) -> bool {
+        !self.deprioritized(index) && !self.overloaded(index) && self.feasible(index, remaining)
+    }
+
+    pub fn has_headroom(&self, index: usize) -> bool {
+        self.replicas[index].headroom.has_headroom
+    }
+
+    /// Marks `index` as having immediate headroom because this download already holds a reserved
+    /// permit for it and will not contend with its queue.
+    pub fn mark_reserved_headroom(&mut self, index: usize) {
+        self.replicas[index].headroom = ReplicaHeadroom::default();
     }
 
     /// A replica is feasible if its predicted tail fits both deadlines or it has no estimate.
@@ -662,26 +756,34 @@ impl RoutingSnapshot {
                 .min(download_budget);
             Some((reserve, index))
         }));
-        planned_reserves
-            .sort_unstable_by(|(_, left), (_, right)| self.compare(*left, *right, download_budget));
-        let backup = planned_reserves
-            .first()
-            .filter(|_| probing)
-            .map(|(_, index)| {
+        // Order future deadline rescues by steady-state health and latency rather than momentary
+        // `t = 0` headroom (which is stale seconds later when rescues fire).
+        planned_reserves.sort_unstable_by(|(_, left), (_, right)| {
+            self.compare_without_headroom(*left, *right, download_budget)
+        });
+        let backup = probing
+            .then(|| {
+                self.best(
+                    |index| index != primary && self.feasible(index, download_budget),
+                    download_budget,
+                )
+            })
+            .flatten()
+            .map(|index| {
                 let grace = self
-                    .tail(*index)
+                    .tail(index)
                     .unwrap_or(unknown_latency)
                     .saturating_mul(2)
                     .max(Duration::from_millis(1));
                 let after = grace.min(download_budget);
-                let budget = if self.overloaded(*index) {
+                let budget = if self.overloaded(index) {
                     download_budget
                 } else {
                     download_budget.saturating_sub(after)
                 };
                 ScheduledRescue {
                     after,
-                    index: *index,
+                    index,
                     budget,
                 }
             });
@@ -728,7 +830,20 @@ impl RoutingSnapshot {
         schedule.into()
     }
 
+    #[cfg(test)]
     pub fn primary(&self, remaining: Duration) -> (usize, Option<ProbePermit>) {
+        match self.primary_with_backup(remaining) {
+            (_, Some((probe_idx, probe))) => (probe_idx, Some(probe)),
+            (winner, None) => (winner, None),
+        }
+    }
+
+    /// Returns `(best_non_probe, Some((probe_idx, probe)))` when a recovery probe is eligible,
+    /// or `(winner, None)` otherwise.
+    pub fn primary_with_backup(
+        &self,
+        remaining: Duration,
+    ) -> (usize, Option<(usize, ProbePermit)>) {
         let winner = self
             .best(|_| true, remaining)
             .expect("nonempty replica list");
@@ -738,7 +853,7 @@ impl RoutingSnapshot {
         }
         let now = Instant::now();
         for (index, snapshot) in self.replicas.iter().enumerate() {
-            if index == winner {
+            if index == winner || !snapshot.headroom.has_headroom {
                 continue;
             }
             let mut stats = snapshot.stats.lock();
@@ -755,10 +870,13 @@ impl RoutingSnapshot {
             {
                 stats.probing = true;
                 return (
-                    index,
-                    Some(ProbePermit {
-                        stats: snapshot.stats.clone(),
-                    }),
+                    winner,
+                    Some((
+                        index,
+                        ProbePermit {
+                            stats: snapshot.stats.clone(),
+                        },
+                    )),
                 );
             }
         }
@@ -827,6 +945,7 @@ impl ReplicaStats {
         replicas: &ReplicaList,
         requested_bytes: u64,
         policy: DownloadPolicy,
+        admission: Option<&ReplicaAdmission>,
     ) -> RoutingSnapshot {
         let now = Instant::now();
         let states: Vec<_> = replicas.iter().map(|replica| self.entry(replica)).collect();
@@ -843,6 +962,11 @@ impl ReplicaStats {
                 .into_iter()
                 .enumerate()
                 .map(|(index, state)| {
+                    // Query per-replica headroom before acquiring `ReplicaHistory` to avoid
+                    // nesting locks across admission and stats.
+                    let headroom = admission.map_or_else(ReplicaHeadroom::default, |ra| {
+                        ra.headroom(&replicas[index], requested_bytes)
+                    });
                     let mut stats = state.lock();
                     refit(&mut stats, now, Some(index) == oldest);
                     let model = stats.estimates.model();
@@ -861,10 +985,12 @@ impl ReplicaStats {
                         model,
                         median: median.map(Median::value),
                         tail,
+                        raw_latency: latency,
                         latency: locality_adjusted(latency, index),
                         deprioritized: stats.deprioritized,
                         error_rate: stats.error_rate(now),
                         overloaded: now < stats.overload_until,
+                        headroom,
                     }
                 })
                 .collect(),
@@ -963,8 +1089,8 @@ mod tests {
 
     use super::{
         LATENCY_SNAPSHOT_INTERVAL, Median, OBSERVATION_SPACING, Outcome, ProbePermit,
-        RECOVERY_INTERVAL, RECOVERY_SUCCESSES, ReplicaHistory, ReplicaObservation, ReplicaStats,
-        RequestTimeline, RoutingSnapshot, Sample,
+        RECOVERY_INTERVAL, RECOVERY_SUCCESSES, ReplicaHeadroom, ReplicaHistory, ReplicaObservation,
+        ReplicaStats, RequestTimeline, RoutingSnapshot, Sample,
     };
     use crate::{
         object_store::DownloadPolicy,
@@ -1007,7 +1133,7 @@ mod tests {
     }
 
     fn snapshot(stats: &ReplicaStats, replicas: &ReplicaList) -> RoutingSnapshot {
-        stats.snapshot(replicas, 4, DownloadPolicy::default())
+        stats.snapshot(replicas, 4, DownloadPolicy::default(), None)
     }
 
     fn best(stats: &ReplicaStats, replicas: &ReplicaList, remaining: Duration) -> Option<usize> {
@@ -1016,7 +1142,7 @@ mod tests {
 
     fn best_at(stats: &ReplicaStats, replicas: &ReplicaList, bytes: u64) -> Option<usize> {
         stats
-            .snapshot(replicas, bytes, DownloadPolicy::default())
+            .snapshot(replicas, bytes, DownloadPolicy::default(), None)
             .best(|_| true, Duration::from_secs(10))
     }
 
@@ -1062,7 +1188,7 @@ mod tests {
         }
         let remaining = Duration::from_millis(150);
         for (bytes, tail, feasible) in [(4096, 21, true), (16 * MIB, 200, false)] {
-            let routing = stats.snapshot(&replicas, bytes, DownloadPolicy::default());
+            let routing = stats.snapshot(&replicas, bytes, DownloadPolicy::default(), None);
             let predicted = routing.tail(0).unwrap();
             assert!(
                 predicted.abs_diff(Duration::from_millis(tail)) < Duration::from_millis(1),
@@ -1390,7 +1516,7 @@ mod tests {
             }
             stats.seed(&replicas[0], Sample::from_millis(5, 4096, 0));
             advance(LATENCY_SNAPSHOT_INTERVAL).await;
-            let routing = stats.snapshot(&replicas, 4096, DownloadPolicy::default());
+            let routing = stats.snapshot(&replicas, 4096, DownloadPolicy::default(), None);
             assert!(
                 routing.replicas[0].latency < Duration::from_millis(20),
                 "{slow_large_reads}: {:?}",
@@ -1828,6 +1954,46 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn should_spill_returns_false_when_primary_regains_headroom_with_zero_active() {
+        let stats = ReplicaStats::default();
+        let replicas = replicas();
+        stats.seed_latency(&replicas[0], 10);
+        stats.seed_latency(&replicas[1], 12);
+        let routing = snapshot(&stats, &replicas);
+
+        assert!(!routing.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                has_headroom: true,
+                active: 0,
+                waiting: 0,
+                predicted_wait: None,
+            }
+        ));
+        assert!(routing.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                has_headroom: false,
+                active: 1,
+                waiting: 0,
+                predicted_wait: None,
+            }
+        ));
+        assert!(!routing.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                has_headroom: false,
+                active: 64,
+                waiting: 0,
+                predicted_wait: None,
+            }
+        ));
+    }
+
     /// Sizes in distinct bands, from small reads to whole pages.
     const ROUTED_SIZES: [u64; 4] = [4 * KIB, 64 * KIB, MIB, 16 * MIB];
     /// Speed shifts span 4x and jitter 1.56x, so a size observed at one speed can route up
@@ -1886,7 +2052,12 @@ mod tests {
     /// Routes a read as a download does, which is when models refit.
     fn route(stats: &ReplicaStats, replicas: &ReplicaList, size: usize) -> Duration {
         stats
-            .snapshot(replicas, ROUTED_SIZES[size], DownloadPolicy::default())
+            .snapshot(
+                replicas,
+                ROUTED_SIZES[size],
+                DownloadPolicy::default(),
+                None,
+            )
             .replicas[0]
             .latency
     }

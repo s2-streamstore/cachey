@@ -10,7 +10,9 @@ use http_content_range::ContentRange;
 use tokio::time::Instant;
 use tracing::warn;
 
-use super::{Backend, DownloadError, ObjectPiece, ReadRequest, validate_checksum_metadata};
+use super::{
+    Backend, DownloadError, ObjectPiece, PrepareRequest, ReadRequest, validate_checksum_metadata,
+};
 use crate::{
     object_store::S3RequestConfig,
     service::MAX_OBJECT_SIZE,
@@ -20,6 +22,7 @@ use crate::{
 impl Backend for aws_sdk_s3::Client {
     type Config = S3RequestConfig;
     type Replica = ();
+    type Request = ();
 
     fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
         Some(())
@@ -27,6 +30,10 @@ impl Backend for aws_sdk_s3::Client {
 
     fn parse_config(&self, value: &str) -> Result<Self::Config, &'static str> {
         value.parse()
+    }
+
+    fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {

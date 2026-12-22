@@ -10,7 +10,7 @@ Cachey compares replicas in this order.
 
 1. **Feasibility** depends on whether the predicted request p99 at the requested size fits within both the remaining download time and `replica_timeout`. Replicas without measurements count as feasible.
 2. **Health** favors healthy replicas. Among deprioritized replicas, the lower `error_rate` wins.
-3. **Routing latency** favors the lowest estimate after a locality adjustment. Cachey multiplies the estimates of all but the first replica by 1.5.
+3. **Routing latency** favors the lowest effective latency estimate after a 1.5× locality adjustment for peers after the first replica. When [`ReplicaLimits`](../src/object_store/config.rs) is configured and a replica is at capacity, Cachey adds its estimated queue wait—observed departure-interval wait, or `raw_latency × (waiting + 1) / max(active, 1)` before departures are observed—so microbursts stay local while sustained queues spill to comparable peers without routing to a much slower replica. Ties (including cold starts) favor immediate headroom and shorter queue depth.
 4. **Client order** breaks ties.
 
 All supplied replicas remain eligible for fallback.
@@ -34,7 +34,7 @@ Cancellations and stalls can shift traffic away from a slowing replica before ti
 - **Failures** immediately deprioritize a replica and reset its recovery progress. These include backend errors, overload responses, and timeouts that outlast the copy's [timeout allowance](#timeout-allowance). Missing objects (`404`), unsatisfied ranges (`416`), invalid object state, cancellation, admission failures, and early timeouts leave health unchanged.
 - **Recovery** requires 20 successful reads started after the latest failure.
 - **Probes** can run when the selected primary is healthy and feasible. Cachey may probe a different replica that is deprioritized or has had no outcome for 30 seconds. Its 24–36 second backoff must have elapsed and it must have no active probe or copy. The first replica is always eligible under those conditions. Other replicas must also have a locality-adjusted median that could beat the current choice.
-- **Probe safety** requires two immediate admission permits, one for the probe and one for a backup. If either is unavailable, Cachey skips the probe and uses the healthy primary. Probes disable early hedges. A successful probe clears cancellation excess and can lower the moving average immediately. It raises the average at the normal rate and preserves existing latency history.
+- **Probe safety** requires two immediate admission permits, one for the probe and one for a backup. If global capacity for either is unavailable, Cachey skips the probe and uses the healthy primary; when per-replica limits (`ReplicaLimits`) are enabled and only the healthy winner's per-replica budget is full, Cachey may still probe an idle peer without a pre-reserved backup (queueing on fallback only if the probe fails). Probes disable early hedges. A successful probe clears cancellation excess and can lower the moving average immediately. It raises the average at the normal rate and preserves existing latency history.
 
 ## Latency model
 
@@ -108,7 +108,7 @@ Hedges and retries use separate budgets shared across all registered clients and
 | `--high-priority-reserve-percent` | 25% reserved for `Priority::High` backends when both priority classes are registered |
 | `--hedge-budget-percent` | 5% |
 
-Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
+Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_replica_limits`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
 
 ### Capacity reservations
 
@@ -125,12 +125,13 @@ Active HTTP `GET` responses separately reserve body bytes under `--max-response-
   - A queue younger than **100 ms** is treated as absorbing a burst and waits up to that deadline.
   - Once a queue has stood for **100 ms** or longer, waiting only adds latency without improving throughput, so newly arriving copies wait at most `max(min(timeout_allowance, replica_timeout), 100 ms)`.
   - A copy fails immediately with `AdmissionTimeout` if its predicted wait—the moving average departure interval since the queue last emptied, multiplied by `(waiting + 1)` minus time since the last departure—reaches its latest start time.
-- **Admission failures** end the attempt because all replicas share the same queue. If an untried fallback during widespread overload cannot get immediate admission, Cachey records `AdmissionTimeout` on that replica so an earlier `404` from another replica cannot produce a false miss.
+- **Admission failures** on the shared global queue end the attempt because all replicas share the same queue. If an untried fallback during widespread overload cannot get immediate admission, Cachey records `AdmissionTimeout` on that replica so an earlier `404` from another replica cannot produce a false miss.
+- **Per-replica admission (`ReplicaLimits`)** acquires global and per-replica capacity without holding either while queued on the other, so waiting on a busy replica holds no global memory and waiting on global capacity holds no replica slot. Per-replica queues serve in FIFO order on the replica queue (falling back to global admission when global capacity is the bottleneck) without the 100 ms standing-queue truncation, capping waits to `max(allowance, 100 ms)` while untried eligible peers remain (to trigger fallback promptly on a stalled replica) and to `min(latest_start, max(allowance, 1 s))` on a final replica (after a final wait times out, fallback only admits replicas with immediate capacity, recording `AdmissionTimeout` on any skipped untried replica so an earlier `404` cannot produce a false miss); a per-replica `AdmissionTimeout` allows fallback with neutral health impact.
 
 ## Errors
 
 - **S3 error classification** uses HTTP status and service error codes. HTTP `429`/`503` or `SlowDown`, `ServiceUnavailable`, and throttling codes signal overload (marking the replica overloaded for 1 second). Bare `404` or `416` responses without a more specific error code (for example, empty or non-XML bodies from S3-compatible stores or proxies) are treated as missing objects or unsatisfied ranges.
-- **HTTP responses** use `503` for admission failures and overload, `504` for timeouts, and `409` for conflicting object metadata or checksum mismatches detected before streaming starts.
+- **HTTP responses** use `503` for admission timeouts and overload, `422` for objects or requests exceeding size/admission byte limits (`object_too_large` / `admission_exhausted`), `504` for timeouts, and `409` for conflicting object metadata or checksum mismatches detected before streaming starts.
 - **Precedence:** backend errors take precedence over timeouts, admission failures, and missing objects. Once response streaming to the client has started, errors terminate the body.
 - **Ranges:** empty or reversed ranges are rejected before contacting any backend. Unsatisfied ranges (`416`) permit fallback across replicas; if all replicas fail and `RangeNotSatisfied` is the final error, it reports the largest object size seen across responses.
 
@@ -146,6 +147,7 @@ The `cachey_replica_*` series identify each replica by its `backend` and `replic
 | `cachey_replica_latency_predictions_exceeded_total` | Observations exceeding the predicted median (`quantile="0.5"`) or p99 (`quantile="0.99"`) |
 | `cachey_replica_error_ratio` / `cachey_replica_consecutive_failures` | Backend health outcomes |
 | `cachey_replica_deprioritized` | Whether the replica is currently deprioritized |
+| `cachey_replica_inflight_requests` / `cachey_replica_inflight_bytes` / `cachey_replica_admission_waiting` | Per-replica admission reservations and waiter count (emitted only when `ReplicaLimits` is enabled) |
 | `cachey_replica_hedge_delay_seconds` | Early hedge delay by `phase` (`first_byte` or `body`) and `bytes` |
 | `cachey_hedges_total` | Started early hedges of successful downloads by `phase`, `target` (`primary` or `peer`), and `outcome` (`won` or `lost`) |
 | `cachey_download_latency_seconds` | Successful download latency, including admission, retries, and fallback |
@@ -158,7 +160,7 @@ The `cachey_replica_*` series identify each replica by its `backend` and `replic
 | `cachey_response_memory_waits_total` | Number of times a request queued waiting for response memory by `priority` (`normal` or `high`) |
 | `cachey_fetch_requests_total` | Fetch requests by `kind`, `method`, and `status` (including `failed:{init\|later}:overloaded` and `failed:init:response_overloaded`) |
 
-- **Latency metrics** report the request model (`phase="request"`). The first-byte and body models provide the delays in `cachey_replica_hedge_delay_seconds`. Latency gauges appear once the model has measurements and cover sizes up to the largest retained sample. Latencies exclude transmission to the client.
+- **Latency metrics** report the request model (`phase="request"`). The first-byte and body models provide the delays in `cachey_replica_hedge_delay_seconds`. Both latency and hedge-delay gauges appear once the model has measurements and retain their last observed value per size band while `cachey_replica_latency_model_bytes` tracks the current largest retained sample. Latencies exclude transmission to the client.
 - **Prediction accuracy** compares each training observation with the fit active when it arrives. Well-calibrated models have about 50% of observations above the median and 1% above p99. Sizes beyond the model's reach and unfinished copies past headers are excluded.
 - **`DownloadOutput`** records the primary and winning replica indices (`primary_replica_idx` and `used_replica_idx`), whether copies overlapped (`hedged`, including rescues and probes), and any early `hedge` outcome. **`C0-Status`** reports the serving replica and cache status in a header for the first entry and HTTP/2 trailers for subsequent pages. HTTP/1.1 reports only the first entry.
 
