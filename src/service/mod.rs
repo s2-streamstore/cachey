@@ -22,11 +22,14 @@ mod throughput;
 pub use metrics::EntryRequestType;
 pub use response_memory::ResponseLimits;
 use response_memory::{
-    ResponseAdmission, ResponseMemoryUtilization, ResponsePermit, SharedLeaseSlot, StreamBudget,
-    StreamChunkPermit, wrap_guarded, wrap_shared_bytes,
+    ResponseAdmission, ResponsePermit, SharedLeaseSlot, StreamBudget, StreamChunkPermit,
+    wrap_guarded, wrap_shared_bytes,
 };
 pub use throughput::SlidingThroughput;
 mod routes;
+
+pub(crate) use cachey_proto::{DEFAULT_BACKEND, headers::validate_checksum_request};
+pub use cachey_proto::{MAX_OBJECT_SIZE, MAX_RANGE_END, PAGE_SIZE};
 
 pub use crate::{
     cache::CacheTier,
@@ -43,15 +46,6 @@ use crate::{
     },
     types::{ObjectKey, ObjectKind, PageId, ReplicaList, ReplicaName},
 };
-
-pub(crate) const DEFAULT_BACKEND: &str = "s3";
-
-pub const PAGE_SIZE: u64 = 16 * 1024 * 1024;
-
-pub const MAX_RANGE_END: u64 = PAGE_SIZE * (PageId::MAX as u64 + 1);
-
-/// Largest object size supported (`MAX_RANGE_END - 1`).
-pub const MAX_OBJECT_SIZE: u64 = MAX_RANGE_END - 1;
 
 fn page_id_for_byte_offset(byte_offset: u64) -> PageId {
     (byte_offset / PAGE_SIZE) as PageId
@@ -228,28 +222,6 @@ pub struct Chunk {
     pub range: Range<u64>,
     pub object_size: u64,
     pub cached_at: Option<NonZeroU32>,
-}
-
-pub(crate) fn validate_checksum_request(
-    byterange: &Range<u64>,
-    object_size: Option<u64>,
-    exact: bool,
-) -> Result<(), &'static str> {
-    if let Some(size) = object_size {
-        if size == 0 {
-            return Err("C0-Checksum requires a non-empty C0-Object-Size");
-        }
-        if size > PAGE_SIZE {
-            return Err("C0-Checksum only supports objects up to one page");
-        }
-    }
-    if byterange.end > PAGE_SIZE {
-        return Err("C0-Checksum requires range end within the first page");
-    }
-    if exact && (byterange.start != 0 || object_size != Some(byterange.end)) {
-        return Err("C0-Checksum with C0-Exact requires reading the whole object (0..object_size)");
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -673,8 +645,11 @@ impl CacheyService {
 
     pub fn into_router(self) -> axum::Router {
         axum::Router::new()
-            .route("/metrics", axum::routing::get(routes::metrics))
-            .route("/stats", axum::routing::get(routes::stats))
+            .route(
+                cachey_proto::METRICS_PATH,
+                axum::routing::get(routes::metrics),
+            )
+            .route(cachey_proto::STATS_PATH, axum::routing::get(routes::stats))
             .route(
                 "/debug/pprof/allocs",
                 axum::routing::get(routes::heap_profile),
@@ -3313,9 +3288,9 @@ mod tests {
     async fn checksum_http_validation_cache_isolation_and_enforcement() {
         let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let data = Bytes::from_static(b"123456789");
-        let good_crc = Checksum::crc64nvme(&data);
+        let good_crc = crate::types::crc64nvme(&data);
         let good = good_crc.to_string();
-        let bad = Checksum::crc64nvme(b"wrong").to_string();
+        let bad = crate::types::crc64nvme(b"wrong").to_string();
         let (g, b) = (Some(good.as_str()), Some(bad.as_str()));
         let static_be = |payload, observed| ChecksumTestBackend {
             payload,
@@ -3385,7 +3360,10 @@ mod tests {
     async fn concurrent_requests_with_different_checksums_do_not_poison_each_other() {
         let payload = Bytes::from_static(b"concurrent-crc-object");
         let len = payload.len() as u64;
-        let (good, bad) = (Checksum::crc64nvme(&payload), Checksum::crc64nvme(b"wrong"));
+        let (good, bad) = (
+            crate::types::crc64nvme(&payload),
+            crate::types::crc64nvme(b"wrong"),
+        );
         let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -3575,7 +3553,7 @@ mod tests {
 
         let payload = Bytes::from_static(b"validated-chunk");
         let len = payload.len();
-        let crc = Checksum::crc64nvme(&payload);
+        let crc = crate::types::crc64nvme(&payload);
         let backend = ValidatingBackend {
             payload: payload.clone(),
             ..ValidatingBackend::default()
@@ -3682,7 +3660,7 @@ mod tests {
     #[tokio::test]
     async fn prepare_request_runs_once_across_multipage_and_direct_download() {
         let payload = Bytes::from_static(b"validated-chunk");
-        let crc = Checksum::crc64nvme(&payload);
+        let crc = crate::types::crc64nvme(&payload);
         let backend = ValidatingBackend {
             payload: payload.clone(),
             ..ValidatingBackend::default()
@@ -3825,5 +3803,64 @@ mod tests {
         );
         assert!(u1.is_ok() && u2.is_ok() && start.elapsed() == Duration::from_millis(20));
         assert_eq!(uncapped_calls.lock().get("z0").copied(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn fetch_path_roundtrips_special_characters_through_router() {
+        use http_body_util::BodyExt as _;
+
+        #[derive(Debug)]
+        struct EchoKeyBackend;
+        impl Backend for EchoKeyBackend {
+            type Config = ();
+            type Replica = ();
+            type Request = ();
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+                Some(())
+            }
+            fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn read(
+                &self,
+                request: ReadRequest<'_, Self>,
+            ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send {
+                let data = Bytes::copy_from_slice(request.object.as_bytes());
+                let object_size = data.len() as u64;
+                ready(Ok(ObjectPiece {
+                    mtime: 1,
+                    data,
+                    object_size,
+                }))
+            }
+        }
+
+        let router = service_with_backends(
+            ByteSize::mib(16),
+            vec![RegisteredBackend::new("echo", EchoKeyBackend)],
+        )
+        .unwrap()
+        .into_router();
+
+        for (kind, object) in [
+            ("chunks", "a/b/c"),
+            ("kind/slash", "x/y?z#w%20/café"),
+            ("k?q#f%1", "/leading"),
+            ("plain", "/"),
+        ] {
+            let uri = cachey_proto::fetch_path(kind, object);
+            let resp = oneshot(
+                &router,
+                axum::http::Request::builder()
+                    .uri(&uri)
+                    .header("range", format!("bytes=0-{}", object.len() - 1))
+                    .header("c0-backend", "echo")
+                    .header("c0-replica", "r0"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "uri={uri}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), object.as_bytes(), "uri={uri}");
+        }
     }
 }

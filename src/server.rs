@@ -9,6 +9,7 @@ use axum_server::{
     tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
 use bytesize::ByteSize;
+use cachey_proto::MAX_CONCURRENT_STREAMS;
 use clap::{Args as ArgGroup, Parser};
 use tracing::{debug, info, warn};
 
@@ -18,8 +19,6 @@ use crate::{
     service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ResponseLimits, ServiceConfig},
     types::DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT,
 };
-
-const MAX_CONCURRENT_STREAMS: u32 = 1024;
 
 #[derive(ArgGroup, Debug)]
 #[expect(
@@ -411,13 +410,11 @@ mod tests {
     use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
     use bytesize::ByteSize;
+    use cachey_proto::MAX_CONCURRENT_STREAMS;
     use clap::Parser;
     use rstest::rstest;
 
-    use super::{
-        Args, MAX_CONCURRENT_STREAMS, build_service_config, ensure_rustls_crypto_provider,
-        http_server,
-    };
+    use super::{Args, build_service_config, ensure_rustls_crypto_provider, http_server};
     use crate::{
         cache::{DEFAULT_DISK_CAPACITY_PERCENT, DiskCapacity},
         object_store::{Backend, DownloadError, ObjectPiece, PrepareRequest, ReadRequest},

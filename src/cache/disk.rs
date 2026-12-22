@@ -17,7 +17,6 @@ use std::{
 
 use aligned_vec::{AVec, RuntimeAlign};
 use bytes::Bytes;
-use compact_str::CompactString;
 use parking_lot::{Condvar, Mutex, RwLock};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -1286,8 +1285,7 @@ fn decode_entry(
 
     let replica_str = std::str::from_utf8(&raw[replica_start..data_start_in_body])
         .map_err(|_| DecodeError::Corrupt)?;
-    let replica =
-        ReplicaName::new(CompactString::new(replica_str)).map_err(|_| DecodeError::Corrupt)?;
+    let replica = ReplicaName::new(replica_str).map_err(|_| DecodeError::Corrupt)?;
 
     let data_start = body_start + data_start_in_body;
     let data_end = data_start + data_len;

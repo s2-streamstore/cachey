@@ -1,0 +1,356 @@
+use std::{io::Write as _, ops::Deref};
+
+use compact_str::CompactString;
+use http::HeaderValue;
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+
+pub type PageId = u16;
+
+/// Name of a copy within a storage backend, such as an S3 bucket.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReplicaName(CompactString);
+
+impl std::fmt::Display for ReplicaName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl ReplicaName {
+    pub const MAX_LEN: usize = 64;
+
+    pub fn new(name: impl Into<CompactString>) -> Result<Self, &'static str> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err("Replica name cannot be empty");
+        }
+        if name.len() > Self::MAX_LEN {
+            return Err("Replica name too long");
+        }
+        if !name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            return Err("Replica name must contain only printable ASCII characters");
+        }
+        if name.contains(';') {
+            return Err("Replica name cannot contain semicolons");
+        }
+        Ok(Self(name))
+    }
+}
+
+impl Deref for ReplicaName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ReplicaName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ObjectKind(CompactString);
+
+impl std::fmt::Display for ObjectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl ObjectKind {
+    pub const MAX_LEN: usize = ReplicaName::MAX_LEN;
+
+    pub fn new(key: impl Into<CompactString>) -> Result<Self, &'static str> {
+        let key = key.into();
+        if key.is_empty() {
+            return Err("Object kind cannot be empty");
+        }
+        if key.len() > Self::MAX_LEN {
+            return Err("Object kind too long");
+        }
+        if key.chars().any(char::is_control) {
+            return Err("Object kind cannot contain control characters");
+        }
+        Ok(Self(key))
+    }
+}
+
+impl<'de> Deserialize<'de> for ObjectKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = CompactString::deserialize(deserializer)?;
+        Self::new(s).map_err(D::Error::custom)
+    }
+}
+
+impl Deref for ObjectKind {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ObjectKind {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<ObjectKind> for ReplicaName {
+    type Error = &'static str;
+
+    fn try_from(kind: ObjectKind) -> Result<Self, Self::Error> {
+        Self::new(kind.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ObjectKey(CompactString);
+
+impl std::fmt::Display for ObjectKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl ObjectKey {
+    pub const MAX_LEN: usize = 1024;
+
+    pub fn new(key: impl Into<CompactString>) -> Result<Self, &'static str> {
+        let key = key.into();
+        if key.is_empty() {
+            return Err("Object key cannot be empty");
+        }
+        if key.len() > Self::MAX_LEN {
+            return Err("Object key too long");
+        }
+        Ok(Self(key))
+    }
+}
+
+impl<'de> Deserialize<'de> for ObjectKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = CompactString::deserialize(deserializer)?;
+        Self::new(s).map_err(D::Error::custom)
+    }
+}
+
+impl Deref for ObjectKey {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ObjectKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Nonempty list of replicas in client preference order. Only the first occurrence
+/// of each name is retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaList(Vec<ReplicaName>);
+
+impl ReplicaList {
+    pub fn new(replicas: impl IntoIterator<Item = ReplicaName>) -> Result<Self, &'static str> {
+        let mut unique = Vec::new();
+        for replica in replicas {
+            if !unique.contains(&replica) {
+                unique.push(replica);
+            }
+        }
+        if unique.is_empty() {
+            return Err("At least one replica is required");
+        }
+        Ok(Self(unique))
+    }
+}
+
+impl From<ReplicaName> for ReplicaList {
+    fn from(replica: ReplicaName) -> Self {
+        Self(vec![replica])
+    }
+}
+
+impl Deref for ReplicaList {
+    type Target = [ReplicaName];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Expected whole-object checksum verified before caching or serving a single-page read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Checksum {
+    Crc64Nvme(u64),
+}
+
+impl Checksum {
+    /// Formats this checksum as a `C0-Checksum` HTTP header value without an intermediate `String`
+    /// allocation.
+    #[must_use]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "ASCII hex formatting into a 26-byte buffer is infallible"
+    )]
+    pub fn to_header_value(self) -> HeaderValue {
+        match self {
+            Self::Crc64Nvme(value) => {
+                // Exact length: "crc64nvme:" (10) + 16 lowercase hex digits = 26 bytes.
+                let mut buf = [0u8; 26];
+                let mut cursor = std::io::Cursor::new(&mut buf[..]);
+                write!(cursor, "crc64nvme:{value:016x}").expect("fits in stack buffer");
+                let len = cursor.position() as usize;
+                HeaderValue::from_bytes(&buf[..len]).expect("valid ASCII C0-Checksum header")
+            }
+        }
+    }
+}
+
+impl From<Checksum> for HeaderValue {
+    fn from(checksum: Checksum) -> Self {
+        checksum.to_header_value()
+    }
+}
+
+fn parse_lowercase_hex_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut checksum = 0u64;
+    for &byte in bytes {
+        let nibble = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => return None,
+        };
+        checksum = (checksum << 4) | u64::from(nibble);
+    }
+    Some(checksum)
+}
+
+impl std::fmt::Display for Checksum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Crc64Nvme(value) => write!(f, "crc64nvme:{value:016x}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Checksum {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let Some((algorithm, digest)) = value.split_once(':') else {
+            return Err("Invalid C0-Checksum header: expected '<algorithm>:<digest>'");
+        };
+        match algorithm {
+            "crc64nvme" => parse_lowercase_hex_u64(digest.as_bytes())
+                .map(Self::Crc64Nvme)
+                .ok_or(
+                    "Invalid C0-Checksum crc64nvme digest: expected 16 lowercase hex characters",
+                ),
+            _ => Err("Unsupported C0-Checksum algorithm"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::{arbitrary::any, prop_assert_eq, proptest};
+
+    use super::{Checksum, ObjectKey, ObjectKind, ReplicaList, ReplicaName};
+
+    proptest! {
+        #[test]
+        fn checksum_display_and_from_str_roundtrip(value in any::<u64>()) {
+            let checksum = Checksum::Crc64Nvme(value);
+            let encoded = checksum.to_string();
+            prop_assert_eq!(encoded.len(), "crc64nvme:".len() + 16);
+            prop_assert_eq!(encoded.parse::<Checksum>(), Ok(checksum));
+            let header = checksum.to_header_value();
+            prop_assert_eq!(header.to_str().unwrap(), encoded.as_str());
+        }
+    }
+
+    #[test]
+    fn checksum_from_str_rejects_malformed_inputs() {
+        for raw in [
+            "",
+            "ae8b14860a799888",
+            "CRC64NVME:ae8b14860a799888",
+            "crc32c:01234567",
+            "crc64nvme:0123456789abcde",
+            "crc64nvme:0123456789abcdef0",
+            "crc64nvme:0123456789ABCDEF",
+            "crc64nvme:0123456789abcdeg",
+            " crc64nvme:0123456789abcdef",
+            "crc64nvme:0123456789abcdef:extra",
+        ] {
+            assert!(raw.parse::<Checksum>().is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn replica_names_require_printable_ascii() {
+        for name in ["replica\nname", "replica\x7f", "café"] {
+            assert!(ReplicaName::new(name).is_err(), "{name:?}");
+        }
+        let kind = ObjectKind::new("café").unwrap();
+        assert!(ReplicaName::try_from(kind).is_err());
+    }
+
+    #[test]
+    fn replica_list_deduplicates_preserving_order() {
+        let list =
+            ReplicaList::new(["b", "a", "b", "c", "a"].map(|name| ReplicaName::new(name).unwrap()))
+                .unwrap();
+        assert_eq!(
+            list.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+        assert!(ReplicaList::new([]).is_err());
+    }
+
+    #[test]
+    fn object_kind_deserialization_enforces_validation() {
+        let kind: ObjectKind = serde_json::from_str(r#""valid-kind""#).unwrap();
+        assert_eq!(&*kind, "valid-kind");
+        for (value, error) in [
+            (String::new(), "empty"),
+            ("a".repeat(ObjectKind::MAX_LEN + 1), "too long"),
+            ("kind\nname".to_owned(), "control characters"),
+        ] {
+            let json = serde_json::to_string(&value).unwrap();
+            let rejected = serde_json::from_str::<ObjectKind>(&json).unwrap_err();
+            assert!(rejected.to_string().contains(error), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn object_key_deserialization_enforces_validation() {
+        let key: ObjectKey = serde_json::from_str(r#""valid-key""#).unwrap();
+        assert_eq!(&*key, "valid-key");
+        for (value, error) in [
+            (String::new(), "empty"),
+            ("a".repeat(ObjectKey::MAX_LEN + 1), "too long"),
+        ] {
+            let json = serde_json::to_string(&value).unwrap();
+            let rejected = serde_json::from_str::<ObjectKey>(&json).unwrap_err();
+            assert!(rejected.to_string().contains(error), "{rejected}");
+        }
+    }
+}

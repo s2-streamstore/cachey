@@ -1048,8 +1048,8 @@ dependencies = [
  "base64ct",
  "bytes",
  "bytesize",
+ "cachey-proto",
  "clap",
- "compact_str",
  "crc-turbo",
  "dashmap",
  "eyre",
@@ -1085,6 +1085,17 @@ dependencies = [
  "tracing-subscriber",
  "xxhash-rust",
  "zeroize",
+]
+
+[[package]]
+name = "cachey-proto"
+version = "0.1.0"
+dependencies = [
+ "compact_str",
+ "http",
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

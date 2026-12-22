@@ -858,7 +858,7 @@ impl DownloadScheduler {
                 expected_object_size,
                 piece.object_size,
             )?;
-            let actual = expected.compute_matching(&piece.data);
+            let actual = crate::types::compute_matching_checksum(expected, &piece.data);
             if actual != expected {
                 warn!(
                     %replica_name,

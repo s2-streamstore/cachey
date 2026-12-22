@@ -87,7 +87,7 @@ jobs:
         uses: taiki-e/install-action@d5f9268ff7620505a81ada10ddf18cdd72240185 # nextest
 
       - name: Run tests
-        run: cargo nextest run --locked --all-features
+        run: cargo nextest run --locked --workspace --all-features
 
   rustfmt:
     name: rustfmt

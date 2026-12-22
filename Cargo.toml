@@ -1,10 +1,35 @@
-[package]
-name = "cachey"
-version = "0.19.0"
+[workspace]
+members = [".", "crates/cachey-proto"]
+default-members = [".", "crates/cachey-proto"]
+resolver = "3"
+
+[workspace.package]
 edition = "2024"
 authors = ["s2 team <hi@s2.dev>"]
 license = "MIT"
 repository = "https://github.com/s2-streamstore/cachey"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+similar_names = "allow"
+unnecessary_wraps = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[package]
+name = "cachey"
+version = "0.19.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Read-through cache for object storage"
 
 [dependencies]
@@ -19,7 +44,6 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 bytes = "1.12"
 bytesize = "2.9"
 clap = { version = "4.6", features = ["derive"] }
-compact_str = { version = "0.10", features = ["serde"] }
 dashmap = "6.2"
 eyre = "0.6"
 futures = "0.3"
@@ -30,13 +54,11 @@ http-body-util = "0.1"
 http-content-range = "0.2"
 http-range-header = "1.1"
 httpdate = "1.0"
-itertools = "0.16"
 jemalloc_pprof = { version = "0.10", optional = true, features = ["flamegraph"] }
 parking_lot = "0.13"
 prometheus = { version = "0.14", features = ["process"], default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
-serde = "1.0"
 tempfile = "3.27"
 thiserror = "2.0"
 tikv-jemallocator = { version = "0.8", optional = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
@@ -49,6 +71,7 @@ zeroize = "1.9.2"
 crc-turbo = { version = "1.13.1", default-features = false, features = ["std"] }
 base64ct = "1.8.3"
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs"] }
+cachey-proto = { version = "0.1.0", path = "crates/cachey-proto" }
 
 [features]
 jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ctl"]
@@ -57,25 +80,16 @@ jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ct
 aws-smithy-types = { version = "1.10", features = ["test-util"] }
 hyper = "1.13"
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http2", "tokio"] }
+itertools = "0.16"
 proptest = "1.12"
 reqwest = { version = "0.13", features = ["json"] }
 rstest = { version = "0.29", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 testcontainers = { version = "0.29", default-features = false, features = ["aws-lc-rs", "http_wait"] }
 
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
-
-cast_possible_truncation = "allow"
-cast_precision_loss = "allow"
-cast_sign_loss = "allow"
-cast_possible_wrap = "allow"
-missing_errors_doc = "allow"
-similar_names = "allow"
-unnecessary_wraps = "allow"
-
-[lints.rust]
-unsafe_code = "warn"
+[lints]
+workspace = true
 
 [profile.release]
 debug = 1

@@ -2,7 +2,18 @@
 changelog_update = true
 git_release_enable = true
 git_tag_enable = true
-git_tag_name = "{{ version }}"
-git_release_name = "{{ version }}"
 semver_check = false
 publish_no_verify = true
+
+[[package]]
+name = "cachey"
+git_tag_name = "{{ version }}"
+git_release_name = "{{ version }}"
+
+[[package]]
+name = "cachey-proto"
+# Enable once cachey-proto is created on crates.io and Trusted Publishing is configured.
+publish = false
+git_release_latest = false
+git_tag_name = "cachey-proto-v{{ version }}"
+git_release_name = "cachey-proto v{{ version }}"
