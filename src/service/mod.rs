@@ -1138,7 +1138,7 @@ mod tests {
         cache::{CacheConfig, CacheKey, CacheTier, CacheValue},
         object_store::{
             Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, PrepareRequest,
-            ReadRequest,
+            ReadRequest, ReplicaLimits,
         },
         types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaList, ReplicaName},
     };
@@ -2336,6 +2336,15 @@ mod tests {
                 RegisteredBackend::new("native", TestBackend::default())
                     .with_hedge_budget_percent(101),
                 "hedge budget must be between 0 and 100 percent",
+            ),
+            (
+                RegisteredBackend::new("native", TestBackend::default()).with_replica_limits(
+                    ReplicaLimits {
+                        max_inflight_requests: Some(0),
+                        ..ReplicaLimits::default()
+                    },
+                ),
+                "max_inflight_requests",
             ),
         ] {
             let error = service_with_backends(ByteSize::mib(16), vec![backend])
@@ -3756,5 +3765,65 @@ mod tests {
             .unwrap();
         assert_eq!(out.piece.data, payload);
         assert_eq!(*backend.seen_prepared.lock(), vec![direct_req]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn service_wires_registered_backend_replica_limits() {
+        let mk_backend = |delays: &[(&'static str, u64)]| {
+            let calls = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+            let backend = DelayedServiceBackend {
+                delays: delays
+                    .iter()
+                    .map(|&(k, ms)| (k, Some(Duration::from_millis(ms))))
+                    .collect(),
+                calls: Arc::clone(&calls),
+                observe_deadline: false,
+            };
+            (backend, calls)
+        };
+        let (capped, capped_calls) = mk_backend(&[("z0", 20), ("z1", 20)]);
+        let (uncapped, uncapped_calls) = mk_backend(&[("z0", 20)]);
+        let service = service_with_backends(
+            ByteSize::mib(16),
+            vec![
+                RegisteredBackend::new("capped", capped)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits {
+                        max_inflight_requests: Some(1),
+                        ..ReplicaLimits::default()
+                    }),
+                RegisteredBackend::new("uncapped", uncapped)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits::default()),
+            ],
+        )
+        .unwrap();
+        let fetch = |backend, key, replicas: &[&str]| {
+            service
+                .clone()
+                .get(
+                    exact_fetch_request(Some(backend), "k", key, replicas),
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+        };
+
+        let (a, b) = tokio::join!(
+            fetch("capped", "o1", &["z0", "z1"]),
+            fetch("capped", "o2", &["z0", "z1"]),
+        );
+        assert_ne!(a.unwrap()[0].replica, b.unwrap()[0].replica);
+        assert_eq!(
+            *capped_calls.lock(),
+            std::collections::HashMap::from([("z0".to_owned(), 1), ("z1".to_owned(), 1)])
+        );
+
+        let start = tokio::time::Instant::now();
+        let (u1, u2) = tokio::join!(
+            fetch("uncapped", "u1", &["z0"]),
+            fetch("uncapped", "u2", &["z0"])
+        );
+        assert!(u1.is_ok() && u2.is_ok() && start.elapsed() == Duration::from_millis(20));
+        assert_eq!(uncapped_calls.lock().get("z0").copied(), Some(2));
     }
 }

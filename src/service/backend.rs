@@ -10,7 +10,7 @@ use crate::{
     cache::CacheTier,
     object_store::{
         Backend, DownloadError, DownloadPolicyOverrides, ObjectPiece, PrepareRequest, PreparedRead,
-        ReadAttempt, resolve_replicas,
+        ReadAttempt, ReplicaLimits, resolve_replicas,
     },
     types::Priority,
 };
@@ -94,6 +94,17 @@ impl RegisteredBackend {
     #[must_use]
     pub fn with_hedge_budget_percent(mut self, percent: u8) -> Self {
         self.download_policy.hedge_budget_percent = Some(percent);
+        self
+    }
+
+    /// Set optional per-replica concurrency and byte admission limits for this backend.
+    ///
+    /// Copies wait for per-replica capacity before replica deadlines, latency observation, and
+    /// hedging start. When a replica is at capacity, Cachey steers new copies to healthy feasible
+    /// peers with headroom.
+    #[must_use]
+    pub fn with_replica_limits(mut self, limits: ReplicaLimits) -> Self {
+        self.download_policy.replica_limits = Some(limits);
         self
     }
 

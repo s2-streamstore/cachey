@@ -80,12 +80,13 @@ Direct callers of `Downloader::download` (for `Backend<Request = ()>`) or `Downl
 
 Each registered client tracks replica health, latency estimates and metrics across all kinds that use it. All registrations and downloader clones in a service share admission limits, throughput accounting and the [hedge and retry budgets](replica-reads.md#attempt-budgets).
 
-To tighten timeouts, change hedging, keep entries RAM-only, or assign high admission priority for a specific client without affecting `s3` or other clients, configure `RegisteredBackend` before starting the service:
+To tighten timeouts, change hedging, cap per-replica concurrency/bytes, keep entries RAM-only, or assign high admission priority for a specific client without affecting `s3` or other clients, configure `RegisteredBackend` before starting the service:
 
 ```rust
 use std::time::Duration;
 
 use cachey::{
+    object_store::ReplicaLimits,
     server,
     service::{CacheTier, Priority, RegisteredBackend},
 };
@@ -95,11 +96,18 @@ async fn serve(local: impl cachey::object_store::Backend) -> eyre::Result<()> {
     let low_latency = RegisteredBackend::new("local", local)
         .with_replica_timeout(Duration::from_millis(250))
         .with_download_timeout(Duration::from_secs(2))
+        .with_replica_limits(ReplicaLimits {
+            max_inflight_requests: Some(64),
+            max_inflight_bytes: Some(128 * 1024 * 1024),
+            per_request_overhead_bytes: 1024 * 1024,
+        })
         .with_cache_tier(CacheTier::MemoryOnly)
         .with_priority(Priority::High);
     server::run([low_latency]).await
 }
 ```
+
+- `with_replica_limits(ReplicaLimits)` caps active copies and reserved bytes (expected body bytes plus `per_request_overhead_bytes`) per replica independently of the shared global `DownloadLimits`. Queueing runs before replica deadlines, latency observation, and hedging start, and saturated replicas steer bursts to healthy feasible peers with headroom. Note: paged reads omitting `C0-Object-Size` are admitted at `PAGE_SIZE` (16 MiB), so backends setting `max_inflight_bytes < PAGE_SIZE + per_request_overhead_bytes` must require a bounded `C0-Object-Size` in `prepare_request`.
 
 - `with_cache_tier(CacheTier::MemoryOnly)` keeps reads in memory only: misses skip disk and evicted entries are dropped. Set this for low-latency or short-lived backends such as S3 Express.
 - `with_priority(Priority::High)` gives the client an isolated memory partition (`--high-priority-memory-percent`, default `60%` when both priorities are registered) and reserved download/response headroom (`--high-priority-reserve-percent`, default `25%`), allowing `High` to burst into idle normal admission capacity and wake ahead of normal waiters.

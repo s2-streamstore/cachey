@@ -1,13 +1,14 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
+use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::{
     sync::oneshot,
     time::{Instant, timeout_at},
 };
 
-use super::{DownloadError, DownloadLimits};
-use crate::types::Priority;
+use super::{DownloadError, DownloadLimits, ReplicaLimits};
+use crate::types::{Priority, ReplicaName};
 
 const INTERVAL_ALPHA: f64 = 0.1;
 /// A queue younger than this is absorbing a burst rather than standing.
@@ -76,13 +77,122 @@ impl Queue {
     }
 }
 
+/// FIFO waiter queue paired with departure-interval wait prediction.
+#[derive(Debug, Default)]
+struct WaiterQueue {
+    next_waiter_id: u64,
+    waiters: VecDeque<WaiterEntry>,
+    queue: Queue,
+}
+
+impl WaiterQueue {
+    fn is_empty(&self) -> bool {
+        self.waiters.is_empty()
+    }
+
+    fn waiting(&self) -> u32 {
+        self.queue.waiting
+    }
+
+    fn front(&self) -> Option<&WaiterEntry> {
+        self.waiters.front()
+    }
+
+    fn pop_front(&mut self, now: Instant) -> Option<WaiterEntry> {
+        let waiter = self.waiters.pop_front()?;
+        self.queue.depart(now);
+        Some(waiter)
+    }
+
+    fn enqueue(
+        &mut self,
+        bytes: u64,
+        now: Instant,
+        track_burst: bool,
+    ) -> (u64, oneshot::Receiver<()>) {
+        if track_burst {
+            self.queue.formed_at.get_or_insert(now);
+        }
+        self.queue.waiting += 1;
+        let id = self.next_waiter_id;
+        self.next_waiter_id += 1;
+        let (tx, rx) = oneshot::channel();
+        self.waiters.push_back(WaiterEntry { id, bytes, tx });
+        (id, rx)
+    }
+
+    fn remove(&mut self, id: u64, now: Instant) -> bool {
+        if let Some(position) = self.waiters.iter().position(|entry| entry.id == id) {
+            self.waiters.remove(position);
+            self.queue.depart(now);
+            return true;
+        }
+        false
+    }
+}
+
+/// Cancel-safe wait guard: if dropped after capacity was granted via `oneshot`, immediately
+/// releases that capacity; otherwise removes the waiter and wakes any unblocked waiters behind it.
+struct WaitGuard<'a> {
+    admission: &'a DownloadAdmission,
+    priority: Priority,
+    id: u64,
+    bytes: u64,
+    rx: oneshot::Receiver<()>,
+    active: bool,
+}
+
+impl<'a> WaitGuard<'a> {
+    fn new(
+        admission: &'a DownloadAdmission,
+        priority: Priority,
+        id: u64,
+        bytes: u64,
+        rx: oneshot::Receiver<()>,
+    ) -> Self {
+        Self {
+            admission,
+            priority,
+            id,
+            bytes,
+            rx,
+            active: true,
+        }
+    }
+
+    async fn wait(mut self, latest_start: Instant) -> Result<(), DownloadError> {
+        timeout_at(latest_start, &mut self.rx)
+            .await
+            .map_err(|_| DownloadError::AdmissionTimeout)?
+            .map_err(|_| DownloadError::AdmissionTimeout)?;
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.rx.close();
+        if self.rx.try_recv().is_ok() {
+            self.admission.release(self.priority, self.bytes);
+        } else {
+            let mut state = self.admission.state.lock();
+            let now = Instant::now();
+            if state.queues[self.priority.index()].remove(self.id, now) && state.has_waiters() {
+                state.grant_waiters(self.admission.caps, now);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct BudgetState {
     reserved_bytes: [u64; Priority::COUNT],
     reserved_requests: [u32; Priority::COUNT],
-    next_waiter_id: u64,
-    waiters: [VecDeque<WaiterEntry>; Priority::COUNT],
-    queues: [Queue; Priority::COUNT],
+    queues: [WaiterQueue; Priority::COUNT],
 }
 
 impl BudgetState {
@@ -120,17 +230,23 @@ impl BudgetState {
     }
 
     fn has_waiters(&self) -> bool {
-        !self.waiters[Priority::High.index()].is_empty()
-            || !self.waiters[Priority::Normal.index()].is_empty()
+        !self.queues[Priority::High.index()].is_empty()
+            || !self.queues[Priority::Normal.index()].is_empty()
+    }
+
+    fn has_waiters_ahead(&self, priority: Priority) -> bool {
+        !self.queues[Priority::High.index()].is_empty()
+            || (priority == Priority::Normal && !self.queues[Priority::Normal.index()].is_empty())
+    }
+
+    fn has_headroom(&self, priority: Priority, bytes: u64, caps: DownloadCaps) -> bool {
+        !self.has_waiters_ahead(priority)
+            && self.free_requests(priority, caps) > 0
+            && bytes <= self.free_bytes(priority, caps)
     }
 
     fn try_reserve(&mut self, priority: Priority, bytes: u64, caps: DownloadCaps) -> bool {
-        if !self.waiters[Priority::High.index()].is_empty()
-            || (priority == Priority::Normal && !self.waiters[Priority::Normal.index()].is_empty())
-        {
-            return false;
-        }
-        if self.free_requests(priority, caps) == 0 || bytes > self.free_bytes(priority, caps) {
+        if !self.has_headroom(priority, bytes, caps) {
             return false;
         }
         let idx = priority.index();
@@ -145,67 +261,27 @@ impl BudgetState {
         self.reserved_requests[idx] -= 1;
     }
 
-    fn remove_waiter(&mut self, priority: Priority, id: u64) -> bool {
-        let waiters = &mut self.waiters[priority.index()];
-        if let Some(position) = waiters.iter().position(|entry| entry.id == id) {
-            waiters.remove(position);
-            return true;
-        }
-        false
-    }
-
     /// Directly hands freed capacity to waiters in strict FIFO order per priority (`High` ahead of
     /// `Normal`), so smaller arrivals and `try_acquire` callers cannot starve a large head waiter.
     fn grant_waiters(&mut self, caps: DownloadCaps, now: Instant) {
         for priority in [Priority::High, Priority::Normal] {
-            if priority == Priority::Normal && !self.waiters[Priority::High.index()].is_empty() {
+            if priority == Priority::Normal && !self.queues[Priority::High.index()].is_empty() {
                 break;
             }
             let idx = priority.index();
-            while let Some(front) = self.waiters[idx].front() {
+            while let Some(front) = self.queues[idx].front() {
                 if self.free_requests(priority, caps) == 0
                     || front.bytes > self.free_bytes(priority, caps)
                 {
                     break;
                 }
-                let Some(waiter) = self.waiters[idx].pop_front() else {
+                let Some(waiter) = self.queues[idx].pop_front(now) else {
                     break;
                 };
-                self.queues[idx].depart(now);
                 if waiter.tx.send(()).is_ok() {
                     self.reserved_bytes[idx] += waiter.bytes;
                     self.reserved_requests[idx] += 1;
                 }
-            }
-        }
-    }
-}
-
-struct DownloadWaitGuard<'a> {
-    id: u64,
-    priority: Priority,
-    bytes: u64,
-    rx: oneshot::Receiver<()>,
-    admission: &'a DownloadAdmission,
-    active: bool,
-}
-
-impl Drop for DownloadWaitGuard<'_> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.rx.close();
-        if self.rx.try_recv().is_ok() {
-            self.admission.release(self.priority, self.bytes);
-            return;
-        }
-        let mut state = self.admission.state.lock();
-        if state.remove_waiter(self.priority, self.id) {
-            let now = Instant::now();
-            state.queues[self.priority.index()].depart(now);
-            if state.has_waiters() {
-                state.grant_waiters(self.admission.caps, now);
             }
         }
     }
@@ -230,15 +306,19 @@ pub(super) struct DownloadAdmission {
 }
 
 impl DownloadAdmission {
-    pub(super) fn new(limits: DownloadLimits) -> Arc<Self> {
+    fn from_caps(caps: DownloadCaps) -> Arc<Self> {
         Arc::new(Self {
-            caps: DownloadCaps {
-                max_bytes: limits.max_inflight_bytes,
-                normal_max_bytes: limits.normal_max_bytes(),
-                max_requests: limits.max_inflight_requests,
-                normal_max_requests: limits.normal_max_requests(),
-            },
+            caps,
             state: Mutex::new(BudgetState::default()),
+        })
+    }
+
+    pub(super) fn new(limits: DownloadLimits) -> Arc<Self> {
+        Self::from_caps(DownloadCaps {
+            max_bytes: limits.max_inflight_bytes,
+            normal_max_bytes: limits.normal_max_bytes(),
+            max_requests: limits.max_inflight_requests,
+            normal_max_requests: limits.normal_max_requests(),
         })
     }
 
@@ -251,6 +331,15 @@ impl DownloadAdmission {
                 self.caps.limit_bytes(priority),
             )
         })
+    }
+
+    pub(super) fn headroom(&self, priority: Priority, bytes: u64) -> ReplicaHeadroom {
+        let state = self.state.lock();
+        ReplicaHeadroom {
+            has_headroom: bytes <= self.caps.limit_bytes(priority)
+                && state.has_headroom(priority, bytes, self.caps),
+            waiting: state.queues[priority.index()].waiting(),
+        }
     }
 
     #[cfg(test)]
@@ -274,18 +363,7 @@ impl DownloadAdmission {
         }
     }
 
-    /// Free capacity admits a copy at once. Otherwise it queues while it can still start by
-    /// `latest_start`: copies joining a queue that is absorbing a burst wait for as long as
-    /// that allows, since capacity will reach them, while in a standing queue, waiting
-    /// longer than a copy is `expected` to take only delays it. A copy that would not be
-    /// admitted in time fails at once.
-    pub(super) async fn acquire(
-        self: &Arc<Self>,
-        priority: Priority,
-        bytes: u64,
-        latest_start: Instant,
-        expected: Duration,
-    ) -> Result<DownloadPermit, DownloadError> {
+    pub(super) fn check_fits(&self, priority: Priority, bytes: u64) -> Result<(), DownloadError> {
         let limit_bytes = self.caps.limit_bytes(priority);
         if bytes > limit_bytes {
             return Err(DownloadError::AdmissionExhausted {
@@ -293,6 +371,22 @@ impl DownloadAdmission {
                 limit_bytes,
             });
         }
+        Ok(())
+    }
+
+    /// Free capacity admits a copy at once. Otherwise it queues while it can still start by
+    /// `latest_start`. When `expected` is `Some`, a standing queue (older than `BURST_WINDOW`)
+    /// caps waits to `expected.max(MIN_WAIT)` so copies are not delayed behind sustained global
+    /// overload; when `expected` is `None` (per-replica admission), copies absorb bursts up to
+    /// `latest_start`. A copy whose predicted wait already reaches `latest_start` fails at once.
+    pub(super) async fn acquire(
+        self: &Arc<Self>,
+        priority: Priority,
+        bytes: u64,
+        latest_start: Instant,
+        expected: Option<Duration>,
+    ) -> Result<DownloadPermit, DownloadError> {
+        self.check_fits(priority, bytes)?;
         let (waiter_id, rx, latest_start) = {
             let mut state = self.state.lock();
             if state.try_reserve(priority, bytes, self.caps) {
@@ -300,44 +394,31 @@ impl DownloadAdmission {
             }
             let idx = priority.index();
             let now = Instant::now();
-            let queue = &mut state.queues[idx];
-            let standing = queue
-                .formed_at
-                .is_some_and(|formed_at| now.saturating_duration_since(formed_at) >= BURST_WINDOW);
-            let latest_start = match now.checked_add(expected.max(MIN_WAIT)) {
-                Some(patience) if standing => latest_start.min(patience),
-                _ => latest_start,
+            let waiters = &mut state.queues[idx];
+            let latest_start = if let Some(expected) = expected {
+                let standing = waiters.queue.formed_at.is_some_and(|formed_at| {
+                    now.saturating_duration_since(formed_at) >= BURST_WINDOW
+                });
+                match now.checked_add(expected.max(MIN_WAIT)) {
+                    Some(patience) if standing => latest_start.min(patience),
+                    _ => latest_start,
+                }
+            } else {
+                latest_start
             };
             if now
-                .checked_add(queue.predicted_wait(now))
+                .checked_add(waiters.queue.predicted_wait(now))
                 .is_none_or(|eta| eta >= latest_start)
             {
                 return Err(DownloadError::AdmissionTimeout);
             }
-            queue.formed_at.get_or_insert(now);
-            queue.waiting += 1;
-            let id = state.next_waiter_id;
-            state.next_waiter_id += 1;
-            let (tx, rx) = oneshot::channel();
-            state.waiters[idx].push_back(WaiterEntry { id, bytes, tx });
+            let (id, rx) = waiters.enqueue(bytes, now, expected.is_some());
             (id, rx, latest_start)
         };
 
-        let mut guard = DownloadWaitGuard {
-            id: waiter_id,
-            priority,
-            bytes,
-            rx,
-            admission: self,
-            active: true,
-        };
-
-        timeout_at(latest_start, &mut guard.rx)
-            .await
-            .map_err(|_| DownloadError::AdmissionTimeout)?
-            .map_err(|_| DownloadError::AdmissionTimeout)?;
-
-        guard.active = false;
+        WaitGuard::new(self, priority, waiter_id, bytes, rx)
+            .wait(latest_start)
+            .await?;
         Ok(self.new_permit(priority, bytes))
     }
 
@@ -358,20 +439,183 @@ impl DownloadAdmission {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReplicaHeadroom {
+    pub has_headroom: bool,
+    pub waiting: u32,
+}
+
+impl Default for ReplicaHeadroom {
+    fn default() -> Self {
+        Self {
+            has_headroom: true,
+            waiting: 0,
+        }
+    }
+}
+
+/// Per-replica concurrency and byte admission for a single registered backend.
+#[derive(Debug)]
+pub(super) struct ReplicaAdmission {
+    limits: ReplicaLimits,
+    caps: DownloadCaps,
+    by_replica: DashMap<ReplicaName, Arc<DownloadAdmission>>,
+}
+
+impl ReplicaAdmission {
+    pub(super) fn new(limits: ReplicaLimits) -> Arc<Self> {
+        debug_assert!(limits.is_enabled());
+        let max_bytes = limits.max_inflight_bytes.unwrap_or(u64::MAX);
+        let max_requests = limits.max_inflight_requests.unwrap_or(u32::MAX);
+        Arc::new(Self {
+            limits,
+            caps: DownloadCaps {
+                max_bytes,
+                normal_max_bytes: max_bytes,
+                max_requests,
+                normal_max_requests: max_requests,
+            },
+            by_replica: DashMap::new(),
+        })
+    }
+
+    fn budget(&self, replica: &ReplicaName) -> Arc<DownloadAdmission> {
+        if let Some(budget) = self.by_replica.get(replica) {
+            return Arc::clone(&budget);
+        }
+        Arc::clone(
+            &self
+                .by_replica
+                .entry(replica.clone())
+                .or_insert_with(|| DownloadAdmission::from_caps(self.caps)),
+        )
+    }
+
+    fn charge(&self, body_bytes: u64) -> u64 {
+        if self.limits.max_inflight_bytes.is_some() {
+            self.limits.charge_bytes(body_bytes)
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn check_fits(&self, body_bytes: u64) -> Result<(), DownloadError> {
+        let requested_bytes = self.charge(body_bytes);
+        if requested_bytes > self.caps.max_bytes {
+            return Err(DownloadError::AdmissionExhausted {
+                requested_bytes,
+                limit_bytes: self.caps.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn headroom(&self, replica: &ReplicaName, body_bytes: u64) -> ReplicaHeadroom {
+        let charge = self.charge(body_bytes);
+        if charge > self.caps.max_bytes {
+            return ReplicaHeadroom {
+                has_headroom: false,
+                waiting: 0,
+            };
+        }
+        self.by_replica
+            .get(replica)
+            .map_or_else(ReplicaHeadroom::default, |budget| {
+                budget.headroom(Priority::High, charge)
+            })
+    }
+
+    pub(super) fn try_acquire(
+        &self,
+        replica: &ReplicaName,
+        body_bytes: u64,
+    ) -> Option<DownloadPermit> {
+        let charge = self.charge(body_bytes);
+        if charge > self.caps.max_bytes {
+            return None;
+        }
+        if let Some(budget) = self.by_replica.get(replica) {
+            return budget.try_acquire(Priority::High, charge);
+        }
+        self.budget(replica).try_acquire(Priority::High, charge)
+    }
+
+    pub(super) async fn acquire(
+        &self,
+        replica: &ReplicaName,
+        body_bytes: u64,
+        latest_start: Instant,
+    ) -> Result<DownloadPermit, DownloadError> {
+        let charge = self.charge(body_bytes);
+        if charge > self.caps.max_bytes {
+            return Err(DownloadError::AdmissionExhausted {
+                requested_bytes: charge,
+                limit_bytes: self.caps.max_bytes,
+            });
+        }
+        self.budget(replica)
+            .acquire(Priority::High, charge, latest_start, None)
+            .await
+    }
+}
+
+/// Combined admission permits held for the lifetime of an active backend copy.
+pub(super) struct CopyPermit {
+    _global: DownloadPermit,
+    replica: Option<DownloadPermit>,
+}
+
+impl CopyPermit {
+    pub(super) fn new(global: DownloadPermit, replica: Option<DownloadPermit>) -> Self {
+        Self {
+            _global: global,
+            replica,
+        }
+    }
+
+    pub(super) fn swap_replica(&mut self, replica: Option<DownloadPermit>) {
+        self.replica = replica;
+    }
+}
+
+pub(super) enum TryAcquireCopy {
+    Acquired(CopyPermit),
+    ReplicaFull,
+    GlobalFull,
+}
+
+impl TryAcquireCopy {
+    pub(super) fn into_permit(self) -> Option<CopyPermit> {
+        match self {
+            Self::Acquired(permit) => Some(permit),
+            Self::ReplicaFull | Self::GlobalFull => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum AcquireError {
+    /// Per-replica admission timed out; caller may fall back to an untried replica.
+    ReplicaTimeout,
+    /// Global admission timed out or the request exceeds an admission byte limit.
+    Download(DownloadError),
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use rstest::rstest;
     use tokio::time::{Instant, sleep};
 
-    use super::{BURST_WINDOW, DownloadAdmission, MIN_WAIT};
+    use super::{BURST_WINDOW, DownloadAdmission, MIN_WAIT, ReplicaAdmission};
     use crate::{
-        object_store::{DownloadError, DownloadLimits},
-        types::Priority,
+        object_store::{DownloadError, DownloadLimits, ReplicaLimits},
+        types::{Priority, ReplicaName},
     };
 
     /// An expected latency too long to limit any wait.
-    const UNHURRIED: Duration = Duration::from_secs(60);
+    const UNHURRIED: Option<Duration> = Some(Duration::from_secs(60));
 
     /// Copies hold the only slot for 100 ms, so queued copies depart 100 ms apart.
     #[tokio::test(start_paused = true)]
@@ -444,7 +688,7 @@ mod tests {
         });
         let held = admission.try_acquire(Priority::Normal, 4).unwrap();
         let late = Instant::now() + Duration::from_secs(1);
-        let expected = Duration::from_millis(10);
+        let expected = Some(Duration::from_millis(10));
         let burst = |joins_after| async move {
             sleep(joins_after).await;
             admission
@@ -605,7 +849,7 @@ mod tests {
             Priority::High,
             25,
             Instant::now() + Duration::from_millis(250),
-            Duration::from_millis(10),
+            Some(Duration::from_millis(10)),
         ));
         assert!(futures::poll!(high_waiter.as_mut()).is_pending());
         sleep(MIN_WAIT + Duration::from_millis(50)).await;
@@ -707,5 +951,111 @@ mod tests {
             (60, 25)
         );
         drop((p_high, p_normal));
+    }
+
+    #[rstest]
+    #[case::zero_requests(Some(0), None, 0, false)]
+    #[case::zero_bytes(None, Some(0), 0, false)]
+    #[case::max_bytes(None, Some(u64::MAX), 0, false)]
+    #[case::overhead_equals_cap(None, Some(64), 64, false)]
+    #[case::overhead_without_byte_cap(Some(4), None, 16, false)]
+    #[case::disabled(None, None, 0, true)]
+    #[case::requests_only(Some(4), None, 0, true)]
+    #[case::bytes_with_overhead(None, Some(128), 64, true)]
+    #[case::both_caps(Some(4), Some(128), 64, true)]
+    fn replica_limits_validation(
+        #[case] max_inflight_requests: Option<u32>,
+        #[case] max_inflight_bytes: Option<u64>,
+        #[case] per_request_overhead_bytes: u64,
+        #[case] expected_ok: bool,
+    ) {
+        let limits = ReplicaLimits {
+            max_inflight_requests,
+            max_inflight_bytes,
+            per_request_overhead_bytes,
+        };
+        assert_eq!(limits.validate().is_ok(), expected_ok, "{limits:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_admission_enforces_slots_bytes_overhead_fifo_and_sustained_bursts() {
+        let admission = ReplicaAdmission::new(ReplicaLimits {
+            max_inflight_requests: Some(2),
+            max_inflight_bytes: Some(100),
+            per_request_overhead_bytes: 20,
+        });
+        let r0 = ReplicaName::new("r0").unwrap();
+        let r1 = ReplicaName::new("r1").unwrap();
+
+        // 81 + 20 = 101 > 100 -> AdmissionExhausted immediately.
+        assert!(matches!(
+            admission.check_fits(81),
+            Err(DownloadError::AdmissionExhausted {
+                requested_bytes: 101,
+                limit_bytes: 100
+            })
+        ));
+        assert!(admission.try_acquire(&r0, 81).is_none());
+
+        // r0 reserves 40 + 20 = 60 bytes (40 remaining); r1 remains completely independent.
+        let p0 = admission.try_acquire(&r0, 40).unwrap();
+        assert!(admission.headroom(&r1, 40).has_headroom);
+        assert!(admission.headroom(&r0, 20).has_headroom);
+        assert!(!admission.headroom(&r0, 21).has_headroom);
+
+        // Large waiter (50 + 20 = 70) blocks and prevents smaller arrivals (10 + 20 = 30) from
+        // cutting in line; cancelling the large waiter immediately wakes the small waiter.
+        let late = Instant::now() + Duration::from_secs(2);
+        let mut large = Box::pin(admission.acquire(&r0, 50, late));
+        assert!(futures::poll!(large.as_mut()).is_pending());
+        assert!(!admission.headroom(&r0, 10).has_headroom);
+        assert_eq!(admission.headroom(&r0, 10).waiting, 1);
+        assert!(admission.try_acquire(&r0, 10).is_none());
+        let mut small = Box::pin(admission.acquire(&r0, 10, late));
+        assert!(futures::poll!(small.as_mut()).is_pending());
+
+        drop(large);
+        let p_small = small.await.expect("small wakes after head waiter drops");
+        drop((p0, p_small));
+
+        // Sustained bursts beyond BURST_WINDOW (100 ms) still queue up to `latest_start` rather
+        // than truncating at MIN_WAIT.
+        let hold_a = admission.try_acquire(&r0, 10).unwrap();
+        let hold_b = admission.try_acquire(&r0, 10).unwrap();
+        let mut waiter =
+            Box::pin(admission.acquire(&r0, 10, Instant::now() + Duration::from_millis(400)));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        sleep(Duration::from_millis(250)).await;
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(hold_a);
+        let granted = waiter
+            .await
+            .expect("sustained burst waiter succeeds within latest_start");
+        drop((hold_b, granted));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_granted_replica_waiter_transfers_capacity_to_next_waiter() {
+        let admission = ReplicaAdmission::new(ReplicaLimits {
+            max_inflight_requests: Some(1),
+            max_inflight_bytes: Some(16),
+            per_request_overhead_bytes: 0,
+        });
+        let r0 = ReplicaName::new("r0").unwrap();
+        let held = admission.try_acquire(&r0, 8).unwrap();
+        let late = Instant::now() + Duration::from_secs(1);
+        let mut w1 = Box::pin(admission.acquire(&r0, 8, late));
+        let mut w2 = Box::pin(admission.acquire(&r0, 8, late));
+        assert!(futures::poll!(w1.as_mut()).is_pending());
+        assert!(futures::poll!(w2.as_mut()).is_pending());
+
+        // Dropping `held` hands capacity to `w1`; dropping `w1` before polling transfers it to
+        // `w2`.
+        drop(held);
+        assert!(admission.try_acquire(&r0, 8).is_none());
+        drop(w1);
+        let p2 = w2.await.expect("w2 receives transferred replica slot");
+        drop(p2);
+        assert!(admission.headroom(&r0, 8).has_headroom);
     }
 }

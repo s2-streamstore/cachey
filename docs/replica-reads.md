@@ -10,8 +10,9 @@ Cachey compares replicas in this order.
 
 1. **Feasibility** depends on whether the predicted request p99 at the requested size fits within both the remaining download time and `replica_timeout`. Replicas without measurements count as feasible.
 2. **Health** favors healthy replicas. Among deprioritized replicas, the lower `error_rate` wins.
-3. **Routing latency** favors the lowest estimate after a locality adjustment. Cachey multiplies the estimates of all but the first replica by 1.5.
-4. **Client order** breaks ties.
+3. **Per-replica headroom** (when [`ReplicaLimits`](../src/object_store/config.rs) is configured on the backend) favors replicas with immediate local admission headroom, breaking ties among saturated replicas by shorter local queue depth.
+4. **Routing latency** favors the lowest estimate after a locality adjustment. Cachey multiplies the estimates of all but the first replica by 1.5.
+5. **Client order** breaks ties.
 
 All supplied replicas remain eligible for fallback.
 
@@ -108,7 +109,7 @@ Hedges and retries use separate budgets shared across all registered clients and
 | `--high-priority-reserve-percent` | 25% reserved for `Priority::High` backends when both priority classes are registered |
 | `--hedge-budget-percent` | 5% |
 
-Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
+Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_replica_limits`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
 
 ### Capacity reservations
 
@@ -125,7 +126,7 @@ Active HTTP `GET` responses separately reserve body bytes under `--max-response-
   - A queue younger than **100 ms** is treated as absorbing a burst and waits up to that deadline.
   - Once a queue has stood for **100 ms** or longer, waiting only adds latency without improving throughput, so newly arriving copies wait at most `max(min(timeout_allowance, replica_timeout), 100 ms)`.
   - A copy fails immediately with `AdmissionTimeout` if its predicted wait—the moving average departure interval since the queue last emptied, multiplied by `(waiting + 1)` minus time since the last departure—reaches its latest start time.
-- **Admission failures** end the attempt because all replicas share the same queue. If an untried fallback during widespread overload cannot get immediate admission, Cachey records `AdmissionTimeout` on that replica so an earlier `404` from another replica cannot produce a false miss.
+- **Admission failures** on the shared global queue end the attempt because all replicas share the same queue. When per-replica admission (`ReplicaLimits`) is configured, global and per-replica capacity are acquired without holding either while queued on the other (so waiting on a busy replica holds no global memory and waiting on global capacity holds no replica slot, preserving global standing-queue shedding). Per-replica queues serve in strict FIFO order up to `latest_start` without the 100 ms standing-queue truncation, and a per-replica `AdmissionTimeout` allows fallback to untried replicas with neutral health impact. If an untried fallback during widespread overload cannot get immediate admission, Cachey records `AdmissionTimeout` on that replica so an earlier `404` from another replica cannot produce a false miss.
 
 ## Errors
 
