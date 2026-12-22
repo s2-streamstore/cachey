@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/s2-streamstore/cachey/compare/0.18.0...0.19.0) - 2026-12-22
+
+### Added
+
+- [**breaking**] add extensible whole-object C0-Checksum validation and forward object size to ReadRequest ([#264](https://github.com/s2-streamstore/cachey/pull/264))
+
 ## [0.18.0](https://github.com/s2-streamstore/cachey/compare/0.17.0...0.18.0) - 2026-12-21
 
 ### Added
