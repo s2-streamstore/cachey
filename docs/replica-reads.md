@@ -130,7 +130,7 @@ Active HTTP `GET` responses separately reserve body bytes under `--max-response-
 ## Errors
 
 - **S3 error classification** uses HTTP status and service error codes. HTTP `429`/`503` or `SlowDown`, `ServiceUnavailable`, and throttling codes signal overload (marking the replica overloaded for 1 second). Bare `404` or `416` responses without a more specific error code (for example, empty or non-XML bodies from S3-compatible stores or proxies) are treated as missing objects or unsatisfied ranges.
-- **HTTP responses** use `503` for admission failures and overload, `504` for timeouts, and `409` for conflicting object metadata detected before streaming starts.
+- **HTTP responses** use `503` for admission failures and overload, `504` for timeouts, and `409` for conflicting object metadata or checksum mismatches detected before streaming starts.
 - **Precedence:** backend errors take precedence over timeouts, admission failures, and missing objects. Once response streaming to the client has started, errors terminate the body.
 - **Ranges:** empty or reversed ranges are rejected before contacting any backend. Unsatisfied ranges (`416`) permit fallback across replicas; if all replicas fail and `RangeNotSatisfied` is the final error, it reports the largest object size seen across responses.
 

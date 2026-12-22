@@ -1,7 +1,6 @@
 use std::{
     collections::VecDeque,
     future::poll_fn,
-    ops::Range,
     pin::Pin,
     sync::{
         OnceLock,
@@ -17,18 +16,16 @@ use tokio::{
 };
 
 use super::{
-    DownloadError, DownloadOutput, DownloadScheduler, Hedge, HedgePhase, HedgeTimer, ObjectPiece,
-    PreparedRead, ReadAttempt, ReplicaDeadline, ReplicaOperation, RequestTimeline,
+    DownloadError, DownloadOutput, DownloadRequest, DownloadScheduler, Hedge, HedgePhase,
+    HedgeTimer, ObjectPiece, PreparedRead, ReadAttempt, ReplicaDeadline, ReplicaOperation,
+    RequestTimeline,
 };
 #[cfg(test)]
 use crate::object_store::simulation::{self, AttemptKind};
-use crate::{
-    object_store::{
-        admission::DownloadPermit,
-        budget::{HedgePermit, RetryPermit},
-        stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
-    },
-    types::{ObjectKey, ReplicaList},
+use crate::object_store::{
+    admission::DownloadPermit,
+    budget::{HedgePermit, RetryPermit},
+    stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
 };
 
 const MAX_CONCURRENT_COPIES: usize = 3;
@@ -165,9 +162,7 @@ impl Drop for InFlightCopy<'_> {
 
 struct ReplicaRequest<'a> {
     scheduler: &'a DownloadScheduler,
-    replicas: &'a ReplicaList,
-    object: &'a ObjectKey,
-    range: &'a Range<u64>,
+    download: DownloadRequest<'a>,
     bytes: u64,
     read: &'a dyn PreparedRead,
     download_deadline: Instant,
@@ -205,7 +200,7 @@ impl ReplicaRequest<'_> {
     fn unmeasured(&self) -> Duration {
         let policy = self.scheduler.policy;
         policy
-            .replica_share(self.replicas.len())
+            .replica_share(self.download.replicas.len())
             .min(policy.replica_timeout)
             / 2
     }
@@ -248,7 +243,7 @@ impl ReplicaRequest<'_> {
             None => (None, None),
         };
         let is_hedge = matches!(credit, Some(AttemptCredit::Hedge(..)));
-        let replica = &self.replicas[index];
+        let replica = &self.download.replicas[index];
         let result = ReplicaOperation {
             scheduler: self.scheduler,
             replica,
@@ -281,16 +276,24 @@ impl ReplicaRequest<'_> {
                 ReadAttempt {
                     index,
                     replica_name: replica,
-                    object: self.object,
-                    range: self.range,
+                    object: self.download.object,
+                    range: self.download.range,
+                    object_size: self.download.object_size,
+                    checksum: self.download.checksum,
                     deadline,
                     is_hedge,
                     timeline,
                 },
             );
             #[cfg(test)]
-            let fetch =
-                simulation::record_copy(self.object, replica, self.bytes, kind, overlaps, fetch);
+            let fetch = simulation::record_copy(
+                self.download.object,
+                replica,
+                self.bytes,
+                kind,
+                overlaps,
+                fetch,
+            );
             fetch.await
         })
         .await;
@@ -426,10 +429,11 @@ impl Followups<'_> {
         let early = matches!(trigger, Trigger::Hedge(_));
         let scheduler = self.request.scheduler;
         let shared = &scheduler.shared;
-        let routing =
-            scheduler
-                .stats
-                .snapshot(self.request.replicas, self.request.bytes, scheduler.policy);
+        let routing = scheduler.stats.snapshot(
+            self.request.download.replicas,
+            self.request.bytes,
+            scheduler.policy,
+        );
         let index = self.select_replica(&routing, trigger, idle, now, remaining)?;
         let overloaded = routing.all_overloaded();
         let retrying = !early && self.states.replicas[index].tried;
@@ -454,7 +458,7 @@ impl Followups<'_> {
                 phase,
                 scheduler
                     .attempt_budget
-                    .try_hedge(&self.request.replicas[index])?,
+                    .try_hedge(&self.request.download.replicas[index])?,
             ))
         } else if overloaded || retrying {
             let Some(permit) = scheduler.attempt_budget.try_retry() else {
@@ -492,9 +496,7 @@ impl DownloadScheduler {
     /// waiting.
     pub(super) async fn download_replicas(
         &self,
-        replicas: &ReplicaList,
-        object: &ObjectKey,
-        range: &Range<u64>,
+        download: DownloadRequest<'_>,
         bytes: u64,
         read: &dyn PreparedRead,
     ) -> Result<DownloadOutput, DownloadError> {
@@ -506,7 +508,7 @@ impl DownloadScheduler {
                     "Download timeout exceeds the clock's supported range".to_owned(),
                 )
             })?;
-        let routing = self.stats.snapshot(replicas, bytes, self.policy);
+        let routing = self.stats.snapshot(download.replicas, bytes, self.policy);
         let (primary_copy, backup_admission) = self.prepare_primary(
             bytes,
             deadline.saturating_duration_since(Instant::now()),
@@ -514,16 +516,15 @@ impl DownloadScheduler {
         );
         let primary = primary_copy.index;
         let probing = primary_copy.probe.is_some();
+        let replica_count = download.replicas.len();
         let request = ReplicaRequest {
             scheduler: self,
-            replicas,
-            object,
-            range,
+            download,
             bytes,
             read,
             download_deadline: deadline,
             primary,
-            deadlines: (0..replicas.len())
+            deadlines: (0..replica_count)
                 .map(|_| ReplicaDeadline::new(deadline))
                 .collect(),
             primary_timeline: RequestTimeline::default(),
@@ -535,7 +536,7 @@ impl DownloadScheduler {
         let mut rescues = routing.rescue_schedule(primary, probing);
         let mut followups = Followups {
             request: &request,
-            states: ReplicaStates::new(replicas.len()),
+            states: ReplicaStates::new(replica_count),
             retried: false,
             retry_budget_exhausted: false,
             backup_admission,

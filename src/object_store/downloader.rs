@@ -7,6 +7,7 @@ use tokio::{
     select,
     time::{Instant, sleep_until},
 };
+use tracing::warn;
 
 use crate::{
     object_store::{
@@ -16,8 +17,8 @@ use crate::{
         config::{DownloadLimits, DownloadPolicy, DownloadPolicyOverrides},
         stats::{LatencyModel, Outcome, ProbePermit, ReplicaStats, RequestTimeline},
     },
-    service::{MAX_OBJECT_SIZE, SlidingThroughput},
-    types::{ObjectKey, Priority, ReplicaList, ReplicaName},
+    service::{MAX_OBJECT_SIZE, PAGE_SIZE, SlidingThroughput},
+    types::{Checksum, ObjectKey, Priority, ReplicaList, ReplicaName},
 };
 
 mod replicas;
@@ -66,7 +67,7 @@ pub enum DownloadError {
         timeout: Duration,
     },
     /// An observed conflict ends the read immediately, cancelling all outstanding copies.
-    #[error("Conflicting object metadata")]
+    #[error("Conflicting object metadata or checksum")]
     Conflict,
     #[error("Unknown error: {0}")]
     Unknown(String),
@@ -174,6 +175,10 @@ pub struct ReadRequest<'a, B: Backend + ?Sized> {
     pub replica: &'a B::Replica,
     pub object: &'a ObjectKey,
     pub range: &'a Range<u64>,
+    /// Expected full object size from `C0-Object-Size`, when provided by the caller.
+    pub object_size: Option<u64>,
+    /// Expected whole-object checksum from `C0-Checksum`, when provided.
+    pub checksum: Option<Checksum>,
     pub deadline: Instant,
     pub config: &'a B::Config,
     /// Only an early, latency-triggered hedge. Fallback and rescue copies get normal retries.
@@ -186,6 +191,8 @@ pub(crate) struct ReadAttempt<'a> {
     replica_name: &'a ReplicaName,
     object: &'a ObjectKey,
     range: &'a Range<u64>,
+    object_size: Option<u64>,
+    checksum: Option<Checksum>,
     deadline: Instant,
     is_hedge: bool,
     timeline: &'a RequestTimeline,
@@ -203,6 +210,8 @@ impl<'a> ReadAttempt<'a> {
             replica: &replicas[self.index],
             object: self.object,
             range: self.range,
+            object_size: self.object_size,
+            checksum: self.checksum,
             deadline: self.deadline,
             is_hedge: self.is_hedge,
             config,
@@ -443,7 +452,9 @@ impl<B: Backend> Downloader<B> {
     ///
     /// A known object size sets how much of the range the read is expected to return, by
     /// which it is admitted and timed. The whole range is still requested, so a wrong size
-    /// never shortens the download, but a range starting at or past it fails at once.
+    /// never shortens the download, but a range starting at or past it fails at once. Direct
+    /// calls do not perform whole-object checksum validation; use [`CacheyService`](crate::service::CacheyService)
+    /// when `C0-Checksum` verification is required.
     pub async fn download(
         &self,
         replicas: &ReplicaList,
@@ -458,7 +469,16 @@ impl<B: Backend> Downloader<B> {
             replicas: resolve_replicas(self.backend.as_ref(), replicas)?,
         };
         self.scheduler
-            .download_prepared(replicas, &object, byterange, object_size, &read)
+            .download_prepared(
+                DownloadRequest {
+                    replicas,
+                    object: &object,
+                    range: byterange,
+                    object_size,
+                    checksum: None,
+                },
+                &read,
+            )
             .await
     }
 
@@ -550,6 +570,15 @@ impl DownloadResources {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DownloadRequest<'a> {
+    pub(crate) replicas: &'a ReplicaList,
+    pub(crate) object: &'a ObjectKey,
+    pub(crate) range: &'a Range<u64>,
+    pub(crate) object_size: Option<u64>,
+    pub(crate) checksum: Option<Checksum>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DownloadScheduler {
     shared: Arc<DownloadResources>,
@@ -559,6 +588,39 @@ pub(crate) struct DownloadScheduler {
     stats: ReplicaStats,
 }
 
+pub(super) fn validate_checksum_metadata(
+    replica: &ReplicaName,
+    object: &ObjectKey,
+    range: &Range<u64>,
+    expected_object_size: Option<u64>,
+    actual_object_size: u64,
+) -> Result<(), DownloadError> {
+    if let Some(expected_size) = expected_object_size
+        && actual_object_size != expected_size
+    {
+        warn!(
+            %replica,
+            ?object,
+            expected_size,
+            actual_size = actual_object_size,
+            "object size mismatch on checksummed read"
+        );
+        return Err(DownloadError::Conflict);
+    }
+    if actual_object_size > PAGE_SIZE {
+        return Err(DownloadError::ObjectTooLarge {
+            object_size: actual_object_size,
+            max_object_size: PAGE_SIZE,
+        });
+    }
+    if range.start != 0 || actual_object_size > range.end {
+        return Err(DownloadError::InvalidObjectState(format!(
+            "Whole-object checksum verification requires complete object (range {range:?}, object size {actual_object_size})"
+        )));
+    }
+    Ok(())
+}
+
 impl DownloadScheduler {
     pub(crate) fn observe_replica_metrics(&self, f: impl FnMut(&ReplicaName, &ReplicaMetrics)) {
         self.stats.export_replica_metrics(f);
@@ -566,13 +628,10 @@ impl DownloadScheduler {
 
     pub(crate) async fn download_prepared(
         &self,
-        replicas: &ReplicaList,
-        object: &ObjectKey,
-        byterange: &Range<u64>,
-        object_size: Option<u64>,
+        request: DownloadRequest<'_>,
         read: &dyn PreparedRead,
     ) -> Result<DownloadOutput, DownloadError> {
-        if let Some(object_size) = object_size
+        if let Some(object_size) = request.object_size
             && object_size > MAX_OBJECT_SIZE
         {
             return Err(DownloadError::ObjectTooLarge {
@@ -580,15 +639,18 @@ impl DownloadScheduler {
                 max_object_size: MAX_OBJECT_SIZE,
             });
         }
-        let end = byterange.end.min(object_size.unwrap_or(u64::MAX));
-        if byterange.start >= end {
+        let end = request
+            .range
+            .end
+            .min(request.object_size.unwrap_or(u64::MAX));
+        if request.range.start >= end {
             return Err(DownloadError::RangeNotSatisfied {
-                requested: byterange.clone(),
-                object_size,
+                requested: request.range.clone(),
+                object_size: request.object_size,
             });
         }
         let output = self
-            .download_replicas(replicas, object, byterange, end - byterange.start, read)
+            .download_replicas(request, end - request.range.start, read)
             .await?;
         self.attempt_budget.observe_success();
         Ok(output)
@@ -600,7 +662,13 @@ impl DownloadScheduler {
         attempt: ReadAttempt<'_>,
     ) -> Result<(ObjectPiece, Instant), DownloadError> {
         let ReadAttempt {
-            range, timeline, ..
+            replica_name,
+            object,
+            range,
+            object_size: expected_object_size,
+            checksum,
+            timeline,
+            ..
         } = attempt;
         timeline.start();
         let piece = read.read(attempt).await?;
@@ -623,6 +691,26 @@ impl DownloadScheduler {
             return Err(DownloadError::InvalidResponse(format!(
                 "Replica announced {announced} bytes but returned {bytes}"
             )));
+        }
+        if let Some(expected) = checksum {
+            validate_checksum_metadata(
+                replica_name,
+                object,
+                range,
+                expected_object_size,
+                piece.object_size,
+            )?;
+            let actual = expected.compute_matching(&piece.data);
+            if actual != expected {
+                warn!(
+                    %replica_name,
+                    ?object,
+                    %expected,
+                    %actual,
+                    "object checksum mismatch"
+                );
+                return Err(DownloadError::Conflict);
+            }
         }
         let completed_at = Instant::now();
         self.shared.throughput.lock().record(piece.data.len());
@@ -661,12 +749,13 @@ mod tests {
     use http_body::Frame;
     use http_body_util::StreamBody;
     use parking_lot::Mutex;
+    use rstest::rstest;
     use tokio::time::{advance, sleep, timeout};
 
     use super::{
-        Backend, DownloadError, DownloadLimits, DownloadOutput, Downloader, Hedge, HedgePhase,
-        ReplicaDeadline, ReplicaMetrics, RequestTimeline,
-        s3::{map_get_object_error, read_response},
+        Backend, DownloadError, DownloadLimits, DownloadOutput, DownloadRequest, Downloader, Hedge,
+        HedgePhase, ReplicaDeadline, ReplicaMetrics, RequestTimeline,
+        s3::{ResponseTarget, map_get_object_error, read_response},
     };
     use crate::{
         object_store::{
@@ -674,8 +763,8 @@ mod tests {
             admission::MIN_WAIT,
             stats::{LatencyModel, Outcome, Sample},
         },
-        service::{MAX_OBJECT_SIZE, SlidingThroughput},
-        types::{ObjectKey, Priority, ReplicaList, ReplicaName},
+        service::{MAX_OBJECT_SIZE, PAGE_SIZE, SlidingThroughput},
+        types::{Checksum, ObjectKey, Priority, ReplicaList, ReplicaName},
     };
 
     type S3Downloader = Downloader<aws_sdk_s3::Client>;
@@ -934,7 +1023,7 @@ mod tests {
             let output = GetObjectOutput::builder()
                 .set_content_range(header.map(str::to_owned))
                 .build();
-            let result = read_response(&(0..10), output, |_| {}).await;
+            let result = eval_read_response_output(0..10, None, None, output).await;
             assert!(
                 matches!(result, Err(DownloadError::InvalidResponse(_))),
                 "{header:?}: {result:?}"
@@ -958,7 +1047,7 @@ mod tests {
                 .build();
             let result = timeout(
                 Duration::from_millis(1),
-                read_response(&(0..10), output, |_| {}),
+                eval_read_response_output(0..10, None, None, output),
             )
             .await
             .expect("excess data must be rejected without waiting for the rest of the body");
@@ -971,13 +1060,11 @@ mod tests {
         let downloader = downloader([]);
         let output = GetObjectOutput::builder()
             .content_range(format!("bytes 0-3/{}", MAX_OBJECT_SIZE + 1))
-            .body(ByteStream::new(SdkBody::from_body_1_x(StreamBody::new(
-                stream::pending::<Result<Frame<Bytes>, io::Error>>(),
-            ))))
+            .body(ByteStream::new(pending_sdk_body()))
             .build();
         let result = timeout(
             Duration::from_millis(1),
-            read_response(&(0..4), output, |_| {}),
+            eval_read_response_output(0..4, None, None, output),
         )
         .await
         .expect("oversized object must be rejected before reading the body");
@@ -993,7 +1080,7 @@ mod tests {
             .content_range(format!("bytes 0-3/{MAX_OBJECT_SIZE}"))
             .body(ByteStream::from_static(b"data"))
             .build();
-        let piece = read_response(&(0..4), at_limit, |_| {})
+        let piece = eval_read_response_output(0..4, None, None, at_limit)
             .await
             .expect("MAX_OBJECT_SIZE is supported");
         assert_eq!(piece.object_size, MAX_OBJECT_SIZE);
@@ -3942,5 +4029,206 @@ mod tests {
         assert_eq!(output.used_replica_idx, 0);
         assert!(!output.hedged);
         assert!(downloader.budget().try_retry().is_some());
+    }
+
+    const CRC_123456789: Checksum = Checksum::Crc64Nvme(0xae8b_1486_0a79_9888);
+    const B64_123456789: &str = "rosUhgp5mIg=";
+
+    fn pending_sdk_body() -> SdkBody {
+        SdkBody::from_body_1_x(StreamBody::new(stream::pending::<
+            Result<Frame<Bytes>, io::Error>,
+        >()))
+    }
+
+    async fn eval_read_response_output(
+        range: Range<u64>,
+        object_size: Option<u64>,
+        checksum: Option<Checksum>,
+        output: GetObjectOutput,
+    ) -> Result<super::ObjectPiece, DownloadError> {
+        let bucket = ReplicaName::new("bucket").unwrap();
+        let object = ObjectKey::new("object").unwrap();
+        read_response(
+            ResponseTarget {
+                bucket: &bucket,
+                object: &object,
+                range: &range,
+                object_size,
+                checksum,
+            },
+            output,
+            |_| {},
+        )
+        .await
+    }
+
+    #[rstest]
+    #[case::no_header(Some(9), Some(CRC_123456789), None)]
+    #[case::matching_header(Some(9), Some(CRC_123456789), Some(B64_123456789))]
+    #[case::undecodable_header(Some(9), Some(CRC_123456789), Some("not-base64"))]
+    #[case::unverified_size_mismatch(Some(8), None, None)]
+    #[tokio::test]
+    async fn read_response_accepts_checksum_headers_and_preserves_unverified_size(
+        #[case] expected_size: Option<u64>,
+        #[case] checksum: Option<Checksum>,
+        #[case] header_crc: Option<&str>,
+    ) {
+        let output = GetObjectOutput::builder()
+            .content_range("bytes 0-8/9")
+            .set_checksum_crc64_nvme(header_crc.map(str::to_owned))
+            .body(ByteStream::from_static(b"123456789"))
+            .build();
+        let piece = eval_read_response_output(0..16, expected_size, checksum, output)
+            .await
+            .unwrap();
+        assert_eq!(
+            (piece.data.as_ref(), piece.object_size),
+            (&b"123456789"[..], 9)
+        );
+    }
+
+    #[rstest]
+    #[case::header_mismatch(0..16, "bytes 0-8/9".to_owned(), Some(9), Some("AAAAAAAAAAA="), |e: &DownloadError| matches!(e, DownloadError::Conflict))]
+    #[case::size_mismatch(0..16, "bytes 0-8/9".to_owned(), Some(8), None, |e: &DownloadError| matches!(e, DownloadError::Conflict))]
+    #[case::oversized_before_header(
+        0..PAGE_SIZE,
+        format!("bytes 0-{}/{}", PAGE_SIZE - 1, PAGE_SIZE + 1),
+        None,
+        Some("AAAAAAAAAAA="),
+        |e: &DownloadError| matches!(e, DownloadError::ObjectTooLarge { object_size, max_object_size: PAGE_SIZE } if *object_size == PAGE_SIZE + 1)
+    )]
+    #[case::partial_range(0..16, "bytes 0-15/32".to_owned(), None, Some("AAAAAAAAAAA="), |e: &DownloadError| matches!(e, DownloadError::InvalidObjectState(_)))]
+    #[case::nonzero_start(1..9, "bytes 1-8/9".to_owned(), Some(9), Some("AAAAAAAAAAA="), |e: &DownloadError| matches!(e, DownloadError::InvalidObjectState(_)))]
+    #[tokio::test(start_paused = true)]
+    async fn read_response_rejects_checksum_errors_before_streaming(
+        #[case] range: Range<u64>,
+        #[case] content_range: String,
+        #[case] expected_size: Option<u64>,
+        #[case] header_crc: Option<&str>,
+        #[case] check: fn(&DownloadError) -> bool,
+    ) {
+        let output = GetObjectOutput::builder()
+            .content_range(content_range)
+            .set_checksum_crc64_nvme(header_crc.map(str::to_owned))
+            .body(ByteStream::new(pending_sdk_body()))
+            .build();
+        let err = timeout(
+            Duration::from_millis(1),
+            eval_read_response_output(range, expected_size, Some(CRC_123456789), output),
+        )
+        .await
+        .expect("must fail before reading body")
+        .unwrap_err();
+        assert!(check(&err), "{err:?}");
+    }
+
+    #[derive(Debug)]
+    struct QueuedConnector {
+        responses: Mutex<VecDeque<(&'static str, HttpResponse)>>,
+        ranges_seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HttpConnector for QueuedConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let range = request.headers().get("range").expect("range header");
+            self.ranges_seen.lock().push(range.to_owned());
+            let (bucket, response) = self.responses.lock().pop_front().expect("unexpected req");
+            assert!(request.uri().contains(&format!("/{bucket}/")));
+            HttpConnectorFuture::new(async move { Ok(response) })
+        }
+    }
+
+    fn resp_206(crc: Option<&str>, body: SdkBody) -> HttpResponse {
+        let mut resp = HttpResponse::new(206.try_into().unwrap(), body);
+        resp.headers_mut().insert("content-range", "bytes 0-8/9");
+        resp.headers_mut().insert("content-length", "9");
+        if let Some(crc) = crc {
+            resp.headers_mut()
+                .insert("x-amz-checksum-crc64nvme", crc.to_owned());
+        }
+        resp
+    }
+
+    #[rstest]
+    #[case::zero_byte_plug_falls_back(
+        vec![
+            ("zone-a", {
+                let mut r = HttpResponse::new(416.try_into().unwrap(), SdkBody::from("<Error><Code>InvalidRange</Code></Error>"));
+                r.headers_mut().insert("content-range", "bytes */0");
+                r
+            }),
+            ("zone-b", resp_206(Some(B64_123456789), SdkBody::from("123456789"))),
+        ],
+        true
+    )]
+    #[case::transit_corruption_falls_back(
+        vec![
+            ("zone-a", resp_206(Some(B64_123456789), SdkBody::from("987654321"))),
+            ("zone-b", resp_206(Some(B64_123456789), SdkBody::from("123456789"))),
+        ],
+        true
+    )]
+    #[case::body_mismatch_conflicts(
+        vec![("zone-a", resp_206(None, SdkBody::from("987654321")))],
+        false
+    )]
+    #[case::header_mismatch_conflicts(
+        vec![("zone-a", resp_206(Some("AAAAAAAAAAA="), pending_sdk_body()))],
+        false
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn s3_crc64nvme_fallback_and_conflict(
+        #[case] responses: Vec<(&'static str, HttpResponse)>,
+        #[case] expect_fallback: bool,
+    ) {
+        use super::{DirectRead, resolve_replicas};
+
+        let ranges_seen = Arc::new(Mutex::new(Vec::new()));
+        let downloader = downloader_with_connector(QueuedConnector {
+            responses: Mutex::new(responses.into()),
+            ranges_seen: Arc::clone(&ranges_seen),
+        });
+        let replicas =
+            ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
+                .unwrap();
+        let config = S3RequestConfig::default();
+        let read = DirectRead {
+            backend: downloader.backend.as_ref(),
+            config: &config,
+            replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
+        };
+        let object = ObjectKey::new("segment").unwrap();
+        let range = 0..PAGE_SIZE;
+        let result = timeout(
+            Duration::from_millis(50),
+            downloader.scheduler.download_prepared(
+                DownloadRequest {
+                    replicas: &replicas,
+                    object: &object,
+                    range: &range,
+                    object_size: Some(9),
+                    checksum: Some(CRC_123456789),
+                },
+                &read,
+            ),
+        )
+        .await
+        .expect("must not hang on pending body");
+
+        let expected_range = format!("bytes=0-{}", PAGE_SIZE - 1);
+        if expect_fallback {
+            let output = result.expect("fallback should succeed from zone-b");
+            assert_eq!(
+                (output.used_replica_idx, output.piece.data.as_ref()),
+                (1, &b"123456789"[..])
+            );
+            assert_eq!(
+                *ranges_seen.lock(),
+                vec![expected_range.clone(), expected_range]
+            );
+        } else {
+            assert!(matches!(result, Err(DownloadError::Conflict)), "{result:?}");
+            assert_eq!(*ranges_seen.lock(), vec![expected_range]);
+        }
     }
 }

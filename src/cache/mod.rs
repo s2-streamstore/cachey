@@ -30,7 +30,7 @@ use ttl::{AbortOnPanic, CacheClock, Ttl, TtlPolicy};
 
 use crate::{
     service::PAGE_SIZE,
-    types::{ObjectKey, ObjectKind, Priority, ReplicaName},
+    types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaName},
 };
 
 pub const DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT: u8 = 60;
@@ -228,6 +228,7 @@ pub(crate) struct CacheKey {
     pub(crate) object: ObjectKey,
     /// The requested byte range; the entry's data stops early at the object's end.
     pub(crate) range: Range<u64>,
+    pub(crate) checksum: Option<Checksum>,
 }
 
 impl CacheKey {
@@ -278,6 +279,13 @@ pub(crate) fn hash_key(key: &CacheKey) -> (u64, [u64; 2]) {
     hasher.update(key.object.as_bytes());
     hasher.update(&key.range.start.to_le_bytes());
     hasher.update(&key.range.end.to_le_bytes());
+    match key.checksum {
+        None => hasher.update(&[0u8]),
+        Some(Checksum::Crc64Nvme(crc)) => {
+            hasher.update(&[1u8]);
+            hasher.update(&crc.to_le_bytes());
+        }
+    }
     let h128 = hasher.digest128();
     let lo = h128 as u64;
     let hi = (h128 >> 64) as u64;
@@ -898,7 +906,7 @@ mod tests {
     };
     use crate::{
         service::PAGE_SIZE,
-        types::{ObjectKey, ObjectKind, Priority, ReplicaName},
+        types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaName},
     };
 
     fn page_entry(kind: &str, id: u64, fill: u8, len: usize) -> (CacheKey, CacheValue) {
@@ -906,6 +914,7 @@ mod tests {
             kind: ObjectKind::new(kind).unwrap(),
             object: ObjectKey::new(format!("obj-{id}")).unwrap(),
             range: 0..len as u64,
+            checksum: None,
         };
         let value = CacheValue {
             replica: ReplicaName::new("replica-a").unwrap(),
@@ -923,16 +932,32 @@ mod tests {
             kind: ObjectKind::new("ab").unwrap(),
             object: ObjectKey::new("c").unwrap(),
             range: 0..10,
+            checksum: None,
         };
         let b = CacheKey {
             kind: ObjectKind::new("a").unwrap(),
             object: ObjectKey::new("bc").unwrap(),
             range: 0..10,
+            checksum: None,
         };
         assert_ne!(hash_key(&a), hash_key(&b));
     }
 
     proptest! {
+        #[test]
+        fn prop_key_hash_separates_checksums(a in any::<Option<u64>>(), b in any::<Option<u64>>()) {
+            proptest::prop_assume!(a != b);
+            let make = |crc: Option<u64>| CacheKey {
+                kind: ObjectKind::new("kind").unwrap(),
+                object: ObjectKey::new("object").unwrap(),
+                range: 0..10,
+                checksum: crc.map(Checksum::Crc64Nvme),
+            };
+            let (ka, kb) = (make(a), make(b));
+            proptest::prop_assert_ne!(&ka, &kb);
+            proptest::prop_assert_ne!(hash_key(&ka), hash_key(&kb));
+        }
+
         #[test]
         fn prop_partition_bytes_invariants(
             memory_mib in 0u64..=256,

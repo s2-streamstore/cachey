@@ -28,14 +28,18 @@ use response_memory::{
 pub use throughput::SlidingThroughput;
 mod routes;
 
-pub use crate::{cache::CacheTier, types::Priority};
+pub use crate::{
+    cache::CacheTier,
+    types::{Checksum, Priority},
+};
 use crate::{
     cache::{
         Cache, CacheConfig, CacheEntry, CacheKey, CacheLayout, CacheValue, LookupOutcome,
         SingleflightError,
     },
     object_store::{
-        DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, PreparedRead,
+        DownloadError, DownloadLimits, DownloadRequest, DownloadResources, DownloadScheduler,
+        PreparedRead,
     },
     types::{ObjectKey, ObjectKind, PageId, ReplicaList, ReplicaName},
 };
@@ -226,12 +230,36 @@ pub struct Chunk {
     pub cached_at: Option<NonZeroU32>,
 }
 
+pub(crate) fn validate_checksum_request(
+    byterange: &Range<u64>,
+    object_size: Option<u64>,
+    exact: bool,
+) -> Result<(), &'static str> {
+    if let Some(size) = object_size {
+        if size == 0 {
+            return Err("C0-Checksum requires a non-empty C0-Object-Size");
+        }
+        if size > PAGE_SIZE {
+            return Err("C0-Checksum only supports objects up to one page");
+        }
+    }
+    if byterange.end > PAGE_SIZE {
+        return Err("C0-Checksum requires range end within the first page");
+    }
+    if exact && (byterange.start != 0 || object_size != Some(byterange.end)) {
+        return Err("C0-Checksum with C0-Exact requires reading the whole object (0..object_size)");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ServiceError {
     #[error("Unknown C0-Backend")]
     UnknownBackend,
     #[error("{0}")]
     InvalidConfig(&'static str),
+    #[error("{0}")]
+    InvalidRequest(&'static str),
     #[error("Cache fill task failed unexpectedly")]
     FillPanicked,
     #[error("Object store: {0}")]
@@ -256,6 +284,8 @@ pub struct FetchRequest {
     /// When known, reads are admitted and timed at the bytes the object holds, and every
     /// response must report this size.
     pub object_size: Option<u64>,
+    /// Expected whole-object checksum for single-page objects (`<= PAGE_SIZE`).
+    pub checksum: Option<Checksum>,
     /// Fetch and cache the byte range as one entry instead of as the pages it spans.
     pub exact: bool,
     /// Raw `C0-Config` override for the selected client.
@@ -401,6 +431,11 @@ impl FetchPlan {
         assert!(byterange.start < byterange.end);
         assert!(byterange.end <= MAX_RANGE_END);
         assert!(!request.exact || byterange.end - byterange.start <= PAGE_SIZE);
+
+        if request.checksum.is_some() {
+            validate_checksum_request(byterange, request.object_size, request.exact)
+                .map_err(ServiceError::InvalidRequest)?;
+        }
 
         let client = service
             .backends
@@ -775,10 +810,13 @@ impl EntryGetExecutor {
         let out = client
             .scheduler
             .download_prepared(
-                &request.replicas,
-                &request.object,
-                range,
-                request.object_size,
+                DownloadRequest {
+                    replicas: &request.replicas,
+                    object: &request.object,
+                    range,
+                    object_size: request.object_size,
+                    checksum: request.checksum,
+                },
                 read.as_ref(),
             )
             .await?;
@@ -813,6 +851,7 @@ impl EntryGetExecutor {
             kind: self.request.kind.clone(),
             object: self.request.object.clone(),
             range,
+            checksum: self.request.checksum,
         }
     }
 
@@ -1096,7 +1135,7 @@ mod tests {
         object_store::{
             Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, ReadRequest,
         },
-        types::{ObjectKey, ObjectKind, Priority, ReplicaList, ReplicaName},
+        types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaList, ReplicaName},
     };
 
     #[derive(Debug, Clone)]
@@ -1288,6 +1327,7 @@ mod tests {
                 replicas: ReplicaName::new("bucket").unwrap().into(),
                 byterange: 0..1 << 40,
                 object_size: None,
+                checksum: None,
                 exact: false,
                 config: None,
             },
@@ -1318,6 +1358,7 @@ mod tests {
                 kind: kind.clone(),
                 object: object.clone(),
                 range: PAGE_SIZE..2 * PAGE_SIZE,
+                checksum: None,
             },
             CachedEntry::new(CacheValue {
                 replica,
@@ -1336,6 +1377,7 @@ mod tests {
                     replicas: replicas.clone(),
                     byterange: range,
                     object_size: None,
+                    checksum: None,
                     exact: false,
                     config: None,
                 },
@@ -1390,6 +1432,7 @@ mod tests {
                         replicas: replica.clone().into(),
                         byterange: range,
                         object_size: Some(object_size),
+                        checksum: None,
                         exact: false,
                         config: None,
                     },
@@ -1453,6 +1496,7 @@ mod tests {
                         replicas: replica.clone().into(),
                         byterange: range,
                         object_size,
+                        checksum: None,
                         exact,
                         config: None,
                     },
@@ -1475,6 +1519,7 @@ mod tests {
                     kind: kind.clone(),
                     object: object.clone(),
                     range: 100..200,
+                    checksum: None,
                 },
             )
             .expect("exact entry");
@@ -1534,6 +1579,7 @@ mod tests {
                         replicas: ReplicaList::new(replicas).unwrap(),
                         byterange: range,
                         object_size: None,
+                        checksum: None,
                         exact: false,
                         config: None,
                     },
@@ -1592,6 +1638,7 @@ mod tests {
                     replicas: ReplicaName::new("bucket").unwrap().into(),
                     byterange: 0..4,
                     object_size: Some(MAX_OBJECT_SIZE + 1),
+                    checksum: None,
                     exact: false,
                     config: None,
                 },
@@ -2178,6 +2225,7 @@ mod tests {
             replicas: ReplicaName::new("primary").unwrap().into(),
             byterange: PAGE_SIZE - 1..PAGE_SIZE + 1,
             object_size: None,
+            checksum: None,
             exact: false,
             config: None,
         };
@@ -2429,6 +2477,7 @@ mod tests {
             .unwrap(),
             byterange: 0..4,
             object_size: Some(4),
+            checksum: None,
             exact: true,
             config: None,
         }
@@ -3142,5 +3191,210 @@ mod tests {
             multi_page_budget_bytes(&(0..=2), &(0..3 * PAGE_SIZE), Some(3 * PAGE_SIZE)),
             PAGE_SIZE
         );
+    }
+
+    type ObservedMeta = Vec<(Option<u64>, Option<Checksum>)>;
+
+    #[derive(Debug)]
+    struct ChecksumTestBackend {
+        payload: Bytes,
+        observed: Arc<parking_lot::Mutex<ObservedMeta>>,
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    }
+
+    impl Backend for ChecksumTestBackend {
+        type Config = ();
+        type Replica = ();
+
+        fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+            self.observed
+                .lock()
+                .push((request.object_size, request.checksum));
+            if let Some((started, release)) = &self.gate {
+                started.notify_one();
+                release.notified().await;
+            }
+            let end = request.range.end.min(self.payload.len() as u64) as usize;
+            Ok(ObjectPiece {
+                mtime: 0,
+                data: self.payload.slice(request.range.start as usize..end),
+                object_size: self.payload.len() as u64,
+            })
+        }
+    }
+
+    async fn checksum_req(
+        router: &Router,
+        method: http::Method,
+        backend: &str,
+        range: &str,
+        size: Option<u64>,
+        exact: bool,
+        checksum: Option<&str>,
+    ) -> (u16, bool, Bytes) {
+        use http_body_util::BodyExt as _;
+
+        let mut req = http::Request::builder()
+            .method(method)
+            .uri(format!("/fetch/crc-{backend}/obj"))
+            .header("c0-backend", backend)
+            .header("c0-replica", "primary")
+            .header("c0-replica", "peer")
+            .header(http::header::RANGE, range);
+        if let Some(size) = size {
+            req = req.header("c0-object-size", size.to_string());
+        }
+        if exact {
+            req = req.header("c0-exact", "true");
+        }
+        if let Some(checksum) = checksum {
+            req = req.header("c0-checksum", checksum);
+        }
+        let resp = oneshot(router, req).await;
+        let status = resp.status().as_u16();
+        let hit = resp
+            .headers()
+            .get("c0-status")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.ends_with("; 0"));
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, hit, body)
+    }
+
+    #[tokio::test]
+    async fn checksum_http_validation_cache_isolation_and_enforcement() {
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let data = Bytes::from_static(b"123456789");
+        let good_crc = Checksum::crc64nvme(&data);
+        let good = good_crc.to_string();
+        let bad = Checksum::crc64nvme(b"wrong").to_string();
+        let (g, b) = (Some(good.as_str()), Some(bad.as_str()));
+        let static_be = |payload, observed| ChecksumTestBackend {
+            payload,
+            observed,
+            gate: None,
+        };
+        let service = service_with_backends(
+            ByteSize::mib(32),
+            vec![
+                RegisteredBackend::new("static", static_be(data, Arc::clone(&observed))),
+                RegisteredBackend::new(
+                    "oversized",
+                    static_be(
+                        Bytes::from(vec![0x5a; PAGE_SIZE as usize + 1]),
+                        Arc::new(parking_lot::Mutex::new(Vec::new())),
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let router = service.clone().into_router();
+        let call = |method, backend, range, size, exact, crc| {
+            let router = router.clone();
+            let observed = Arc::clone(&observed);
+            async move {
+                let (s, hit, body) =
+                    checksum_req(&router, method, backend, range, size, exact, crc).await;
+                ((s, hit, observed.lock().len()), body)
+            }
+        };
+        let get = |r, s, ex, c| call(http::Method::GET, "static", r, s, ex, c);
+
+        assert_eq!(get("bytes=0-3", Some(8), true, g).await.0, (400, false, 0));
+        let mut invalid = exact_fetch_request(Some("static"), "crc-http", "obj", &["primary"]);
+        (invalid.object_size, invalid.checksum) = (Some(8), Some(good_crc));
+        let err = service
+            .get(invalid, NonZeroUsize::MIN)
+            .try_collect::<Vec<_>>()
+            .await;
+        assert!(matches!(err, Err(ServiceError::InvalidRequest(_))));
+        let snap = metrics::gather(&[]).unwrap();
+        assert!(std::str::from_utf8(&snap).unwrap().contains(
+            "cachey_fetch_requests_total{kind=\"crc-static\",method=\"GET\",status=\"failed:init:invalid_request\"} 1\n"
+        ));
+
+        let (meta, body) = get("bytes=2-5", Some(9), false, g).await;
+        assert_eq!((meta, body.as_ref()), ((206, false, 1), &b"3456"[..]));
+        let (meta, body) = get("bytes=0-8", Some(9), false, g).await;
+        assert_eq!((meta, body.as_ref()), ((206, true, 1), &b"123456789"[..]));
+        let (meta, body) = call(http::Method::HEAD, "static", "bytes=0-8", Some(9), false, g).await;
+        assert_eq!((meta, body.is_empty()), ((206, true, 1), true));
+
+        assert_eq!(get("bytes=0-8", Some(9), true, g).await.0, (206, false, 2));
+        assert_eq!(get("bytes=0-8", Some(9), true, g).await.0, (206, true, 2));
+        assert_eq!(get("bytes=0-8", Some(9), false, b).await.0, (409, false, 3));
+        assert_eq!(get("bytes=0-8", Some(9), false, b).await.0, (409, false, 4));
+        assert_eq!(get("bytes=0-7", Some(8), true, b).await.0, (409, false, 5));
+        assert_eq!(get("bytes=0-8", None, false, None).await.0, (206, false, 6));
+        assert_eq!(get("bytes=0-8", None, false, b).await.0, (409, false, 7));
+        assert_eq!(get("bytes=0-8", Some(8), false, g).await.0, (409, false, 7));
+
+        let big = call(http::Method::GET, "oversized", "bytes=0-15", None, false, g).await;
+        assert_eq!(big.0.0, 422);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_with_different_checksums_do_not_poison_each_other() {
+        let payload = Bytes::from_static(b"concurrent-crc-object");
+        let len = payload.len() as u64;
+        let (good, bad) = (Checksum::crc64nvme(&payload), Checksum::crc64nvme(b"wrong"));
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let service = service_with_backends(
+            ByteSize::mib(16),
+            vec![RegisteredBackend::new(
+                "custom",
+                ChecksumTestBackend {
+                    payload: payload.clone(),
+                    observed: Arc::clone(&observed),
+                    gate: Some((Arc::clone(&started), Arc::clone(&release))),
+                },
+            )],
+        )
+        .unwrap();
+
+        let fetch = |size, checksum| {
+            let mut req = exact_fetch_request(Some("custom"), "custom-crc", "shared-obj", &["r1"]);
+            (req.byterange, req.object_size, req.checksum, req.exact) =
+                (0..len, size, checksum, false);
+            service
+                .clone()
+                .get(req, NonZeroUsize::MIN)
+                .try_collect::<Vec<_>>()
+        };
+
+        let good_leader = tokio::spawn(fetch(Some(len), Some(good)));
+        started.notified().await;
+        let mut good_follower = Box::pin(fetch(Some(len), Some(good)));
+        assert!(futures::poll!(good_follower.as_mut()).is_pending());
+
+        let bad_task = tokio::spawn(fetch(Some(len), Some(bad)));
+        started.notified().await;
+        let unvalidated_task = tokio::spawn(fetch(None, None));
+        started.notified().await;
+        release.notify_waiters();
+
+        assert_eq!(good_leader.await.unwrap().unwrap()[0].data, payload);
+        assert_eq!(good_follower.await.unwrap()[0].data, payload);
+        assert_eq!(unvalidated_task.await.unwrap().unwrap()[0].data, payload);
+        assert!(matches!(
+            bad_task.await.unwrap(),
+            Err(ServiceError::Download(DownloadError::Conflict))
+        ));
+
+        let seen = observed.lock().clone();
+        assert_eq!(seen.len(), 3);
+        for expected in [
+            (Some(len), Some(good)),
+            (Some(len), Some(bad)),
+            (None, None),
+        ] {
+            assert!(seen.contains(&expected), "{seen:?}");
+        }
     }
 }

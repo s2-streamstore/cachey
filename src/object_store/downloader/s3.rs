@@ -4,12 +4,18 @@ use aws_sdk_s3::{
     error::{ProvideErrorMetadata, SdkError},
     operation::get_object::{GetObjectError, GetObjectOutput},
 };
+use base64ct::{Base64, Encoding};
 use bytes::BytesMut;
 use http_content_range::ContentRange;
 use tokio::time::Instant;
+use tracing::warn;
 
-use super::{Backend, DownloadError, ObjectPiece, ReadRequest};
-use crate::{object_store::S3RequestConfig, service::MAX_OBJECT_SIZE, types::ReplicaName};
+use super::{Backend, DownloadError, ObjectPiece, ReadRequest, validate_checksum_metadata};
+use crate::{
+    object_store::S3RequestConfig,
+    service::MAX_OBJECT_SIZE,
+    types::{Checksum, ObjectKey, ReplicaName},
+};
 
 impl Backend for aws_sdk_s3::Client {
     type Config = S3RequestConfig;
@@ -28,6 +34,8 @@ impl Backend for aws_sdk_s3::Client {
             replica_name: bucket,
             object,
             range,
+            object_size,
+            checksum,
             config,
             ..
         } = request;
@@ -65,15 +73,85 @@ impl Backend for aws_sdk_s3::Client {
                 .await
         }
         .map_err(|error| map_get_object_error(bucket, range, started.elapsed(), error))?;
-        read_response(range, output, |len| request.received_headers(len)).await
+        read_response(
+            ResponseTarget {
+                bucket,
+                object,
+                range,
+                object_size,
+                checksum,
+            },
+            output,
+            |len| {
+                request.received_headers(len);
+            },
+        )
+        .await
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ResponseTarget<'a> {
+    pub(super) bucket: &'a ReplicaName,
+    pub(super) object: &'a ObjectKey,
+    pub(super) range: &'a Range<u64>,
+    pub(super) object_size: Option<u64>,
+    pub(super) checksum: Option<Checksum>,
+}
+
+fn decode_crc64nvme_base64(value: &str) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    let decoded = Base64::decode(value, &mut bytes).ok()?;
+    (decoded.len() == bytes.len()).then(|| u64::from_be_bytes(bytes))
+}
+
+fn validate_checksum_headers(
+    target: ResponseTarget<'_>,
+    object_size: u64,
+    checksum: Checksum,
+    output: &GetObjectOutput,
+) -> Result<(), DownloadError> {
+    validate_checksum_metadata(
+        target.bucket,
+        target.object,
+        target.range,
+        target.object_size,
+        object_size,
+    )?;
+    match checksum {
+        Checksum::Crc64Nvme(expected_crc) => {
+            if let Some(header_crc) = output.checksum_crc64_nvme() {
+                let Some(actual_crc) = decode_crc64nvme_base64(header_crc) else {
+                    warn!(
+                        bucket = %target.bucket,
+                        object = ?target.object,
+                        header = header_crc,
+                        "ignoring undecodable x-amz-checksum-crc64nvme header"
+                    );
+                    return Ok(());
+                };
+                if actual_crc != expected_crc {
+                    warn!(
+                        bucket = %target.bucket,
+                        object = ?target.object,
+                        expected = %checksum,
+                        actual = %Checksum::Crc64Nvme(actual_crc),
+                        "S3 checksum header mismatch"
+                    );
+                    return Err(DownloadError::Conflict);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn read_response(
-    req_range: &Range<u64>,
+    target: ResponseTarget<'_>,
     output: GetObjectOutput,
     received_headers: impl FnOnce(u64),
 ) -> Result<ObjectPiece, DownloadError> {
+    let req_range = target.range;
     let invalid_range = || {
         DownloadError::InvalidResponse(format!(
             "Expected range {req_range:?}, received Content-Range {:?}",
@@ -95,6 +173,9 @@ pub(super) async fn read_response(
             object_size,
             max_object_size: MAX_OBJECT_SIZE,
         });
+    }
+    if let Some(checksum) = target.checksum {
+        validate_checksum_headers(target, object_size, checksum, &output)?;
     }
     let expected_data_len = expected_end - req_range.start;
     received_headers(expected_data_len);
