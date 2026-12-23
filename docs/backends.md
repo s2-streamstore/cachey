@@ -137,6 +137,6 @@ async fn serve(r2: aws_sdk_s3::Client) -> eyre::Result<()> {
 }
 ```
 
-Use `.with_histograms(...)` to register `(metric_name, buckets)` tables exported by client or backend crates in bulk.
+Use `.with_histograms(...)` to register any iterator of `(metric_name, buckets)` pairs (such as `HISTOGRAMS.iter().copied()` or mapped backend histogram specs) in bulk.
 
 Callers constructing `CacheyService::new` directly (without `server::run` / `server::run_with_backends`) do not get an implicit global recorder; either call `cachey::metrics::builder().install()?` at startup so `/metrics` and `CacheyService::metrics_text()` render metrics, or install your own `metrics` recorder, apply `cachey::metrics::HISTOGRAMS`, call `cachey::metrics::describe()` once after installing it, and call `CacheyService::observe_metrics()` before each scrape.

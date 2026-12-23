@@ -481,7 +481,7 @@ async fn service_new_does_not_claim_global_metrics_recorder_before_builder_insta
     assert_eq!(service.metrics_text(), Bytes::new());
 
     cachey::metrics::builder()
-        .with_histograms(cachey_client::HISTOGRAMS)
+        .with_histograms(cachey_client::HISTOGRAMS.iter().copied())
         .with_histogram_buckets("custom_embedder_latency_seconds", [0.0005, 0.005, 0.05])
         .install()
         .unwrap();

@@ -321,8 +321,8 @@ async fn run_with_args(
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
 
     let server_handle = axum_server::Handle::new();
-    crate::metrics::ensure_installed();
     let service = CacheyService::new(service_config, server_handle.clone())?;
+    crate::metrics::ensure_installed();
     let app = service.into_router();
 
     tokio::spawn(shutdown_signal(server_handle.clone()));

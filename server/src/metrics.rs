@@ -131,10 +131,14 @@ impl MetricsBuilder {
     }
 
     /// Configures explicit Prometheus histogram buckets for each `(metric_name, buckets)` pair
-    /// (for example, [`HISTOGRAMS`] tables exported by client or backend crates).
+    /// (for example, `HISTOGRAMS.iter().copied()` or mapped bucket specs from backend crates).
     #[must_use]
-    pub fn with_histograms(mut self, histograms: &[(&str, &[f64])]) -> Self {
-        for &(name, buckets) in histograms {
+    pub fn with_histograms<N, B>(mut self, histograms: impl IntoIterator<Item = (N, B)>) -> Self
+    where
+        N: Into<String>,
+        B: Into<Vec<f64>>,
+    {
+        for (name, buckets) in histograms {
             self = self.with_histogram_buckets(name, buckets);
         }
         self
@@ -242,7 +246,7 @@ mod tests {
     fn custom_histogram_buckets_and_cachey_descriptions_render_in_isolated_recorder() {
         let recorder = builder()
             .with_histogram_buckets("custom_op_duration_seconds", [0.0001, 0.001, 0.01])
-            .with_histograms(&[("bulk_op_duration_seconds", &[0.0005, 0.005])])
+            .with_histograms([("bulk_op_duration_seconds", [0.0005, 0.005])])
             .build_recorder()
             .unwrap();
         let handle = recorder.handle();
