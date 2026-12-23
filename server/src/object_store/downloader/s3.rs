@@ -1,17 +1,12 @@
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{ops::Range, time::Duration};
 
 use aws_sdk_s3::{
-    config::{ConfigBag, Intercept, interceptors::BeforeSerializationInterceptorContextRef},
-    error::{BoxError, ProvideErrorMetadata, SdkError},
+    error::{ProvideErrorMetadata, SdkError},
     operation::get_object::{GetObjectError, GetObjectOutput},
-};
-use aws_smithy_runtime_api::client::unit_of_work::checksums::{
-    ChecksumEvent, ChecksumEventKind, ObserveResponseChecksum, SharedResponseChecksumObserver,
 };
 use base64ct::{Base64, Encoding};
 use bytes::BytesMut;
 use http_content_range::ContentRange;
-use parking_lot::Mutex;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -23,76 +18,6 @@ use crate::{
     service::MAX_OBJECT_SIZE,
     types::{Checksum, ObjectKey, ReplicaName},
 };
-
-#[derive(Debug, Default)]
-struct Crc64NvmeObserverState {
-    validating_attempt: Option<u32>,
-    matched: Option<Checksum>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct Crc64NvmeObserver(Arc<Mutex<Crc64NvmeObserverState>>);
-
-impl Crc64NvmeObserver {
-    fn is_validating(&self) -> bool {
-        self.0.lock().validating_attempt.is_some()
-    }
-
-    fn matched(&self) -> Option<Checksum> {
-        self.0.lock().matched
-    }
-}
-
-impl ObserveResponseChecksum for Crc64NvmeObserver {
-    fn on_event(&self, event: &ChecksumEvent<'_>) {
-        let mut state = self.0.lock();
-        match event.kind() {
-            ChecksumEventKind::Validating(validating) => {
-                state.validating_attempt =
-                    (validating.algorithm() == "crc64nvme").then_some(event.attempt());
-                state.matched = None;
-            }
-            ChecksumEventKind::NotValidated(_) => {
-                state.validating_attempt = None;
-                state.matched = None;
-            }
-            ChecksumEventKind::Matched(matched) => {
-                if state.validating_attempt == Some(event.attempt()) {
-                    state.matched =
-                        decode_crc64nvme_base64(matched.computed()).map(Checksum::Crc64Nvme);
-                }
-            }
-            ChecksumEventKind::Mismatched(_)
-            | ChecksumEventKind::Errored
-            | ChecksumEventKind::Dropped
-            | _ => {
-                if state.validating_attempt == Some(event.attempt()) {
-                    state.validating_attempt = None;
-                    state.matched = None;
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ChecksumObserverInterceptor(Crc64NvmeObserver);
-
-impl Intercept for ChecksumObserverInterceptor {
-    fn name(&self) -> &'static str {
-        "CacheyResponseChecksumObserver"
-    }
-
-    fn read_before_execution(
-        &self,
-        _context: &BeforeSerializationInterceptorContextRef<'_>,
-        cfg: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
-        cfg.interceptor_state()
-            .store_append(SharedResponseChecksumObserver::new(self.0.clone()));
-        Ok(())
-    }
-}
 
 impl Backend for aws_sdk_s3::Client {
     type Config = S3RequestConfig;
@@ -130,34 +55,29 @@ impl Backend for aws_sdk_s3::Client {
             .range(format!("bytes={}-{}", range.start, range.end - 1))
             .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled);
 
-        let checksum_observer = checksum.is_some().then(Crc64NvmeObserver::default);
         let started = Instant::now();
-        let output = if config.is_noop() && checksum_observer.is_none() {
+        let output = if config.is_noop() {
             get_object.send().await
         } else {
-            let mut customizable = get_object.customize();
-            if let Some(observer) = checksum_observer.clone() {
-                customizable = customizable.interceptor(ChecksumObserverInterceptor(observer));
+            let client_config = self.config();
+            let mut config_override = client_config.to_builder();
+            if let Some(timeout_config) =
+                config.merged_timeout_config(client_config.timeout_config())
+            {
+                config_override = config_override.timeout_config(timeout_config);
             }
-            if !config.is_noop() {
-                let client_config = self.config();
-                let mut config_override = client_config.to_builder();
-                if let Some(timeout_config) =
-                    config.merged_timeout_config(client_config.timeout_config())
-                {
-                    config_override = config_override.timeout_config(timeout_config);
-                }
-                if let Some(retry_config) = config.merged_retry_config(client_config.retry_config())
-                {
-                    config_override = config_override.retry_config(retry_config);
-                }
-                if let Some(force_path_style) = config.force_path_style {
-                    config_override = config_override.force_path_style(force_path_style);
-                }
-                customizable = customizable.config_override(config_override);
+            if let Some(retry_config) = config.merged_retry_config(client_config.retry_config()) {
+                config_override = config_override.retry_config(retry_config);
+            }
+            if let Some(force_path_style) = config.force_path_style {
+                config_override = config_override.force_path_style(force_path_style);
             }
 
-            customizable.send().await
+            get_object
+                .customize()
+                .config_override(config_override)
+                .send()
+                .await
         }
         .map_err(|error| map_get_object_error(bucket, range, started.elapsed(), error))?;
         read_response(
@@ -169,7 +89,6 @@ impl Backend for aws_sdk_s3::Client {
                 checksum,
             },
             output,
-            checksum_observer.as_ref(),
             |len| {
                 request.received_headers(len);
             },
@@ -198,7 +117,7 @@ fn validate_checksum_headers(
     object_size: u64,
     checksum: Checksum,
     output: &GetObjectOutput,
-) -> Result<(), DownloadError> {
+) -> Result<Option<Checksum>, DownloadError> {
     validate_checksum_metadata(
         target.bucket,
         target.object,
@@ -211,34 +130,34 @@ fn validate_checksum_headers(
             "Unsupported C0-Checksum algorithm".to_owned(),
         ));
     };
-    if let Some(header_crc) = output.checksum_crc64_nvme() {
-        let Some(actual_crc) = decode_crc64nvme_base64(header_crc) else {
-            warn!(
-                bucket = %target.bucket,
-                object = ?target.object,
-                header = header_crc,
-                "ignoring undecodable x-amz-checksum-crc64nvme header"
-            );
-            return Ok(());
-        };
-        if actual_crc != expected_crc {
-            warn!(
-                bucket = %target.bucket,
-                object = ?target.object,
-                expected = %checksum,
-                actual = %Checksum::Crc64Nvme(actual_crc),
-                "S3 checksum header mismatch"
-            );
-            return Err(DownloadError::Conflict);
-        }
+    let Some(header_crc) = output.checksum_crc64_nvme() else {
+        return Ok(None);
+    };
+    let Some(actual_crc) = decode_crc64nvme_base64(header_crc) else {
+        warn!(
+            bucket = %target.bucket,
+            object = ?target.object,
+            header = header_crc,
+            "ignoring undecodable x-amz-checksum-crc64nvme header"
+        );
+        return Ok(None);
+    };
+    if actual_crc != expected_crc {
+        warn!(
+            bucket = %target.bucket,
+            object = ?target.object,
+            expected = %checksum,
+            actual = %Checksum::Crc64Nvme(actual_crc),
+            "S3 checksum header mismatch"
+        );
+        return Err(DownloadError::Conflict);
     }
-    Ok(())
+    Ok(Some(checksum))
 }
 
 pub(super) async fn read_response(
     target: ResponseTarget<'_>,
     output: GetObjectOutput,
-    checksum_observer: Option<&Crc64NvmeObserver>,
     received_headers: impl FnOnce(u64),
 ) -> Result<ObjectPiece, DownloadError> {
     let req_range = target.range;
@@ -264,9 +183,10 @@ pub(super) async fn read_response(
             max_object_size: MAX_OBJECT_SIZE,
         });
     }
-    if let Some(checksum) = target.checksum {
-        validate_checksum_headers(target, object_size, checksum, &output)?;
-    }
+    let sdk_verified_checksum = match target.checksum {
+        Some(checksum) => validate_checksum_headers(target, object_size, checksum, &output)?,
+        None => None,
+    };
     let expected_data_len = expected_end - req_range.start;
     received_headers(expected_data_len);
     let mtime = output
@@ -276,10 +196,11 @@ pub(super) async fn read_response(
     let capacity = usize::try_from(expected_data_len).map_err(|_| {
         DownloadError::InvalidResponse("Response range exceeds addressable memory".to_owned())
     })?;
-    let mut streaming_digest = match target.checksum {
-        Some(Checksum::Crc64Nvme(_))
-            if !checksum_observer.is_some_and(Crc64NvmeObserver::is_validating) =>
-        {
+    // `GetObject` enables `ChecksumMode::Enabled`, so aws-sdk-s3 validates the streamed body
+    // against any valid `x-amz-checksum-crc64nvme` header and fails `try_next` on mismatch.
+    // Fall back to single-pass `crc-turbo` hashing only when no decodable header was present.
+    let mut streaming_digest = match (target.checksum, sdk_verified_checksum) {
+        (Some(Checksum::Crc64Nvme(_)), None) => {
             Some(crc_turbo::Digest::new(crc_turbo::CrcAlgorithm::Crc64Nvme))
         }
         _ => None,
@@ -309,7 +230,7 @@ pub(super) async fn read_response(
     }
     let verified_checksum = streaming_digest
         .map(|digest| Checksum::Crc64Nvme(digest.finalize()))
-        .or_else(|| checksum_observer.and_then(Crc64NvmeObserver::matched));
+        .or(sdk_verified_checksum);
     Ok(ObjectPiece::new(mtime, data.freeze(), object_size)
         .with_verified_checksum(verified_checksum))
 }
@@ -330,11 +251,9 @@ pub(super) fn map_get_object_error(
             timeout: elapsed,
         };
     }
-    let status = error
-        .raw_response()
-        .map(|response| response.status().as_u16());
-    let object_size = error
-        .raw_response()
+    let raw_response = error.raw_response();
+    let status = raw_response.map(|response| response.status().as_u16());
+    let object_size = raw_response
         .and_then(|response| response.headers().get("content-range"))
         .and_then(ContentRange::parse)
         .and_then(|content_range| match content_range {
@@ -400,20 +319,11 @@ mod tests {
         operation::get_object::{GetObjectError, GetObjectOutput},
         primitives::{ByteStream, SdkBody},
     };
-    use aws_smithy_runtime_api::client::{
-        orchestrator::HttpResponse,
-        unit_of_work::checksums::{
-            ChecksumEvent, ChecksumEventKind, ChecksumSkip, Match, Mismatch, NotValidated,
-            ObserveResponseChecksum, Validating,
-        },
-    };
+    use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
     use rstest::rstest;
 
-    use super::{
-        Checksum, Crc64NvmeObserver, DownloadError, ResponseTarget, map_get_object_error,
-        read_response,
-    };
-    use crate::types::{ObjectKey, ReplicaName};
+    use super::{Checksum, DownloadError, ResponseTarget, map_get_object_error, read_response};
+    use crate::types::{ObjectKey, ReplicaName, crc64nvme};
 
     // Base64 of big-endian CRC64-NVMe for "123456789" (0xae8b14860a799888).
     const B64_CRC64: &str = "rosUhgp5mIg=";
@@ -474,115 +384,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn crc64nvme_observer_tracks_attempts_algorithms_and_endings() {
-        let observer = Crc64NvmeObserver::default();
-        let send = |attempt, kind| observer.on_event(&ChecksumEvent::new(attempt, kind));
-
-        // Stale drop from attempt 1 must not clear active validation on attempt 2.
-        send(
-            1,
-            ChecksumEventKind::Validating(Validating::new("crc64nvme")),
-        );
-        send(
-            2,
-            ChecksumEventKind::Validating(Validating::new("crc64nvme")),
-        );
-        send(1, ChecksumEventKind::Dropped);
-        assert!(observer.is_validating());
-        assert_eq!(observer.matched(), None);
-
-        send(2, ChecksumEventKind::Matched(Match::new(B64_CRC64)));
-        assert_eq!(observer.matched(), Some(CRC_123456789));
-
-        // Non-crc64nvme algorithms are ignored.
-        send(3, ChecksumEventKind::Validating(Validating::new("crc32")));
-        assert!(!observer.is_validating());
-        send(3, ChecksumEventKind::Matched(Match::new("y/Q5Jg==")));
-        assert_eq!(observer.matched(), None);
-
-        // Mismatch and NotValidated clear state.
-        for (attempt, ending) in [
-            (
-                4,
-                ChecksumEventKind::Mismatched(Mismatch::new(B64_CRC64, "AAAAAAAAAAA=")),
-            ),
-            (
-                5,
-                ChecksumEventKind::NotValidated(NotValidated::new(ChecksumSkip::NoChecksum)),
-            ),
-        ] {
-            send(
-                attempt,
-                ChecksumEventKind::Validating(Validating::new("crc64nvme")),
-            );
-            send(attempt, ending);
-            assert!(!observer.is_validating());
-            assert_eq!(observer.matched(), None);
-        }
-    }
-
+    #[rstest]
+    #[case::valid_header_skips_streaming_digest(
+        Some(CRC_123456789),
+        Some(B64_CRC64),
+        Some(CRC_123456789)
+    )]
+    #[case::missing_header_streams_digest(Some(CRC_123456789), None, Some(crc64nvme(b"987654321")))]
+    #[case::multipart_header_streams_digest(
+        Some(CRC_123456789),
+        Some("rosUhgp5mIg=-2"),
+        Some(crc64nvme(b"987654321"))
+    )]
+    #[case::undecodable_header_streams_digest(
+        Some(CRC_123456789),
+        Some("not-base64"),
+        Some(crc64nvme(b"987654321"))
+    )]
+    #[case::unchecksummed_skips_digest(None, Some(B64_CRC64), None)]
     #[tokio::test]
-    async fn sdk_observer_fires_and_read_response_skips_crc_turbo() {
-        use aws_smithy_runtime_api::client::{
-            http::{HttpConnector, HttpConnectorFuture},
-            orchestrator::HttpRequest,
-        };
-
-        #[derive(Debug)]
-        struct Single206Connector;
-
-        impl HttpConnector for Single206Connector {
-            fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
-                let mut resp =
-                    HttpResponse::new(206.try_into().unwrap(), SdkBody::from("123456789"));
-                resp.headers_mut().insert("content-range", "bytes 0-8/9");
-                resp.headers_mut().insert("content-length", "9");
-                resp.headers_mut()
-                    .insert("x-amz-checksum-crc64nvme", B64_CRC64);
-                HttpConnectorFuture::new(std::future::ready(Ok(resp)))
-            }
-        }
-
-        // Verify ChecksumObserverInterceptor actually receives Validating + Matched from aws-sdk-s3
-        // on a 206 Partial Content response.
-        let observer = Crc64NvmeObserver::default();
-        let client = super::super::tests::s3_client_with_connector(Single206Connector, 1);
-        let output = client
-            .get_object()
-            .bucket("zone-a")
-            .key("chunk")
-            .range("bytes=0-15")
-            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
-            .customize()
-            .interceptor(super::ChecksumObserverInterceptor(observer.clone()))
-            .send()
-            .await
-            .unwrap();
-        assert!(observer.is_validating());
-        assert_eq!(observer.matched(), None);
-
-        let piece = read_response(
-            ResponseTarget {
-                bucket: &ReplicaName::new("zone-a").unwrap(),
-                object: &ObjectKey::new("chunk").unwrap(),
-                range: &(0..16),
-                object_size: Some(9),
-                checksum: Some(CRC_123456789),
-            },
-            output,
-            Some(&observer),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        assert_eq!(observer.matched(), Some(CRC_123456789));
-        assert_eq!(piece.verified_checksum, Some(CRC_123456789));
-
-        // Sentinel body with an already-validating observer proves read_response skips crc-turbo.
+    async fn read_response_checksum_verification_path(
+        #[case] checksum: Option<Checksum>,
+        #[case] header_crc: Option<&str>,
+        #[case] expected_verified: Option<Checksum>,
+    ) {
+        // Non-matching sentinel body distinguishes header trust (SDK-validated) from crc-turbo.
         let output = GetObjectOutput::builder()
             .content_range("bytes 0-8/9")
-            .checksum_crc64_nvme(B64_CRC64)
+            .set_checksum_crc64_nvme(header_crc.map(str::to_owned))
             .body(ByteStream::from_static(b"987654321"))
             .build();
         let piece = read_response(
@@ -591,14 +420,13 @@ mod tests {
                 object: &ObjectKey::new("chunk").unwrap(),
                 range: &(0..16),
                 object_size: Some(9),
-                checksum: Some(CRC_123456789),
+                checksum,
             },
             output,
-            Some(&observer),
             |_| {},
         )
         .await
         .unwrap();
-        assert_eq!(piece.verified_checksum, Some(CRC_123456789));
+        assert_eq!(piece.verified_checksum, expected_verified);
     }
 }

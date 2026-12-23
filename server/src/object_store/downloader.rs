@@ -1102,10 +1102,7 @@ mod tests {
         scripted_downloader(responses).0
     }
 
-    pub(super) fn s3_client_with_connector(
-        connector: impl HttpConnector + 'static,
-        max_attempts: u32,
-    ) -> aws_sdk_s3::Client {
+    fn s3_client_with_connector(connector: impl HttpConnector + 'static) -> aws_sdk_s3::Client {
         let connector = SharedHttpConnector::new(connector);
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
@@ -1113,11 +1110,7 @@ mod tests {
             .region(Region::new("us-east-1"))
             .endpoint_url("http://s3.test")
             .force_path_style(true)
-            .retry_config(
-                RetryConfig::standard()
-                    .with_max_attempts(max_attempts)
-                    .with_initial_backoff(Duration::from_millis(1)),
-            )
+            .retry_config(RetryConfig::standard().with_max_attempts(1))
             .retry_partition(crate::object_store::isolated_retry_partition())
             .http_client(http_client_fn(move |_, _| connector.clone()))
             .build();
@@ -1126,7 +1119,7 @@ mod tests {
 
     fn downloader_with_connector(connector: impl HttpConnector + 'static) -> S3Downloader {
         Downloader::new(
-            s3_client_with_connector(connector, 1),
+            s3_client_with_connector(connector),
             DownloadLimits::default(),
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
@@ -4395,7 +4388,6 @@ mod tests {
                 checksum,
             },
             output,
-            None,
             |_| {},
         )
         .await
@@ -4477,42 +4469,91 @@ mod tests {
         }
     }
 
-    fn resp_206(crc: Option<&str>, body: SdkBody) -> HttpResponse {
+    fn resp_206_body(
+        len: usize,
+        headers: &[(&'static str, &'static str)],
+        body: SdkBody,
+    ) -> HttpResponse {
         let mut resp = HttpResponse::new(206.try_into().unwrap(), body);
-        resp.headers_mut().insert("content-range", "bytes 0-8/9");
-        resp.headers_mut().insert("content-length", "9");
-        if let Some(crc) = crc {
-            resp.headers_mut()
-                .insert("x-amz-checksum-crc64nvme", crc.to_owned());
+        resp.headers_mut()
+            .insert("content-range", format!("bytes 0-{}/{len}", len - 1));
+        resp.headers_mut().insert("content-length", len.to_string());
+        for &(name, value) in headers {
+            resp.headers_mut().insert(name, value);
         }
         resp
+    }
+
+    fn resp_206(headers: &[(&'static str, &'static str)], body: &'static str) -> HttpResponse {
+        resp_206_body(body.len(), headers, SdkBody::from(body))
+    }
+
+    fn s3_error_resp(status: u16, code: &str, content_range: Option<&str>) -> HttpResponse {
+        let mut response = HttpResponse::new(
+            status.try_into().unwrap(),
+            SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
+        );
+        if let Some(content_range) = content_range {
+            response
+                .headers_mut()
+                .insert("content-range", content_range.to_owned());
+        }
+        response
+    }
+
+    async fn download_with_checksum<B: Backend<Request = ()>>(
+        downloader: &Downloader<B>,
+        replicas: &[&str],
+        object_size: Option<u64>,
+        checksum: Option<Checksum>,
+    ) -> Result<super::DownloadOutput, DownloadError> {
+        let replicas =
+            ReplicaList::new(replicas.iter().map(|name| ReplicaName::new(*name).unwrap())).unwrap();
+        let config = B::Config::default();
+        let read = super::DirectRead {
+            backend: downloader.backend.as_ref(),
+            config: &config,
+            replicas: super::resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
+            prepared: &(),
+        };
+        let object = ObjectKey::new("chunk").unwrap();
+        let range = 0..PAGE_SIZE;
+        downloader
+            .scheduler
+            .download_prepared(
+                DownloadRequest {
+                    replicas: &replicas,
+                    object: &object,
+                    range: &range,
+                    object_size,
+                    checksum,
+                },
+                &read,
+            )
+            .await
     }
 
     #[rstest]
     #[case::zero_byte_plug_falls_back(
         vec![
-            ("zone-a", {
-                let mut r = HttpResponse::new(416.try_into().unwrap(), SdkBody::from("<Error><Code>InvalidRange</Code></Error>"));
-                r.headers_mut().insert("content-range", "bytes */0");
-                r
-            }),
-            ("zone-b", resp_206(Some(B64_123456789), SdkBody::from("123456789"))),
+            ("zone-a", s3_error_resp(416, "InvalidRange", Some("bytes */0"))),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
         ],
         true
     )]
     #[case::transit_corruption_falls_back(
         vec![
-            ("zone-a", resp_206(Some(B64_123456789), SdkBody::from("987654321"))),
-            ("zone-b", resp_206(Some(B64_123456789), SdkBody::from("123456789"))),
+            ("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "987654321")),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
         ],
         true
     )]
     #[case::body_mismatch_conflicts(
-        vec![("zone-a", resp_206(None, SdkBody::from("987654321")))],
+        vec![("zone-a", resp_206(&[], "987654321"))],
         false
     )]
     #[case::header_mismatch_conflicts(
-        vec![("zone-a", resp_206(Some("AAAAAAAAAAA="), pending_sdk_body()))],
+        vec![("zone-a", resp_206_body(9, &[("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")], pending_sdk_body()))],
         false
     )]
     #[tokio::test(start_paused = true)]
@@ -4520,36 +4561,18 @@ mod tests {
         #[case] responses: Vec<(&'static str, HttpResponse)>,
         #[case] expect_fallback: bool,
     ) {
-        use super::{DirectRead, resolve_replicas};
-
         let ranges_seen = Arc::new(Mutex::new(Vec::new()));
         let downloader = downloader_with_connector(QueuedConnector {
             responses: Mutex::new(responses.into()),
             ranges_seen: Arc::clone(&ranges_seen),
         });
-        let replicas =
-            ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
-                .unwrap();
-        let config = S3RequestConfig::default();
-        let read = DirectRead {
-            backend: downloader.backend.as_ref(),
-            config: &config,
-            replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
-            prepared: &(),
-        };
-        let object = ObjectKey::new("segment").unwrap();
-        let range = 0..PAGE_SIZE;
         let result = timeout(
             Duration::from_millis(50),
-            downloader.scheduler.download_prepared(
-                DownloadRequest {
-                    replicas: &replicas,
-                    object: &object,
-                    range: &range,
-                    object_size: Some(9),
-                    checksum: Some(CRC_123456789),
-                },
-                &read,
+            download_with_checksum(
+                &downloader,
+                &["zone-a", "zone-b"],
+                Some(9),
+                Some(CRC_123456789),
             ),
         )
         .await
@@ -4617,29 +4640,13 @@ mod tests {
         }
     }
 
-    fn s3_error_resp(status: u16, code: &str, content_range: Option<&str>) -> HttpResponse {
-        let mut response = HttpResponse::new(
-            status.try_into().unwrap(),
-            SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
-        );
-        if let Some(content_range) = content_range {
-            response
-                .headers_mut()
-                .insert("content-range", content_range.to_owned());
-        }
-        response
-    }
-
     fn zero_byte_as_missing_downloader(
         responses: Vec<(&'static str, HttpResponse)>,
     ) -> Downloader<ZeroByteAsMissingS3> {
-        let client = s3_client_with_connector(
-            QueuedConnector {
-                responses: Mutex::new(responses.into()),
-                ranges_seen: Arc::new(Mutex::new(Vec::new())),
-            },
-            1,
-        );
+        let client = s3_client_with_connector(QueuedConnector {
+            responses: Mutex::new(responses.into()),
+            ranges_seen: Arc::new(Mutex::new(Vec::new())),
+        });
         Downloader::new(
             ZeroByteAsMissingS3(client),
             DownloadLimits {
@@ -4652,14 +4659,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rebind_preserves_streaming_timeline_and_neutral_health_across_plug_fallback() {
+    async fn rebind_preserves_metadata_timeline_and_neutral_health() {
         let replicas =
             ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
                 .unwrap();
         let object = ObjectKey::new("chunk").unwrap();
         let config = S3RequestConfig::default();
 
-        // PrepareRequest::rebind preserves all caller metadata and substitutes config.
         let inner_config = S3RequestConfig {
             max_attempts: Some(2),
             ..S3RequestConfig::default()
@@ -4689,14 +4695,7 @@ mod tests {
         );
 
         let payload = vec![b'x'; 4096];
-        let resp_4k = || {
-            let mut resp =
-                HttpResponse::new(206.try_into().unwrap(), SdkBody::from(payload.clone()));
-            resp.headers_mut()
-                .insert("content-range", "bytes 0-4095/4096");
-            resp.headers_mut().insert("content-length", "4096");
-            resp
-        };
+        let resp_4k = || resp_206_body(payload.len(), &[], SdkBody::from(payload.clone()));
         let downloader = zero_byte_as_missing_downloader(vec![
             ("zone-a", s3_error_resp(416, "InvalidRange", None)),
             ("zone-b", resp_4k()),
@@ -4770,106 +4769,48 @@ mod tests {
         assert_eq!(err.to_string(), expected.to_string());
     }
 
-    fn resp_206_with_headers(
-        headers: &[(&'static str, &'static str)],
-        body: &'static str,
-    ) -> HttpResponse {
-        let mut resp = HttpResponse::new(206.try_into().unwrap(), SdkBody::from(body));
-        let len = body.len();
-        resp.headers_mut()
-            .insert("content-range", format!("bytes 0-{}/{len}", len - 1));
-        resp.headers_mut().insert("content-length", len.to_string());
-        for &(name, value) in headers {
-            resp.headers_mut().insert(name, value);
-        }
-        resp
-    }
-
     #[rstest]
     #[case::sdk_crc64nvme(
-        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
-        1,
+        resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"),
         Some(CRC_123456789),
         Ok(Some(CRC_123456789)),
     )]
     #[case::missing_header_streams_once(
-        vec![("zone-a", resp_206_with_headers(&[], "123456789"))],
-        1,
+        resp_206(&[], "123456789"),
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::multipart_header_streams_once(
+        resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "123456789"),
         Some(CRC_123456789),
         Ok(Some(CRC_123456789)),
     )]
     #[case::other_sdk_algo_matches(
-        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"))],
-        1,
+        resp_206(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"),
         Some(CRC_123456789),
         Ok(Some(CRC_123456789)),
     )]
     #[case::other_sdk_algo_conflicts(
-        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"))],
-        1,
+        resp_206(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"),
         Some(CRC_123456789),
         Err(()),
     )]
-    #[case::sdk_retry_after_503(
-        vec![
-            ("zone-a", s3_error_resp(503, "SlowDown", None)),
-            ("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
-        ],
-        2,
-        Some(CRC_123456789),
-        Ok(Some(CRC_123456789)),
-    )]
-    #[case::unchecksummed_skips_observer(
-        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
-        1,
+    #[case::unchecksummed_leaves_verified_checksum_none(
+        resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"),
         None,
         Ok(None),
     )]
     #[tokio::test(start_paused = true)]
     async fn s3_checksum_verification_modes(
-        #[case] responses: Vec<(&'static str, HttpResponse)>,
-        #[case] max_attempts: u32,
+        #[case] response: HttpResponse,
         #[case] checksum: Option<Checksum>,
         #[case] expected: Result<Option<Checksum>, ()>,
     ) {
-        use super::{DirectRead, resolve_replicas};
-
-        let client = s3_client_with_connector(
-            QueuedConnector {
-                responses: Mutex::new(responses.into()),
-                ranges_seen: Arc::new(Mutex::new(Vec::new())),
-            },
-            max_attempts,
-        );
-        let downloader = Downloader::new(
-            client,
-            DownloadLimits::default(),
-            Arc::new(Mutex::new(SlidingThroughput::default())),
-        )
-        .unwrap();
-        let replicas = ReplicaList::from(ReplicaName::new("zone-a").unwrap());
-        let req_config = S3RequestConfig::default();
-        let read = DirectRead {
-            backend: downloader.backend.as_ref(),
-            config: &req_config,
-            replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
-            prepared: &(),
-        };
-        let object = ObjectKey::new("chunk").unwrap();
-        let range = 0..PAGE_SIZE;
-        let result = downloader
-            .scheduler
-            .download_prepared(
-                DownloadRequest {
-                    replicas: &replicas,
-                    object: &object,
-                    range: &range,
-                    object_size: Some(9),
-                    checksum,
-                },
-                &read,
-            )
-            .await;
+        let downloader = downloader_with_connector(QueuedConnector {
+            responses: Mutex::new(VecDeque::from([("zone-a", response)])),
+            ranges_seen: Arc::new(Mutex::new(Vec::new())),
+        });
+        let result = download_with_checksum(&downloader, &["zone-a"], Some(9), checksum).await;
         match expected {
             Ok(expected_verified) => {
                 assert_eq!(result.unwrap().piece.verified_checksum, expected_verified);
@@ -4895,7 +4836,7 @@ mod tests {
         #[case] expected_size: Option<u64>,
         #[case] expect_ok: bool,
     ) {
-        use super::{DirectRead, ObjectPiece, resolve_replicas};
+        use super::ObjectPiece;
 
         #[derive(Debug)]
         struct FixedPieceBackend(&'static [u8], Option<Checksum>);
@@ -4935,28 +4876,9 @@ mod tests {
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
         .unwrap();
-        let replicas = ReplicaList::from(ReplicaName::new("zone-a").unwrap());
-        let read = DirectRead {
-            backend: downloader.backend.as_ref(),
-            config: &(),
-            replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
-            prepared: &(),
-        };
-        let object = ObjectKey::new("chunk").unwrap();
-        let range = 0..PAGE_SIZE;
-        let result = downloader
-            .scheduler
-            .download_prepared(
-                DownloadRequest {
-                    replicas: &replicas,
-                    object: &object,
-                    range: &range,
-                    object_size: expected_size,
-                    checksum: Some(CRC_123456789),
-                },
-                &read,
-            )
-            .await;
+        let result =
+            download_with_checksum(&downloader, &["zone-a"], expected_size, Some(CRC_123456789))
+                .await;
         if expect_ok {
             assert_eq!(result.unwrap().piece.verified_checksum, Some(CRC_123456789));
         } else {
