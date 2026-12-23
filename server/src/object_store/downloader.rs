@@ -4443,15 +4443,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_header(Some(9), Some(CRC_123456789), None)]
-    #[case::matching_header(Some(9), Some(CRC_123456789), Some(B64_123456789))]
-    #[case::undecodable_header(Some(9), Some(CRC_123456789), Some("not-base64"))]
-    #[case::unverified_size_mismatch(Some(8), None, None)]
+    #[case::no_header(Some(9), Some(CRC_123456789), None, None)]
+    #[case::matching_header(Some(9), Some(CRC_123456789), Some(B64_123456789), Some(CRC_123456789))]
+    #[case::multipart_header(Some(9), Some(CRC_123456789), Some("rosUhgp5mIg=-2"), None)]
+    #[case::undecodable_header(Some(9), Some(CRC_123456789), Some("not-base64"), None)]
+    #[case::unverified_size_mismatch(Some(8), None, Some(B64_123456789), None)]
     #[tokio::test]
     async fn read_response_accepts_checksum_headers_and_preserves_unverified_size(
         #[case] expected_size: Option<u64>,
         #[case] checksum: Option<Checksum>,
         #[case] header_crc: Option<&str>,
+        #[case] expected_verified: Option<Checksum>,
     ) {
         let output = GetObjectOutput::builder()
             .content_range("bytes 0-8/9")
@@ -4462,8 +4464,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            (piece.data.as_ref(), piece.object_size),
-            (&b"123456789"[..], 9)
+            (
+                piece.data.as_ref(),
+                piece.object_size,
+                piece.verified_checksum,
+            ),
+            (&b"123456789"[..], 9, expected_verified)
         );
     }
 
@@ -4954,20 +4960,20 @@ mod tests {
         Some(CRC_123456789),
         Ok(Some(CRC_123456789)),
     )]
-    #[case::missing_header_streams_once(
+    #[case::missing_header_hashes_in_fetch_piece(
         resp_206(&[], "123456789"),
         Some(CRC_123456789),
-        Ok(Some(CRC_123456789)),
+        Ok(None),
     )]
-    #[case::multipart_header_streams_once(
+    #[case::multipart_header_hashes_in_fetch_piece(
         resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "123456789"),
         Some(CRC_123456789),
-        Ok(Some(CRC_123456789)),
+        Ok(None),
     )]
     #[case::other_sdk_algo_matches(
         resp_206(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"),
         Some(CRC_123456789),
-        Ok(Some(CRC_123456789)),
+        Ok(None),
     )]
     #[case::other_sdk_algo_conflicts(
         resp_206(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"),

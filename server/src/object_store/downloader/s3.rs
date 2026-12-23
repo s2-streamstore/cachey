@@ -198,13 +198,6 @@ pub(super) async fn read_response(
     })?;
     // `GetObject` enables `ChecksumMode::Enabled`, so aws-sdk-s3 validates the streamed body
     // against any valid `x-amz-checksum-crc64nvme` header and fails `try_next` on mismatch.
-    // Fall back to single-pass `crc-turbo` hashing only when no decodable header was present.
-    let mut streaming_digest = match (target.checksum, sdk_verified_checksum) {
-        (Some(Checksum::Crc64Nvme(_)), None) => {
-            Some(crc_turbo::Digest::new(crc_turbo::CrcAlgorithm::Crc64Nvme))
-        }
-        _ => None,
-    };
     let mut body = output.body;
     let mut data = BytesMut::with_capacity(capacity);
     while let Some(chunk) = body
@@ -217,9 +210,6 @@ pub(super) async fn read_response(
                 "Body exceeds expected {expected_data_len} bytes"
             )));
         }
-        if let Some(digest) = &mut streaming_digest {
-            digest.update(&chunk);
-        }
         data.extend_from_slice(&chunk);
     }
     if data.len() as u64 != expected_data_len {
@@ -228,11 +218,8 @@ pub(super) async fn read_response(
             data.len()
         )));
     }
-    let verified_checksum = streaming_digest
-        .map(|digest| Checksum::Crc64Nvme(digest.finalize()))
-        .or(sdk_verified_checksum);
     Ok(ObjectPiece::new(mtime, data.freeze(), object_size)
-        .with_verified_checksum(verified_checksum))
+        .with_verified_checksum(sdk_verified_checksum))
 }
 
 pub(super) fn map_get_object_error(
@@ -315,19 +302,13 @@ mod tests {
     use std::{ops::Range, time::Duration};
 
     use aws_sdk_s3::{
-        error::ErrorMetadata,
-        operation::get_object::{GetObjectError, GetObjectOutput},
-        primitives::{ByteStream, SdkBody},
+        error::ErrorMetadata, operation::get_object::GetObjectError, primitives::SdkBody,
     };
     use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
     use rstest::rstest;
 
-    use super::{Checksum, DownloadError, ResponseTarget, map_get_object_error, read_response};
-    use crate::types::{ObjectKey, ReplicaName, crc64nvme};
-
-    // Base64 of big-endian CRC64-NVMe for "123456789" (0xae8b14860a799888).
-    const B64_CRC64: &str = "rosUhgp5mIg=";
-    const CRC_123456789: Checksum = Checksum::Crc64Nvme(0xae8b_1486_0a79_9888);
+    use super::{DownloadError, map_get_object_error};
+    use crate::types::ReplicaName;
 
     #[rstest]
     #[case::zero_start_with_code(Some("InvalidRange"), None, 0..16_777_216, Some(0))]
@@ -382,51 +363,5 @@ mod tests {
             ),
             "{mapped:?}"
         );
-    }
-
-    #[rstest]
-    #[case::valid_header_skips_streaming_digest(
-        Some(CRC_123456789),
-        Some(B64_CRC64),
-        Some(CRC_123456789)
-    )]
-    #[case::missing_header_streams_digest(Some(CRC_123456789), None, Some(crc64nvme(b"987654321")))]
-    #[case::multipart_header_streams_digest(
-        Some(CRC_123456789),
-        Some("rosUhgp5mIg=-2"),
-        Some(crc64nvme(b"987654321"))
-    )]
-    #[case::undecodable_header_streams_digest(
-        Some(CRC_123456789),
-        Some("not-base64"),
-        Some(crc64nvme(b"987654321"))
-    )]
-    #[case::unchecksummed_skips_digest(None, Some(B64_CRC64), None)]
-    #[tokio::test]
-    async fn read_response_checksum_verification_path(
-        #[case] checksum: Option<Checksum>,
-        #[case] header_crc: Option<&str>,
-        #[case] expected_verified: Option<Checksum>,
-    ) {
-        // Non-matching sentinel body distinguishes header trust (SDK-validated) from crc-turbo.
-        let output = GetObjectOutput::builder()
-            .content_range("bytes 0-8/9")
-            .set_checksum_crc64_nvme(header_crc.map(str::to_owned))
-            .body(ByteStream::from_static(b"987654321"))
-            .build();
-        let piece = read_response(
-            ResponseTarget {
-                bucket: &ReplicaName::new("zone-a").unwrap(),
-                object: &ObjectKey::new("chunk").unwrap(),
-                range: &(0..16),
-                object_size: Some(9),
-                checksum,
-            },
-            output,
-            |_| {},
-        )
-        .await
-        .unwrap();
-        assert_eq!(piece.verified_checksum, expected_verified);
     }
 }
