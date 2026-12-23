@@ -1,10 +1,10 @@
 [package]
 name = "cachey-common"
 version = "0.1.0"
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
-repository.workspace = true
+edition = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
 description = "Wire protocol types, headers, and constants for Cachey"
 
 [dependencies]

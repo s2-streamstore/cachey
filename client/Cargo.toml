@@ -1,10 +1,10 @@
 [package]
 name = "cachey-client"
 version = "0.1.1"
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
-repository.workspace = true
+edition = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
 description = "HTTP/2 client with connection pooling and load-aware routing for Cachey"
 
 [features]
