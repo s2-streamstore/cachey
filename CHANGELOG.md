@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1](https://github.com/s2-streamstore/cachey/compare/0.20.0...0.20.1) - 2026-12-23
+
+### Added
+
+- split workspace into common, server, and client crates ([#272](https://github.com/s2-streamstore/cachey/pull/272))
+
 ## [0.20.0](https://github.com/s2-streamstore/cachey/compare/0.19.0...0.20.0) - 2026-12-23
 
 ### Added
