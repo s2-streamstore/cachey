@@ -346,11 +346,11 @@ impl Backend for SimulatedBackend {
                 .map_err(|err| DownloadError::BodyStreaming(err.to_string()))?;
         }
         client.finish();
-        Ok(ObjectPiece {
-            data: self.payload.slice(..response.body_bytes),
+        Ok(ObjectPiece::new(
+            0,
+            self.payload.slice(..response.body_bytes),
             object_size,
-            mtime: 0,
-        })
+        ))
     }
 }
 

@@ -89,18 +89,18 @@ async fn next_completion<F: Future<Output = Completion>>(
 fn priority(error: &DownloadError) -> u8 {
     match error {
         DownloadError::NoSuchKey => 0,
-        DownloadError::AdmissionTimeout => 1,
-        DownloadError::Timeout { .. } => 2,
+        DownloadError::RangeNotSatisfied { .. } => 1,
+        DownloadError::AdmissionTimeout => 2,
+        DownloadError::Timeout { .. } => 3,
         DownloadError::UnknownReplica
         | DownloadError::InvalidObjectState(_)
         | DownloadError::InvalidResponse(_)
         | DownloadError::BodyStreaming(_)
         | DownloadError::Overloaded(_)
         | DownloadError::Unknown(_)
-        | DownloadError::RangeNotSatisfied { .. }
         | DownloadError::ObjectTooLarge { .. }
         | DownloadError::AdmissionExhausted { .. }
-        | DownloadError::Conflict => 3,
+        | DownloadError::Conflict => 4,
     }
 }
 
@@ -145,6 +145,14 @@ struct ReplicaStates {
     largest_object_size: Option<u64>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Exhaustion {
+    #[default]
+    None,
+    Deadline,
+    RetryBudget,
+}
+
 impl ReplicaStates {
     fn new(replica_count: usize) -> Self {
         Self {
@@ -173,7 +181,8 @@ impl ReplicaStates {
         replica.error = Some((self.failure_sequence, error));
     }
 
-    fn into_error(self, retry_budget_exhausted: bool) -> DownloadError {
+    fn into_error(self, replicas: &[ReplicaName], exhaustion: Exhaustion) -> DownloadError {
+        let first_unsettled = self.replicas.iter().position(|replica| !replica.settled());
         let mut last_error = self
             .replicas
             .into_iter()
@@ -183,14 +192,24 @@ impl ReplicaStates {
         if let Some(DownloadError::RangeNotSatisfied { object_size, .. }) = &mut last_error {
             *object_size = self.largest_object_size;
         }
-        match last_error {
-            None | Some(DownloadError::NoSuchKey) if retry_budget_exhausted => {
-                DownloadError::Overloaded(
-                    "Replica retry budget exhausted during widespread overload".to_owned(),
-                )
-            }
-            Some(error) => error,
-            None => DownloadError::Unknown("No replica could complete the read".to_owned()),
+        match (last_error, exhaustion, first_unsettled) {
+            (
+                None | Some(DownloadError::NoSuchKey | DownloadError::RangeNotSatisfied { .. }),
+                Exhaustion::RetryBudget,
+                Some(_),
+            ) => DownloadError::Overloaded(
+                "Replica retry budget exhausted during widespread overload".to_owned(),
+            ),
+            (
+                None | Some(DownloadError::NoSuchKey | DownloadError::RangeNotSatisfied { .. }),
+                Exhaustion::Deadline,
+                Some(index),
+            ) => DownloadError::Timeout {
+                replica: replicas[index].clone(),
+                timeout: Duration::ZERO,
+            },
+            (Some(error), _, _) => error,
+            (None, _, _) => DownloadError::Unknown("No replica could complete the read".to_owned()),
         }
     }
 }
@@ -403,7 +422,7 @@ struct Followups<'a> {
     retried: bool,
     /// Whether a final per-replica wait cap has already been spent, preventing repeated 1 s waits.
     final_queue_exhausted: bool,
-    retry_budget_exhausted: bool,
+    exhaustion: Exhaustion,
     backup_admission: Option<BackupPermit>,
 }
 
@@ -423,7 +442,8 @@ impl Followups<'_> {
     }
 
     fn into_error(self) -> DownloadError {
-        self.states.into_error(self.retry_budget_exhausted)
+        self.states
+            .into_error(self.request.download.replicas, self.exhaustion)
     }
 
     /// A later copy needs the time its replica would allow before a timeout counts as a
@@ -651,6 +671,9 @@ impl Followups<'_> {
             .download_deadline
             .saturating_duration_since(now);
         if remaining.is_zero() {
+            if matches!(trigger, Trigger::Fallback) && matches!(self.exhaustion, Exhaustion::None) {
+                self.exhaustion = Exhaustion::Deadline;
+            }
             return None;
         }
         let scheduler = self.request.scheduler;
@@ -689,7 +712,9 @@ impl Followups<'_> {
                             allow_body_retry = false;
                             continue;
                         }
-                        self.retry_budget_exhausted |= overloaded;
+                        if overloaded {
+                            self.exhaustion = Exhaustion::RetryBudget;
+                        }
                         return None;
                     };
                     Some(AttemptCredit::Retry(permit))
@@ -814,7 +839,7 @@ impl DownloadScheduler {
             primary_idx: primary,
             retried: false,
             final_queue_exhausted: false,
-            retry_budget_exhausted: false,
+            exhaustion: Exhaustion::None,
             backup_admission,
         };
         followups.started(primary);
@@ -1023,7 +1048,7 @@ mod tests {
 
     use itertools::Itertools;
 
-    use super::{DownloadError, ReplicaStates};
+    use super::{DownloadError, Exhaustion, ReplicaStates};
     use crate::types::ReplicaName;
 
     fn timeout(replica: &str) -> DownloadError {
@@ -1043,15 +1068,20 @@ mod tests {
         ]
     }
 
+    fn test_replicas() -> [ReplicaName; 3] {
+        ["primary", "peer", "fallback"].map(|name| ReplicaName::new(name).unwrap())
+    }
+
     fn assert_replica_errors(
         errors: impl IntoIterator<Item = (usize, DownloadError)>,
         expected: &DownloadError,
     ) {
-        let mut fallback_errors = ReplicaStates::new(3);
+        let replicas = test_replicas();
+        let mut fallback_errors = ReplicaStates::new(replicas.len());
         for (index, error) in errors {
             fallback_errors.record(index, error);
         }
-        let actual = fallback_errors.into_error(false);
+        let actual = fallback_errors.into_error(&replicas, Exhaustion::None);
         assert_eq!(discriminant(&actual), discriminant(expected), "{actual:?}");
         assert_eq!(actual.to_string(), expected.to_string());
     }
@@ -1071,10 +1101,11 @@ mod tests {
 
     #[test]
     fn partial_misses_do_not_mask_other_replica_errors() {
-        for error in backend_errors()
-            .into_iter()
-            .chain([DownloadError::AdmissionTimeout, timeout("peer")])
-        {
+        for error in backend_errors().into_iter().chain([
+            range_error(Some(17)),
+            DownloadError::AdmissionTimeout,
+            timeout("peer"),
+        ]) {
             assert_preferred_in_either_order(&error, &DownloadError::NoSuchKey);
         }
     }
@@ -1082,7 +1113,11 @@ mod tests {
     #[test]
     fn backend_errors_survive_timeout_and_admission_failures() {
         for error in backend_errors() {
-            for fallback in [DownloadError::AdmissionTimeout, timeout("peer")] {
+            for fallback in [
+                range_error(Some(17)),
+                DownloadError::AdmissionTimeout,
+                timeout("peer"),
+            ] {
                 assert_preferred_in_either_order(&error, &fallback);
             }
         }
@@ -1091,6 +1126,7 @@ mod tests {
     #[test]
     fn an_error_its_replica_would_repeat_replaces_that_replicas_other_errors() {
         let overloaded = DownloadError::Overloaded("slow down".to_owned());
+        let range = range_error(Some(0));
         for (errors, expected) in [
             (
                 vec![(0, overloaded.clone()), (0, DownloadError::NoSuchKey)],
@@ -1100,12 +1136,18 @@ mod tests {
                 vec![(0, DownloadError::NoSuchKey), (0, timeout("primary"))],
                 &DownloadError::NoSuchKey,
             ),
+            (vec![(0, overloaded.clone()), (0, range.clone())], &range),
+            (vec![(0, range.clone()), (0, timeout("primary"))], &range),
             (
                 vec![
                     (1, overloaded.clone()),
                     (0, timeout("primary")),
                     (0, DownloadError::NoSuchKey),
                 ],
+                &overloaded,
+            ),
+            (
+                vec![(1, overloaded.clone()), (0, range.clone())],
                 &overloaded,
             ),
         ] {
@@ -1154,39 +1196,66 @@ mod tests {
     }
 
     #[test]
-    fn range_sizes_survive_intervening_backend_errors() {
-        for backend_error in backend_errors() {
-            for size in [Some(0), Some(4), None] {
-                assert_accumulated_error(
-                    [
-                        range_error(Some(17)),
-                        backend_error.clone(),
-                        range_error(size),
-                    ],
-                    &range_error(Some(17)),
-                );
-            }
+    fn range_sizes_survive_intervening_misses() {
+        for size in [Some(0), Some(4), None] {
+            assert_accumulated_error(
+                [
+                    range_error(Some(17)),
+                    DownloadError::NoSuchKey,
+                    range_error(size),
+                ],
+                &range_error(Some(17)),
+            );
         }
     }
 
     #[test]
-    fn range_size_evidence_preserves_error_precedence() {
-        for backend_error in backend_errors() {
-            assert_accumulated_error(
-                [
-                    range_error(Some(17)),
-                    range_error(Some(0)),
-                    backend_error.clone(),
-                ],
-                &backend_error,
-            );
+    fn transient_and_backend_errors_always_beat_unsatisfied_ranges() {
+        for error in backend_errors()
+            .into_iter()
+            .chain([DownloadError::AdmissionTimeout, timeout("peer")])
+        {
+            assert_preferred_in_either_order(&error, &range_error(Some(17)));
+            for ordering in [
+                [range_error(Some(17)), range_error(Some(0)), error.clone()],
+                [range_error(Some(17)), error.clone(), range_error(Some(0))],
+                [error.clone(), range_error(Some(17)), range_error(Some(0))],
+            ] {
+                assert_accumulated_error(ordering, &error);
+            }
         }
-        for error in [
-            DownloadError::NoSuchKey,
-            DownloadError::AdmissionTimeout,
-            timeout("peer"),
-        ] {
-            assert_preferred_in_either_order(&range_error(Some(17)), &error);
+        assert_preferred_in_either_order(&range_error(Some(17)), &DownloadError::NoSuchKey);
+    }
+
+    #[test]
+    fn exhausted_retry_budget_or_deadline_prevents_false_miss_or_range_errors() {
+        let replicas = test_replicas();
+        for partial in [DownloadError::NoSuchKey, range_error(Some(0))] {
+            let mut states = ReplicaStates::new(replicas.len());
+            states.record(0, partial.clone());
+            assert!(matches!(
+                states.into_error(&replicas, Exhaustion::RetryBudget),
+                DownloadError::Overloaded(_)
+            ));
+
+            let mut states = ReplicaStates::new(replicas.len());
+            states.record(0, partial.clone());
+            assert!(matches!(
+                states.into_error(&replicas, Exhaustion::Deadline),
+                DownloadError::Timeout { ref replica, timeout }
+                    if replica == &replicas[1] && timeout == Duration::ZERO
+            ));
+
+            // Once every replica has settled conclusively, earlier exhaustion does not mask it.
+            for exhaustion in [Exhaustion::RetryBudget, Exhaustion::Deadline] {
+                let mut states = ReplicaStates::new(replicas.len());
+                for index in 0..replicas.len() {
+                    states.record(index, partial.clone());
+                }
+                let actual = states.into_error(&replicas, exhaustion);
+                assert_eq!(discriminant(&actual), discriminant(&partial), "{actual:?}");
+                assert_eq!(actual.to_string(), partial.to_string());
+            }
         }
     }
 }

@@ -59,11 +59,11 @@ impl Backend for MemoryBackend {
                 object_size: Some(object_size),
             }));
         }
-        ready(Ok(ObjectPiece {
-            mtime: 1_700_000_000,
-            data: data.slice(request.range.start as usize..end as usize),
+        ready(Ok(ObjectPiece::new(
+            1_700_000_000,
+            data.slice(request.range.start as usize..end as usize),
             object_size,
-        }))
+        )))
     }
 }
 
