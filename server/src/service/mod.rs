@@ -2132,11 +2132,7 @@ mod tests {
                 }
                 TestReplica::Good => (Bytes::from_static(b"cde"), 7),
             };
-            ready(Ok(ObjectPiece {
-                data,
-                mtime: 0,
-                object_size,
-            }))
+            ready(Ok(ObjectPiece::new(0, data, object_size)))
         }
     }
 
@@ -2262,11 +2258,11 @@ mod tests {
                 }
                 let object_size = PAGE_SIZE + 1;
                 let len = request.range.end.min(object_size) - request.range.start;
-                ready(Ok(ObjectPiece {
-                    data: Bytes::from(vec![attempt as u8; len as usize]),
-                    mtime: 0,
+                ready(Ok(ObjectPiece::new(
+                    0,
+                    Bytes::from(vec![attempt as u8; len as usize]),
                     object_size,
-                }))
+                )))
             }
         }
 
@@ -2440,11 +2436,7 @@ mod tests {
             match *request.replica {
                 Some(delay) => {
                     tokio::time::sleep(delay).await;
-                    Ok(ObjectPiece {
-                        mtime: 0,
-                        data: Bytes::from_static(b"data"),
-                        object_size: 4,
-                    })
+                    Ok(ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
                 }
                 None if self.observe_deadline => {
                     let started = tokio::time::Instant::now();
@@ -2487,11 +2479,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.entered.notify_one();
             self.release.notified().await;
-            Ok(ObjectPiece {
-                mtime: 0,
-                data: Bytes::from_static(b"data"),
-                object_size: 4,
-            })
+            Ok(ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
         }
     }
 
@@ -2534,11 +2522,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let delay = self.delays.lock().pop_front().unwrap_or(Duration::ZERO);
             tokio::time::sleep(delay).await;
-            Ok(ObjectPiece {
-                mtime: 0,
-                data: Bytes::from_static(b"data"),
-                object_size: 4,
-            })
+            Ok(ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
         }
     }
 
@@ -3305,11 +3289,11 @@ mod tests {
                 release.notified().await;
             }
             let end = request.range.end.min(self.payload.len() as u64) as usize;
-            Ok(ObjectPiece {
-                mtime: 0,
-                data: self.payload.slice(request.range.start as usize..end),
-                object_size: self.payload.len() as u64,
-            })
+            Ok(ObjectPiece::new(
+                0,
+                self.payload.slice(request.range.start as usize..end),
+                self.payload.len() as u64,
+            ))
         }
     }
 
@@ -3565,17 +3549,17 @@ mod tests {
             if request.object.starts_with("page-") {
                 let object_size = PAGE_SIZE + 16;
                 let end = request.range.end.min(object_size);
-                return ready(Ok(ObjectPiece {
-                    mtime: 1,
-                    data: Bytes::from(vec![b'p'; (end - request.range.start) as usize]),
+                return ready(Ok(ObjectPiece::new(
+                    1,
+                    Bytes::from(vec![b'p'; (end - request.range.start) as usize]),
                     object_size,
-                }));
+                )));
             }
-            ready(Ok(ObjectPiece {
-                mtime: 1,
-                data: self.payload.clone(),
-                object_size: self.payload.len() as u64,
-            }))
+            ready(Ok(ObjectPiece::new(
+                1,
+                self.payload.clone(),
+                self.payload.len() as u64,
+            )))
         }
     }
 
@@ -3905,11 +3889,7 @@ mod tests {
             ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send {
                 let data = Bytes::copy_from_slice(request.object.as_bytes());
                 let object_size = data.len() as u64;
-                ready(Ok(ObjectPiece {
-                    mtime: 1,
-                    data,
-                    object_size,
-                }))
+                ready(Ok(ObjectPiece::new(1, data, object_size)))
             }
         }
 

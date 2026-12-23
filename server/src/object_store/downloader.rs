@@ -66,7 +66,8 @@ pub enum DownloadError {
     #[error("Replica {replica} download timed out after {timeout:?}")]
     Timeout {
         replica: ReplicaName,
-        /// Duration before timeout, excluding admission.
+        /// Duration before timeout, excluding admission for a timed-out copy, or total elapsed
+        /// download time when the download deadline expired before an untried replica could start.
         timeout: Duration,
     },
     /// An observed conflict ends the read immediately, cancelling all outstanding copies.
@@ -307,6 +308,85 @@ impl<B: Backend + ?Sized> ReadRequest<'_, B> {
     }
 }
 
+/// Wraps a [`Backend`], transforming [`DownloadError`] values returned by [`Backend::read`] while
+/// preserving its replica resolution, configuration parsing, request preparation, deadline, hedge
+/// flag, and latency timeline.
+///
+/// The mapped error drives Cachey's fallback, replica settling, retry, health, and final error
+/// precedence. Errors raised by Cachey outside [`Backend::read`] (such as admission, deadline
+/// timeouts, or response length/checksum validation) are not passed to `map_error`.
+#[derive(Clone)]
+pub struct MapError<B, F> {
+    backend: B,
+    map_error: F,
+}
+
+impl<B, F: Fn(DownloadError) -> DownloadError> MapError<B, F> {
+    #[must_use]
+    pub const fn new(backend: B, map_error: F) -> Self {
+        Self { backend, map_error }
+    }
+}
+
+impl<B: std::fmt::Debug, F> std::fmt::Debug for MapError<B, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MapError")
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B, F> Backend for MapError<B, F>
+where
+    B: Backend,
+    F: Fn(DownloadError) -> DownloadError + Send + Sync + 'static,
+{
+    type Config = B::Config;
+    type Replica = B::Replica;
+    type Request = B::Request;
+
+    fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+        self.backend.resolve_replica(name)
+    }
+
+    fn parse_config(&self, value: &str) -> Result<Self::Config, &'static str> {
+        self.backend.parse_config(value)
+    }
+
+    fn prepare_request(
+        &self,
+        request: PrepareRequest<'_, Self>,
+    ) -> Result<Self::Request, &'static str> {
+        self.backend.prepare_request(PrepareRequest {
+            object: request.object,
+            byterange: request.byterange,
+            object_size: request.object_size,
+            checksum: request.checksum,
+            exact: request.exact,
+            config: request.config,
+        })
+    }
+
+    async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+        self.backend
+            .read(ReadRequest {
+                replica_name: request.replica_name,
+                replica: request.replica,
+                object: request.object,
+                range: request.range,
+                object_size: request.object_size,
+                checksum: request.checksum,
+                deadline: request.deadline,
+                config: request.config,
+                prepared: request.prepared,
+                is_hedge: request.is_hedge,
+                timeline: request.timeline,
+            })
+            .await
+            .map_err(&self.map_error)
+    }
+}
+
 pub(crate) trait PreparedRead: Send + Sync {
     fn read<'a>(
         &'a self,
@@ -346,12 +426,38 @@ impl<B: Backend> PreparedRead for DirectRead<'_, B> {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ObjectPiece {
     pub mtime: u32,
     /// Cache weight counts the visible bytes. Copy small slices that would otherwise
     /// keep a much larger allocation alive for the lifetime of the entry.
     pub data: Bytes,
     pub object_size: u64,
+    /// Whole-object checksum already verified over `data` by the backend.
+    ///
+    /// Set this only when the backend has actually verified `data` against the checksum (not
+    /// merely observed an unverified header). When present with the same algorithm as
+    /// `C0-Checksum`, Cachey skips re-hashing `data` while still validating size/range metadata
+    /// and rejecting mismatches with [`DownloadError::Conflict`].
+    pub verified_checksum: Option<Checksum>,
+}
+
+impl ObjectPiece {
+    #[must_use]
+    pub const fn new(mtime: u32, data: Bytes, object_size: u64) -> Self {
+        Self {
+            mtime,
+            data,
+            object_size,
+            verified_checksum: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_verified_checksum(mut self, checksum: Option<Checksum>) -> Self {
+        self.verified_checksum = checksum;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -840,8 +946,17 @@ impl DownloadScheduler {
                 expected_object_size,
                 piece.object_size,
             )?;
-            let actual = crate::types::compute_matching_checksum(expected, &piece.data)
+            crate::types::ensure_supported_checksum(expected)
                 .map_err(|msg| DownloadError::InvalidObjectState(msg.to_owned()))?;
+            let actual = match piece.verified_checksum {
+                Some(verified)
+                    if std::mem::discriminant(&verified) == std::mem::discriminant(&expected) =>
+                {
+                    verified
+                }
+                _ => crate::types::compute_matching_checksum(expected, &piece.data)
+                    .map_err(|msg| DownloadError::InvalidObjectState(msg.to_owned()))?,
+            };
             if actual != expected {
                 warn!(
                     %replica_name,
@@ -875,8 +990,7 @@ mod tests {
 
     use aws_sdk_s3::{
         config::{Credentials, Region, retry::RetryConfig},
-        error::ErrorMetadata,
-        operation::get_object::{GetObjectError, GetObjectOutput},
+        operation::get_object::GetObjectOutput,
         primitives::{ByteStream, SdkBody},
     };
     use aws_smithy_runtime_api::client::{
@@ -1020,7 +1134,10 @@ mod tests {
         scripted_downloader(responses).0
     }
 
-    fn downloader_with_connector(connector: impl HttpConnector + 'static) -> S3Downloader {
+    fn s3_client_with_connector(
+        connector: impl HttpConnector + 'static,
+        max_attempts: u32,
+    ) -> aws_sdk_s3::Client {
         let connector = SharedHttpConnector::new(connector);
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
@@ -1028,12 +1145,20 @@ mod tests {
             .region(Region::new("us-east-1"))
             .endpoint_url("http://s3.test")
             .force_path_style(true)
-            .retry_config(RetryConfig::standard().with_max_attempts(1))
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(max_attempts)
+                    .with_initial_backoff(Duration::from_millis(1)),
+            )
             .retry_partition(crate::object_store::isolated_retry_partition())
             .http_client(http_client_fn(move |_, _| connector.clone()))
             .build();
+        aws_sdk_s3::Client::from_conf(config)
+    }
+
+    fn downloader_with_connector(connector: impl HttpConnector + 'static) -> S3Downloader {
         Downloader::new(
-            aws_sdk_s3::Client::from_conf(config),
+            s3_client_with_connector(connector, 1),
             DownloadLimits::default(),
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
@@ -1237,65 +1362,180 @@ mod tests {
         assert!(matches!(result, Err(DownloadError::ObjectTooLarge { .. })));
     }
 
-    #[test]
-    fn invalid_range_preserves_the_backend_object_size() {
-        let error = GetObjectError::generic(ErrorMetadata::builder().code("InvalidRange").build());
-        let mut response = HttpResponse::new(416.try_into().unwrap(), SdkBody::empty());
-        response
-            .headers_mut()
-            .insert("content-range", "bytes */512");
-        let error = aws_sdk_s3::error::SdkError::service_error(error, response);
-        let error = map_get_object_error(
-            &ReplicaName::new("bucket").unwrap(),
-            &(1024..2048),
-            Duration::ZERO,
-            error,
-        );
+    #[rstest]
+    #[case::largest_first_fallback_zero(Some(17), Some(0), Some(17))]
+    #[case::largest_first_fallback_unknown(Some(17), None, Some(17))]
+    #[case::largest_last(Some(0), Some(17), Some(17))]
+    #[case::all_unknown(None, None, None)]
+    #[tokio::test(start_paused = true)]
+    async fn replica_range_errors_retain_size_across_misses(
+        #[case] primary_size: Option<u64>,
+        #[case] fallback_size: Option<u64>,
+        #[case] expected_size: Option<u64>,
+    ) {
+        let (downloader, script) = scripted_downloader([
+            ("primary", 1, 0, false),
+            ("peer", 1, 0, false),
+            ("fallback", 1, 0, false),
+        ]);
+        script
+            .service_errors
+            .lock()
+            .extend([(0, 416), (1, 404), (2, 416)]);
+        if let Some(size) = primary_size {
+            script.range_error_sizes.lock().insert(0, size);
+        }
+        if let Some(size) = fallback_size {
+            script.range_error_sizes.lock().insert(2, size);
+        }
+        let replicas = ReplicaList::new(
+            ["primary", "peer", "fallback"].map(|name| ReplicaName::new(name).unwrap()),
+        )
+        .unwrap();
+        let error = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("object").unwrap(),
+                &(32..64),
+                None,
+                &S3RequestConfig::default(),
+            )
+            .await
+            .unwrap_err();
         assert!(
-            matches!(error, DownloadError::RangeNotSatisfied { requested, object_size: Some(512) } if requested == (1024..2048))
+            matches!(
+                error,
+                DownloadError::RangeNotSatisfied { ref requested, object_size }
+                    if requested == &(32..64) && object_size == expected_size
+            ),
+            "{error:?}"
         );
+        assert_eq!(script.requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[rstest]
+    #[case::overload_before_range(
+        &[("primary", 1, 0, false), ("peer", 1, 0, false)],
+        &[(0, 503), (1, 416)],
+        false,
+    )]
+    #[case::overload_between_ranges(
+        &[("primary", 1, 0, false), ("peer", 1, 0, false), ("fallback", 1, 0, false)],
+        &[(0, 416), (1, 503), (2, 416)],
+        false,
+    )]
+    #[case::timeout_after_range(
+        &[("primary", 1, 0, false), ("peer", 500, 0, false)],
+        &[(0, 416)],
+        true,
+    )]
+    #[case::range_after_timeout(
+        &[("primary", 500, 0, false), ("peer", 1, 0, false)],
+        &[(1, 416)],
+        true,
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn unsatisfied_range_does_not_mask_peer_overload_or_timeout(
+        #[case] steps: &[ResponseStep],
+        #[case] statuses: &[(usize, u16)],
+        #[case] expect_timeout: bool,
+    ) {
+        let (downloader, script) = scripted_downloader(steps.iter().copied());
+        let downloader = downloader
+            .with_test_limits(DownloadLimits {
+                replica_timeout: Duration::from_millis(50),
+                download_timeout: Duration::from_millis(200),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            })
+            .unwrap();
+        script
+            .service_errors
+            .lock()
+            .extend(statuses.iter().copied());
+        let replicas: Vec<&str> = ["primary", "peer", "fallback"]
+            .into_iter()
+            .take(steps.len())
+            .collect();
+        let error = fetch_with_config(&downloader, &replicas, &S3RequestConfig::default())
+            .await
+            .unwrap_err();
+        if expect_timeout {
+            assert!(matches!(error, DownloadError::Timeout { .. }), "{error:?}");
+        } else {
+            assert!(matches!(error, DownloadError::Overloaded(_)), "{error:?}");
+        }
+        assert_eq!(script.requests.load(Ordering::SeqCst), steps.len());
+    }
+
+    #[rstest]
+    #[case::miss(404)]
+    #[case::range(416)]
+    #[tokio::test(start_paused = true)]
+    async fn deadline_expiry_after_partial_error_returns_timeout(#[case] status: u16) {
+        let (downloader, script) = scripted_downloader([("local", 100, 0, false)]);
+        script.service_errors.lock().insert(0, status);
+        let downloader = downloader
+            .with_test_limits(DownloadLimits {
+                replica_timeout: Duration::from_millis(100),
+                download_timeout: Duration::from_millis(100),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            })
+            .unwrap();
+        // Make peer infeasible so no deadline rescue is scheduled before local finishes.
+        seed_latency(&downloader, "peer", 500);
+        let result =
+            fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
+        assert!(
+            matches!(
+                result,
+                Err(DownloadError::Timeout { ref replica, timeout })
+                    if &**replica == "peer" && timeout == Duration::from_millis(100)
+            ),
+            "status {status}: {result:?}"
+        );
+        assert_eq!(script.requests.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn replica_range_errors_retain_size_across_backend_failures() {
-        for fallback_size in [Some(0), None] {
-            let (downloader, script) = scripted_downloader([
-                ("primary", 1, 0, false),
-                ("peer", 1, 0, false),
-                ("fallback", 1, 0, false),
-            ]);
-            script
-                .service_errors
-                .lock()
-                .extend([(0, 416), (1, 503), (2, 416)]);
-            script.range_error_sizes.lock().insert(0, 17);
-            if let Some(size) = fallback_size {
-                script.range_error_sizes.lock().insert(2, size);
-            }
-            let replicas = ReplicaList::new(
-                ["primary", "peer", "fallback"].map(|name| ReplicaName::new(name).unwrap()),
-            )
+    async fn denied_overload_rescue_does_not_mask_later_deadline_timeout() {
+        let (downloader, script) =
+            scripted_downloader([("local", 1100, 0, false), ("peer", 100, 0, false)]);
+        script.service_errors.lock().extend([(0, 404), (1, 416)]);
+        let downloader = downloader
+            .with_test_limits(DownloadLimits {
+                replica_timeout: Duration::from_millis(1200),
+                download_timeout: Duration::from_millis(1200),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            })
             .unwrap();
-            let error = downloader
-                .download(
-                    &replicas,
-                    ObjectKey::new("object").unwrap(),
-                    &(32..64),
-                    None,
-                    &S3RequestConfig::default(),
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    DownloadError::RangeNotSatisfied { ref requested, object_size: Some(17) }
-                        if requested == &(32..64)
-                ),
-                "{error:?}"
-            );
-            assert_eq!(script.requests.load(Ordering::SeqCst), 3);
+        // `peer` rescue fires at ~400ms during the 1s overload window (denied for lack of retry
+        // credit); `fallback` is infeasible so no rescue runs for it.
+        seed_latency(&downloader, "local", 10);
+        seed_latency(&downloader, "peer", 500);
+        seed_latency(&downloader, "fallback", 1500);
+        for replica in ["local", "peer", "fallback"] {
+            record_outcome(&downloader, replica, Outcome::Overload);
         }
+        spend_retry_budget(&downloader);
+
+        let result = fetch_with_config(
+            &downloader,
+            &["local", "peer", "fallback"],
+            &S3RequestConfig::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(DownloadError::Timeout { ref replica, timeout })
+                    if &**replica == "fallback" && timeout == Duration::from_millis(1200)
+            ),
+            "{result:?}"
+        );
+        assert_eq!(script.requests.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1303,7 +1543,7 @@ mod tests {
         let missing = DownloadError::NoSuchKey;
         let unsatisfied = DownloadError::RangeNotSatisfied {
             requested: 0..4,
-            object_size: None,
+            object_size: Some(0),
         };
         let overloaded = DownloadError::Overloaded(String::new());
         let unknown = DownloadError::Unknown(String::new());
@@ -1350,6 +1590,13 @@ mod tests {
                 Some(discriminant(expected)),
                 "{status} {body:?}: {result:?}"
             );
+            if let Some(DownloadError::RangeNotSatisfied {
+                requested,
+                object_size,
+            }) = error
+            {
+                assert_eq!((requested, *object_size), (&(0..4), Some(0)));
+            }
             if let Some(DownloadError::Overloaded(message)) = error {
                 assert!(
                     message.starts_with(&format!("HTTP {status}: ")),
@@ -1474,11 +1721,7 @@ mod tests {
                     assert_eq!(*request.replica, 0);
                     sleep(*request.config).await;
                 }
-                Ok(ObjectPiece {
-                    data: Bytes::from_static(b"data"),
-                    object_size: 4,
-                    mtime: 0,
-                })
+                Ok(ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
             }
         }
 
@@ -1836,11 +2079,7 @@ mod tests {
             match *request.replica {
                 Some(delay) => {
                     sleep(delay).await;
-                    Ok(super::ObjectPiece {
-                        mtime: 0,
-                        data: Bytes::from_static(b"data"),
-                        object_size: 4,
-                    })
+                    Ok(super::ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
                 }
                 None => match self.stall_mode {
                     StallMode::HangForever => std::future::pending().await,
@@ -3337,8 +3576,13 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::miss(404)]
+    #[case::range(416)]
     #[tokio::test(start_paused = true)]
-    async fn overload_retry_denial_does_not_report_a_partial_miss_as_absence() {
+    async fn overload_retry_denial_does_not_report_a_partial_miss_or_range_error(
+        #[case] status: u16,
+    ) {
         let (downloader, script) = scripted_downloader([
             ("local", 1, 0, false),
             ("local", 1, 0, false),
@@ -3347,7 +3591,7 @@ mod tests {
         script
             .service_errors
             .lock()
-            .extend((0..3).map(|index| (index, 404)));
+            .extend((0..3).map(|index| (index, status)));
         for replica in ["local", "peer"] {
             record_outcome(&downloader, replica, Outcome::Overload);
         }
@@ -3363,7 +3607,17 @@ mod tests {
         advance(Duration::from_secs(1)).await;
         let result =
             fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
-        assert!(matches!(result, Err(DownloadError::NoSuchKey)));
+        if status == 404 {
+            assert!(
+                matches!(result, Err(DownloadError::NoSuchKey)),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(DownloadError::RangeNotSatisfied { .. })),
+                "{result:?}"
+            );
+        }
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
@@ -4228,6 +4482,7 @@ mod tests {
                 checksum,
             },
             output,
+            None,
             |_| {},
         )
         .await
@@ -4236,8 +4491,9 @@ mod tests {
     #[rstest]
     #[case::no_header(Some(9), Some(CRC_123456789), None)]
     #[case::matching_header(Some(9), Some(CRC_123456789), Some(B64_123456789))]
+    #[case::multipart_header(Some(9), Some(CRC_123456789), Some("rosUhgp5mIg=-2"))]
     #[case::undecodable_header(Some(9), Some(CRC_123456789), Some("not-base64"))]
-    #[case::unverified_size_mismatch(Some(8), None, None)]
+    #[case::unverified_size_mismatch(Some(8), None, Some(B64_123456789))]
     #[tokio::test]
     async fn read_response_accepts_checksum_headers_and_preserves_unverified_size(
         #[case] expected_size: Option<u64>,
@@ -4253,8 +4509,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            (piece.data.as_ref(), piece.object_size),
-            (&b"123456789"[..], 9)
+            (
+                piece.data.as_ref(),
+                piece.object_size,
+                piece.verified_checksum,
+            ),
+            (&b"123456789"[..], 9, None)
         );
     }
 
@@ -4309,42 +4569,130 @@ mod tests {
         }
     }
 
-    fn resp_206(crc: Option<&str>, body: SdkBody) -> HttpResponse {
+    fn resp_206_body(
+        len: usize,
+        headers: &[(&'static str, &'static str)],
+        body: SdkBody,
+    ) -> HttpResponse {
         let mut resp = HttpResponse::new(206.try_into().unwrap(), body);
-        resp.headers_mut().insert("content-range", "bytes 0-8/9");
-        resp.headers_mut().insert("content-length", "9");
-        if let Some(crc) = crc {
-            resp.headers_mut()
-                .insert("x-amz-checksum-crc64nvme", crc.to_owned());
+        resp.headers_mut()
+            .insert("content-range", format!("bytes 0-{}/{len}", len - 1));
+        resp.headers_mut().insert("content-length", len.to_string());
+        for &(name, value) in headers {
+            resp.headers_mut().insert(name, value);
         }
         resp
+    }
+
+    fn resp_206(headers: &[(&'static str, &'static str)], body: &'static str) -> HttpResponse {
+        resp_206_body(body.len(), headers, SdkBody::from(body))
+    }
+
+    fn s3_error_resp(status: u16, code: &str, content_range: Option<&str>) -> HttpResponse {
+        let mut response = HttpResponse::new(
+            status.try_into().unwrap(),
+            SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
+        );
+        if let Some(content_range) = content_range {
+            response
+                .headers_mut()
+                .insert("content-range", content_range.to_owned());
+        }
+        response
+    }
+
+    async fn download_with_checksum_config<B: Backend<Request = ()>>(
+        downloader: &Downloader<B>,
+        replicas: &[&str],
+        object_size: Option<u64>,
+        checksum: Option<Checksum>,
+        config: &B::Config,
+    ) -> Result<super::DownloadOutput, DownloadError> {
+        let replicas =
+            ReplicaList::new(replicas.iter().map(|name| ReplicaName::new(*name).unwrap())).unwrap();
+        let read = super::DirectRead {
+            backend: downloader.backend.as_ref(),
+            config,
+            replicas: super::resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
+            prepared: &(),
+        };
+        let object = ObjectKey::new("chunk").unwrap();
+        let range = 0..PAGE_SIZE;
+        downloader
+            .scheduler
+            .download_prepared(
+                DownloadRequest {
+                    replicas: &replicas,
+                    object: &object,
+                    range: &range,
+                    object_size,
+                    checksum,
+                },
+                &read,
+            )
+            .await
+    }
+
+    async fn download_with_checksum<B: Backend<Request = ()>>(
+        downloader: &Downloader<B>,
+        replicas: &[&str],
+        object_size: Option<u64>,
+        checksum: Option<Checksum>,
+    ) -> Result<super::DownloadOutput, DownloadError> {
+        download_with_checksum_config(
+            downloader,
+            replicas,
+            object_size,
+            checksum,
+            &B::Config::default(),
+        )
+        .await
     }
 
     #[rstest]
     #[case::zero_byte_plug_falls_back(
         vec![
-            ("zone-a", {
-                let mut r = HttpResponse::new(416.try_into().unwrap(), SdkBody::from("<Error><Code>InvalidRange</Code></Error>"));
-                r.headers_mut().insert("content-range", "bytes */0");
-                r
-            }),
-            ("zone-b", resp_206(Some(B64_123456789), SdkBody::from("123456789"))),
+            ("zone-a", s3_error_resp(416, "InvalidRange", Some("bytes */0"))),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
         ],
         true
     )]
     #[case::transit_corruption_falls_back(
         vec![
-            ("zone-a", resp_206(Some(B64_123456789), SdkBody::from("987654321"))),
-            ("zone-b", resp_206(Some(B64_123456789), SdkBody::from("123456789"))),
+            ("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "987654321")),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
+        ],
+        true
+    )]
+    #[case::crc64nvme_takes_priority_over_crc32(
+        vec![
+            (
+                "zone-a",
+                resp_206(
+                    &[
+                        ("x-amz-checksum-crc32", "AV8CAQ=="),
+                        ("x-amz-checksum-crc64nvme", B64_123456789),
+                    ],
+                    "987654321",
+                ),
+            ),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
+        ],
+        true
+    )]
+    #[case::wrong_length_header_falls_back(
+        vec![
+            ("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "AA==")], "123456789")),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
         ],
         true
     )]
     #[case::body_mismatch_conflicts(
-        vec![("zone-a", resp_206(None, SdkBody::from("987654321")))],
+        vec![("zone-a", resp_206(&[], "987654321"))],
         false
     )]
     #[case::header_mismatch_conflicts(
-        vec![("zone-a", resp_206(Some("AAAAAAAAAAA="), pending_sdk_body()))],
+        vec![("zone-a", resp_206_body(9, &[("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")], pending_sdk_body()))],
         false
     )]
     #[tokio::test(start_paused = true)]
@@ -4352,36 +4700,18 @@ mod tests {
         #[case] responses: Vec<(&'static str, HttpResponse)>,
         #[case] expect_fallback: bool,
     ) {
-        use super::{DirectRead, resolve_replicas};
-
         let ranges_seen = Arc::new(Mutex::new(Vec::new()));
         let downloader = downloader_with_connector(QueuedConnector {
             responses: Mutex::new(responses.into()),
             ranges_seen: Arc::clone(&ranges_seen),
         });
-        let replicas =
-            ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
-                .unwrap();
-        let config = S3RequestConfig::default();
-        let read = DirectRead {
-            backend: downloader.backend.as_ref(),
-            config: &config,
-            replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
-            prepared: &(),
-        };
-        let object = ObjectKey::new("segment").unwrap();
-        let range = 0..PAGE_SIZE;
         let result = timeout(
             Duration::from_millis(50),
-            downloader.scheduler.download_prepared(
-                DownloadRequest {
-                    replicas: &replicas,
-                    object: &object,
-                    range: &range,
-                    object_size: Some(9),
-                    checksum: Some(CRC_123456789),
-                },
-                &read,
+            download_with_checksum(
+                &downloader,
+                &["zone-a", "zone-b"],
+                Some(9),
+                Some(CRC_123456789),
             ),
         )
         .await
@@ -4391,8 +4721,12 @@ mod tests {
         if expect_fallback {
             let output = result.expect("fallback should succeed from zone-b");
             assert_eq!(
-                (output.used_replica_idx, output.piece.data.as_ref()),
-                (1, &b"123456789"[..])
+                (
+                    output.used_replica_idx,
+                    output.piece.data.as_ref(),
+                    output.piece.verified_checksum,
+                ),
+                (1, &b"123456789"[..], Some(CRC_123456789))
             );
             assert_eq!(
                 *ranges_seen.lock(),
@@ -4401,6 +4735,465 @@ mod tests {
         } else {
             assert!(matches!(result, Err(DownloadError::Conflict)), "{result:?}");
             assert_eq!(*ranges_seen.lock(), vec![expected_range]);
+        }
+    }
+
+    fn zero_byte_as_missing_downloader(
+        responses: Vec<(&'static str, HttpResponse)>,
+    ) -> Downloader<impl Backend<Config = S3RequestConfig, Request = ()>> {
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(responses.into()),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
+        Downloader::new(
+            super::MapError::new(client, |err| match err {
+                DownloadError::RangeNotSatisfied {
+                    object_size: Some(0),
+                    ..
+                } => DownloadError::NoSuchKey,
+                other => other,
+            }),
+            DownloadLimits {
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            Arc::new(Mutex::new(SlidingThroughput::default())),
+        )
+        .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct MapErrorInnerBackend(tokio::time::Instant);
+
+    impl Backend for MapErrorInnerBackend {
+        type Config = u16;
+        type Replica = u32;
+        type Request = u8;
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<u32> {
+            (&**name == "zone-a").then_some(7)
+        }
+
+        fn parse_config(&self, value: &str) -> Result<u16, &'static str> {
+            value.parse().map_err(|_| "bad config")
+        }
+
+        fn prepare_request(
+            &self,
+            request: super::PrepareRequest<'_, Self>,
+        ) -> Result<u8, &'static str> {
+            assert_eq!(
+                (
+                    &**request.object,
+                    request.byterange,
+                    request.object_size,
+                    request.checksum,
+                    request.exact,
+                    *request.config,
+                ),
+                ("chunk", &(0..9), Some(9), Some(CRC_123456789), true, 42)
+            );
+            Ok(9)
+        }
+
+        fn read(
+            &self,
+            request: super::ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<super::ObjectPiece, DownloadError>> {
+            assert_eq!(
+                (
+                    &**request.replica_name,
+                    *request.replica,
+                    &**request.object,
+                    request.range,
+                    request.object_size,
+                    request.checksum,
+                    request.deadline,
+                    *request.config,
+                    *request.prepared,
+                ),
+                (
+                    "zone-a",
+                    7,
+                    "chunk",
+                    &(0..9),
+                    Some(9),
+                    Some(CRC_123456789),
+                    self.0,
+                    42,
+                    9,
+                )
+            );
+            request.received_headers(9);
+            let result = if request.is_hedge {
+                Err(DownloadError::RangeNotSatisfied {
+                    requested: request.range.clone(),
+                    object_size: Some(0),
+                })
+            } else {
+                Ok(super::ObjectPiece::new(
+                    0,
+                    Bytes::from_static(b"123456789"),
+                    9,
+                ))
+            };
+            std::future::ready(result)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn map_error_forwards_all_fields_and_transforms_errors() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let wrapper = super::MapError::new(MapErrorInnerBackend(deadline), |err| {
+            // Calling a method on `err` ensures `MapError::new` infers the closure parameter type.
+            if err.repeats_within_replica()
+                && matches!(
+                    err,
+                    DownloadError::RangeNotSatisfied {
+                        object_size: Some(0),
+                        ..
+                    }
+                )
+            {
+                DownloadError::NoSuchKey
+            } else {
+                err
+            }
+        });
+
+        let replica_name = ReplicaName::new("zone-a").unwrap();
+        let replica = wrapper.resolve_replica(&replica_name).unwrap();
+        assert_eq!(replica, 7);
+        assert_eq!(
+            wrapper.resolve_replica(&ReplicaName::new("other").unwrap()),
+            None
+        );
+
+        let config = wrapper.parse_config("42").unwrap();
+        assert_eq!(config, 42);
+        let object = ObjectKey::new("chunk").unwrap();
+        let prepared = wrapper
+            .prepare_request(
+                super::PrepareRequest::new(&object, &(0..9), &config)
+                    .with_object_size(Some(9))
+                    .with_checksum(Some(CRC_123456789))
+                    .with_exact(true),
+            )
+            .unwrap();
+        assert_eq!(prepared, 9);
+
+        let range = 0..9;
+        for is_hedge in [false, true] {
+            let timeline = RequestTimeline::default();
+            let attempt = super::ReadAttempt {
+                index: 0,
+                replica_name: &replica_name,
+                object: &object,
+                range: &range,
+                object_size: Some(9),
+                checksum: Some(CRC_123456789),
+                deadline,
+                is_hedge,
+                timeline: &timeline,
+            };
+            let result = attempt
+                .execute(&wrapper, &config, &[replica], &prepared)
+                .await;
+            assert_eq!(timeline.announced_body_bytes(), Some(9));
+            if is_hedge {
+                assert!(
+                    matches!(result, Err(DownloadError::NoSuchKey)),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.unwrap().data.as_ref(), b"123456789");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn map_error_s3_wrapper_trains_body_model_and_applies_mapped_health() {
+        let replicas =
+            ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
+                .unwrap();
+        let object = ObjectKey::new("chunk").unwrap();
+        let config = S3RequestConfig::default();
+
+        let payload = vec![b'x'; 4096];
+        let resp_4k = || resp_206_body(payload.len(), &[], SdkBody::from(payload.clone()));
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(VecDeque::from([
+                    ("zone-a", s3_error_resp(503, "SlowDown", None)),
+                    ("zone-b", resp_4k()),
+                    ("zone-b", resp_4k()),
+                ])),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
+        // Mapping a health-affecting `Overloaded` error to `NoSuchKey` proves replica health
+        // tracks the mapped error rather than the inner backend's error.
+        let downloader = Downloader::new(
+            super::MapError::new(client, |err| match err {
+                DownloadError::Overloaded(_) => DownloadError::NoSuchKey,
+                other => other,
+            }),
+            DownloadLimits {
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            Arc::new(Mutex::new(SlidingThroughput::default())),
+        )
+        .unwrap();
+        let output = downloader
+            .download(
+                &replicas,
+                object.clone(),
+                &(0..PAGE_SIZE),
+                Some(4096),
+                &config,
+            )
+            .await
+            .expect("should fall back from mapped error to zone-b");
+        assert_eq!(output.used_replica_idx, 1);
+        assert_eq!(output.piece.data.as_ref(), payload.as_slice());
+
+        // Second read after refit interval verifies MapError preserved the streaming body model.
+        advance(Duration::from_secs(1)).await;
+        let zone_b_only = ReplicaList::from(ReplicaName::new("zone-b").unwrap());
+        downloader
+            .download(&zone_b_only, object, &(0..PAGE_SIZE), Some(4096), &config)
+            .await
+            .unwrap();
+        let zone_a = metrics(&downloader, "zone-a").await;
+        let zone_b = metrics(&downloader, "zone-b").await;
+        assert_eq!(zone_a.consecutive_failures, 0);
+        assert!(!zone_a.deprioritized);
+        assert!(zone_b.body_hedge_delays[0].is_some());
+    }
+
+    #[rstest]
+    #[case::trimmed_with_zero_byte_plug(0..PAGE_SIZE, None, DownloadError::NoSuchKey)]
+    #[case::nonzero_offset_with_content_range(
+        200..300,
+        Some("bytes */100"),
+        DownloadError::RangeNotSatisfied { requested: 200..300, object_size: Some(100) },
+    )]
+    #[case::nonzero_offset_without_content_range(
+        200..300,
+        None,
+        DownloadError::RangeNotSatisfied { requested: 200..300, object_size: None },
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn map_error_maps_only_zero_byte_plugs_to_no_such_key(
+        #[case] range: Range<u64>,
+        #[case] content_range: Option<&str>,
+        #[case] expected: DownloadError,
+    ) {
+        let replicas = ReplicaList::new(
+            ["zone-a", "zone-b", "zone-c"].map(|name| ReplicaName::new(name).unwrap()),
+        )
+        .unwrap();
+        let downloader = zero_byte_as_missing_downloader(vec![
+            ("zone-a", s3_error_resp(416, "InvalidRange", content_range)),
+            ("zone-b", s3_error_resp(404, "NoSuchKey", None)),
+            ("zone-c", s3_error_resp(404, "NoSuchKey", None)),
+        ]);
+        let err = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("chunk").unwrap(),
+                &range,
+                None,
+                &S3RequestConfig::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(discriminant(&err), discriminant(&expected), "{err:?}");
+        assert_eq!(err.to_string(), expected.to_string());
+    }
+
+    #[rstest]
+    #[case::sdk_crc64nvme(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::sdk_crc64nvme_with_config_override(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
+        S3RequestConfig { max_attempts: Some(1), ..S3RequestConfig::default() },
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::sdk_retry_after_503(
+        vec![
+            ("zone-a", s3_error_resp(503, "SlowDown", None)),
+            ("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
+        ],
+        2,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::missing_header_hashes_in_fetch_piece(
+        vec![("zone-a", resp_206(&[], "123456789"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Ok(None),
+    )]
+    #[case::multipart_header_hashes_in_fetch_piece(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "123456789"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Ok(None),
+    )]
+    #[case::multipart_header_corrupt_body_conflicts(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "987654321"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Err(()),
+    )]
+    #[case::whitespace_header_falls_back_to_local_hash(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", " rosUhgp5mIg=")], "123456789"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Ok(None),
+    )]
+    #[case::whitespace_header_corrupt_body_conflicts(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", " rosUhgp5mIg=")], "987654321"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Err(()),
+    )]
+    #[case::other_sdk_algo_matches(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Ok(None),
+    )]
+    #[case::other_sdk_algo_conflicts(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"))],
+        1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Err(()),
+    )]
+    #[case::unchecksummed_leaves_verified_checksum_none(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
+        S3RequestConfig::default(),
+        None,
+        Ok(None),
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn s3_checksum_verification_modes(
+        #[case] responses: Vec<(&'static str, HttpResponse)>,
+        #[case] max_attempts: u32,
+        #[case] req_config: S3RequestConfig,
+        #[case] checksum: Option<Checksum>,
+        #[case] expected: Result<Option<Checksum>, ()>,
+    ) {
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(responses.into()),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            max_attempts,
+        );
+        let downloader = Downloader::new(
+            client,
+            DownloadLimits::default(),
+            Arc::new(Mutex::new(SlidingThroughput::default())),
+        )
+        .unwrap();
+        let result =
+            download_with_checksum_config(&downloader, &["zone-a"], Some(9), checksum, &req_config)
+                .await;
+        match expected {
+            Ok(expected_verified) => {
+                assert_eq!(result.unwrap().piece.verified_checksum, expected_verified);
+            }
+            Err(()) => assert!(matches!(result, Err(DownloadError::Conflict)), "{result:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::matching_verified_skips_rehash(b"987654321", Some(CRC_123456789), Some(9), true)]
+    #[case::unverified_hashes_and_rejects_mismatch(b"987654321", None, Some(9), false)]
+    #[case::mismatched_verified_conflicts(
+        b"123456789",
+        Some(Checksum::Crc64Nvme(0)),
+        Some(9),
+        false
+    )]
+    #[case::metadata_still_validated(b"123456789", Some(CRC_123456789), Some(8), false)]
+    #[tokio::test(start_paused = true)]
+    async fn fetch_piece_verified_checksum_handling(
+        #[case] data: &'static [u8],
+        #[case] verified_checksum: Option<Checksum>,
+        #[case] expected_size: Option<u64>,
+        #[case] expect_ok: bool,
+    ) {
+        use super::ObjectPiece;
+
+        #[derive(Debug)]
+        struct FixedPieceBackend(&'static [u8], Option<Checksum>);
+
+        impl Backend for FixedPieceBackend {
+            type Config = ();
+            type Replica = ();
+            type Request = ();
+
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+                Some(())
+            }
+
+            fn prepare_request(
+                &self,
+                _: super::PrepareRequest<'_, Self>,
+            ) -> Result<(), &'static str> {
+                Ok(())
+            }
+
+            fn read(
+                &self,
+                _: super::ReadRequest<'_, Self>,
+            ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
+                std::future::ready(Ok(ObjectPiece::new(
+                    0,
+                    Bytes::from_static(self.0),
+                    self.0.len() as u64,
+                )
+                .with_verified_checksum(self.1)))
+            }
+        }
+
+        let downloader = Downloader::new(
+            FixedPieceBackend(data, verified_checksum),
+            DownloadLimits::default(),
+            Arc::new(Mutex::new(SlidingThroughput::default())),
+        )
+        .unwrap();
+        let result =
+            download_with_checksum(&downloader, &["zone-a"], expected_size, Some(CRC_123456789))
+                .await;
+        if expect_ok {
+            assert_eq!(result.unwrap().piece.verified_checksum, Some(CRC_123456789));
+        } else {
+            assert!(matches!(result, Err(DownloadError::Conflict)), "{result:?}");
         }
     }
 
@@ -4489,11 +5282,11 @@ mod tests {
             let len = request
                 .object_size
                 .unwrap_or(request.range.end - request.range.start) as usize;
-            Ok(super::ObjectPiece {
-                mtime: 1,
-                data: Bytes::from(vec![b'a'; len]),
-                object_size: len as u64,
-            })
+            Ok(super::ObjectPiece::new(
+                1,
+                Bytes::from(vec![b'a'; len]),
+                len as u64,
+            ))
         }
     }
 
@@ -5352,11 +6145,7 @@ mod tests {
                         return Err(DownloadError::BodyStreaming("transient".to_owned()));
                     }
                 }
-                Ok(super::ObjectPiece {
-                    mtime: 1,
-                    object_size: 4,
-                    data: Bytes::from_static(b"data"),
-                })
+                Ok(super::ObjectPiece::new(1, Bytes::from_static(b"data"), 4))
             }
         }
         let dl = Downloader::new(

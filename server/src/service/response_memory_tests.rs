@@ -73,11 +73,11 @@ impl Backend for MapBackend {
                 object_size: Some(object_size),
             }));
         }
-        ready(Ok(ObjectPiece {
-            mtime: 1_700_000_000,
-            data: object.slice(request.range.start as usize..end as usize),
+        ready(Ok(ObjectPiece::new(
+            1_700_000_000,
+            object.slice(request.range.start as usize..end as usize),
             object_size,
-        }))
+        )))
     }
 }
 
@@ -115,11 +115,11 @@ impl Backend for GatedMapBackend {
             self.release.notified().await;
         }
         let end = request.range.end.min(data.len() as u64);
-        Ok(ObjectPiece {
-            mtime: 1_700_000_000,
-            data: data.slice(request.range.start as usize..end as usize),
-            object_size: data.len() as u64,
-        })
+        Ok(ObjectPiece::new(
+            1_700_000_000,
+            data.slice(request.range.start as usize..end as usize),
+            data.len() as u64,
+        ))
     }
 }
 
@@ -157,11 +157,11 @@ impl Backend for Page1GatedBackend {
             }
         }
         let end = request.range.end.min(data.len() as u64);
-        Ok(ObjectPiece {
-            mtime: 1_700_000_000,
-            data: data.slice(request.range.start as usize..end as usize),
-            object_size: data.len() as u64,
-        })
+        Ok(ObjectPiece::new(
+            1_700_000_000,
+            data.slice(request.range.start as usize..end as usize),
+            data.len() as u64,
+        ))
     }
 }
 
