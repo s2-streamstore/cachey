@@ -548,10 +548,6 @@ impl ClientPool {
         }
     }
 
-    pub(crate) fn has_endpoint(&self, endpoint: &Endpoint) -> bool {
-        self.endpoints.contains_key(endpoint)
-    }
-
     fn endpoint_group(&self, endpoint: &Endpoint) -> Arc<EndpointSlotGroup> {
         if let Some(group) = self.endpoints.get(endpoint) {
             return Arc::clone(&group);

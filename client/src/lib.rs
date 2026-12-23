@@ -567,7 +567,6 @@ impl EndpointThroughputs {
                         let endpoints = endpoints_rx.borrow_and_update().clone();
                         poll_stats_round(
                             &throughputs,
-                            &normal_clients,
                             &high_priority_clients,
                             &endpoints,
                             &endpoints_rx,
@@ -597,21 +596,8 @@ impl EndpointThroughputs {
     }
 }
 
-fn stats_pool<'a>(
-    normal_clients: &'a Arc<ClientPool>,
-    high_priority_clients: &'a Arc<ClientPool>,
-    endpoint: &Endpoint,
-) -> &'a Arc<ClientPool> {
-    if high_priority_clients.has_endpoint(endpoint) {
-        high_priority_clients
-    } else {
-        normal_clients
-    }
-}
-
 async fn poll_stats_round(
     throughputs: &EndpointThroughputs,
-    normal_clients: &Arc<ClientPool>,
     high_priority_clients: &Arc<ClientPool>,
     endpoints: &Endpoints,
     endpoints_rx: &watch::Receiver<Arc<Endpoints>>,
@@ -627,7 +613,7 @@ async fn poll_stats_round(
         if !endpoints_rx.borrow().contains(endpoint) {
             continue;
         }
-        let clients = Arc::clone(stats_pool(normal_clients, high_priority_clients, endpoint));
+        let clients = Arc::clone(high_priority_clients);
         let throughputs = throughputs.clone();
         let endpoints_rx = endpoints_rx.clone();
         let endpoint = endpoint.clone();
@@ -827,8 +813,7 @@ impl CacheyClient {
         endpoint: &Endpoint,
         timeout: Duration,
     ) -> Result<Stats, StatsError> {
-        let clients = stats_pool(&self.normal_clients, &self.high_priority_clients, endpoint);
-        fetch_stats_inner(clients, endpoint, timeout).await
+        fetch_stats_inner(&self.high_priority_clients, endpoint, timeout).await
     }
 
     #[cfg(test)]
@@ -1947,7 +1932,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stats_probes_ride_normal_pool_unless_high_priority_pool_is_active() {
+    async fn stats_probes_always_use_high_priority_pool_isolated_from_normal_pool() {
         let srv = spawn_h2(|req| async move {
             if req.uri().path() == "/stats" {
                 full_resp(
@@ -1960,46 +1945,27 @@ mod tests {
         })
         .await;
         let normal_profile = Profile::new("normal", ["r0"]).unwrap();
-        let high_profile = Profile::new("high", ["r0"])
-            .unwrap()
-            .with_priority(Priority::High);
 
-        let normal_only = test_client([srv.endpoint.clone()]);
-        normal_only
+        let client = test_client([srv.endpoint.clone()]);
+        client
             .poll_stats(&srv.endpoint, Duration::from_secs(2))
             .await
             .unwrap();
-        normal_only
+        assert_eq!(
+            client.high_priority_clients.ready_slot_count(&srv.endpoint),
+            1
+        );
+        assert_eq!(client.normal_clients.ready_slot_count(&srv.endpoint), 0);
+
+        client
             .fetch(&normal_profile, "k", 0..2, FetchHints::default())
             .await
             .unwrap();
+        assert_eq!(client.normal_clients.ready_slot_count(&srv.endpoint), 1);
         assert_eq!(
-            normal_only.normal_clients.ready_slot_count(&srv.endpoint),
+            client.high_priority_clients.ready_slot_count(&srv.endpoint),
             1
         );
-        assert_eq!(
-            normal_only
-                .high_priority_clients
-                .ready_slot_count(&srv.endpoint),
-            0
-        );
-
-        let high_only = test_client([srv.endpoint.clone()]);
-        high_only
-            .fetch(&high_profile, "k", 0..2, FetchHints::default())
-            .await
-            .unwrap();
-        high_only
-            .poll_stats(&srv.endpoint, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(
-            high_only
-                .high_priority_clients
-                .ready_slot_count(&srv.endpoint),
-            1
-        );
-        assert_eq!(high_only.normal_clients.ready_slot_count(&srv.endpoint), 0);
     }
 
     #[tokio::test]
@@ -2597,7 +2563,6 @@ mod tests {
         let start = Instant::now();
         poll_stats_round(
             &client.throughputs,
-            &client.normal_clients,
             &client.high_priority_clients,
             &current,
             &client.endpoints,

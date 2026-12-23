@@ -26,7 +26,7 @@ jobs:
     name: dependency cooldown
     permissions:
       contents: read
-    uses: s2-streamstore/s2/.github/workflows/rust-dependency-cooldown.yml@01e603663424d023cbc53908fcaff1775aebad13 # main
+    uses: s2-streamstore/s2/.github/workflows/rust-dependency-cooldown.yml@da962d6e85ce88946d9030cf94e24418714ba548 # main
 
   conventional-commit:
     name: conventional commit
