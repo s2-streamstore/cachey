@@ -15,8 +15,10 @@ cachey is a read-through cache for S3-compatible object storage
 - Integration tests go in the `tests/` directory
 - Run tests with: `cargo nextest run --locked`
 - Use `--locked` for Cargo commands that build, check, test, run, document, fetch, or read metadata
-- Use `cargo add`, `cargo update`, `cargo remove`, or `cargo generate-lockfile` for dependency changes so the repository publication cooldown applies
-- Avoid editing dependency declarations or `Cargo.lock` directly; if you need to, ask for explicit permission first and flag the risk
+- Declare dependency versions in `[workspace.dependencies]` in root `Cargo.toml` and inherit them with `.workspace = true` in member manifests (keep crate-specific `features` and `optional` in the member manifest)
+- Use `cargo add`, `cargo update`, `cargo remove`, or `cargo generate-lockfile` for dependency changes so the repository publication cooldown applies; after adding or bumping a requirement with `cargo add`, hoist the resolved version requirement into `[workspace.dependencies]` and switch the member entry to `.workspace = true`
+- Avoid editing dependency versions or `Cargo.lock` directly outside that hoisting step; if you need to, ask for explicit permission first and flag the risk
+- When making a breaking bump to a publicly exposed dependency in `[workspace.dependencies]` (e.g., `http` in `cachey-common`) without touching the member crate's directory, note that `release-plz` won't attribute the breaking commit to that crate (`semver_check = false`) — verify and adjust the version in the release PR
 - Do not run `cargo install` as part of a coding task
 - Prefer well-maintained crates from crates.io
 - Be mindful of allocations in hot paths
