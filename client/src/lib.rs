@@ -32,7 +32,6 @@ use cachey_common::{
         range_header_value, validate_checksum_request,
     },
 };
-use compact_str::CompactString;
 use dashmap::DashMap;
 use http::{
     HeaderMap, HeaderValue, Method, StatusCode, Version,
@@ -42,6 +41,7 @@ use http::{
 use http_body::Body as _;
 use rand::RngExt as _;
 use smallvec::SmallVec;
+use smol_str::SmolStrBuilder;
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -1016,13 +1016,14 @@ fn build_object_and_path<K: fmt::Display + ?Sized>(
 ) -> Result<(ObjectKey, PathAndQuery), ClientError> {
     use std::fmt::Write as _;
 
-    let mut raw = CompactString::default();
+    let mut raw = SmolStrBuilder::new();
     if write!(&mut raw, "{key}").is_err() {
         return Err(ClientError::InvalidRequest(
             "failed to format object key".to_owned(),
         ));
     }
-    let object = ObjectKey::new(raw).map_err(|err| ClientError::InvalidRequest(err.to_owned()))?;
+    let object =
+        ObjectKey::new(raw.as_str()).map_err(|err| ClientError::InvalidRequest(err.to_owned()))?;
     let path = PathAndQuery::from_maybe_shared(Bytes::from(fetch_path(kind, &object)))
         .map_err(|err| ClientError::Transport(TransportError::InvalidUri(err)))?;
     Ok((object, path))

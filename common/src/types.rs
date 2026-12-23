@@ -1,8 +1,8 @@
 use std::{io::Write as _, ops::Deref};
 
-use compact_str::CompactString;
 use http::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use smol_str::SmolStr;
 
 pub type PageId = u16;
 
@@ -38,7 +38,7 @@ impl Priority {
 
 /// Name of a copy within a storage backend, such as an S3 bucket.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ReplicaName(CompactString);
+pub struct ReplicaName(SmolStr);
 
 impl std::fmt::Display for ReplicaName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,24 +46,29 @@ impl std::fmt::Display for ReplicaName {
     }
 }
 
+fn validate_replica_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("Replica name cannot be empty");
+    }
+    if name.len() > ReplicaName::MAX_LEN {
+        return Err("Replica name too long");
+    }
+    if !name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return Err("Replica name must contain only printable ASCII characters");
+    }
+    if name.contains(';') {
+        return Err("Replica name cannot contain semicolons");
+    }
+    Ok(())
+}
+
 impl ReplicaName {
     pub const MAX_LEN: usize = 64;
 
-    pub fn new(name: impl Into<CompactString>) -> Result<Self, &'static str> {
-        let name = name.into();
-        if name.is_empty() {
-            return Err("Replica name cannot be empty");
-        }
-        if name.len() > Self::MAX_LEN {
-            return Err("Replica name too long");
-        }
-        if !name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-            return Err("Replica name must contain only printable ASCII characters");
-        }
-        if name.contains(';') {
-            return Err("Replica name cannot contain semicolons");
-        }
-        Ok(Self(name))
+    pub fn new(name: impl AsRef<str>) -> Result<Self, &'static str> {
+        let name = name.as_ref();
+        validate_replica_name(name)?;
+        Ok(Self(SmolStr::new(name)))
     }
 }
 
@@ -82,7 +87,7 @@ impl AsRef<str> for ReplicaName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct ObjectKind(CompactString);
+pub struct ObjectKind(SmolStr);
 
 impl std::fmt::Display for ObjectKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,21 +95,26 @@ impl std::fmt::Display for ObjectKind {
     }
 }
 
+fn validate_object_kind(key: &str) -> Result<(), &'static str> {
+    if key.is_empty() {
+        return Err("Object kind cannot be empty");
+    }
+    if key.len() > ObjectKind::MAX_LEN {
+        return Err("Object kind too long");
+    }
+    if key.chars().any(char::is_control) {
+        return Err("Object kind cannot contain control characters");
+    }
+    Ok(())
+}
+
 impl ObjectKind {
     pub const MAX_LEN: usize = ReplicaName::MAX_LEN;
 
-    pub fn new(key: impl Into<CompactString>) -> Result<Self, &'static str> {
-        let key = key.into();
-        if key.is_empty() {
-            return Err("Object kind cannot be empty");
-        }
-        if key.len() > Self::MAX_LEN {
-            return Err("Object kind too long");
-        }
-        if key.chars().any(char::is_control) {
-            return Err("Object kind cannot contain control characters");
-        }
-        Ok(Self(key))
+    pub fn new(key: impl AsRef<str>) -> Result<Self, &'static str> {
+        let key = key.as_ref();
+        validate_object_kind(key)?;
+        Ok(Self(SmolStr::new(key)))
     }
 }
 
@@ -113,8 +123,9 @@ impl<'de> Deserialize<'de> for ObjectKind {
     where
         D: Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        Self::new(s).map_err(D::Error::custom)
+        let s = SmolStr::deserialize(deserializer)?;
+        validate_object_kind(&s).map_err(D::Error::custom)?;
+        Ok(Self(s))
     }
 }
 
@@ -136,12 +147,13 @@ impl TryFrom<ObjectKind> for ReplicaName {
     type Error = &'static str;
 
     fn try_from(kind: ObjectKind) -> Result<Self, Self::Error> {
-        Self::new(kind.0)
+        validate_replica_name(&kind.0)?;
+        Ok(Self(kind.0))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct ObjectKey(CompactString);
+pub struct ObjectKey(SmolStr);
 
 impl std::fmt::Display for ObjectKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -149,18 +161,23 @@ impl std::fmt::Display for ObjectKey {
     }
 }
 
+fn validate_object_key(key: &str) -> Result<(), &'static str> {
+    if key.is_empty() {
+        return Err("Object key cannot be empty");
+    }
+    if key.len() > ObjectKey::MAX_LEN {
+        return Err("Object key too long");
+    }
+    Ok(())
+}
+
 impl ObjectKey {
     pub const MAX_LEN: usize = 1024;
 
-    pub fn new(key: impl Into<CompactString>) -> Result<Self, &'static str> {
-        let key = key.into();
-        if key.is_empty() {
-            return Err("Object key cannot be empty");
-        }
-        if key.len() > Self::MAX_LEN {
-            return Err("Object key too long");
-        }
-        Ok(Self(key))
+    pub fn new(key: impl AsRef<str>) -> Result<Self, &'static str> {
+        let key = key.as_ref();
+        validate_object_key(key)?;
+        Ok(Self(SmolStr::new(key)))
     }
 }
 
@@ -169,8 +186,9 @@ impl<'de> Deserialize<'de> for ObjectKey {
     where
         D: Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        Self::new(s).map_err(D::Error::custom)
+        let s = SmolStr::deserialize(deserializer)?;
+        validate_object_key(&s).map_err(D::Error::custom)?;
+        Ok(Self(s))
     }
 }
 

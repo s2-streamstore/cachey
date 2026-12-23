@@ -5,22 +5,22 @@ use std::{
     str::FromStr,
 };
 
-use compact_str::CompactString;
 use http::uri::Authority;
 use rustls_pki_types::ServerName;
 use smallvec::SmallVec;
+use smol_str::{SmolStr, SmolStrBuilder};
 use xxhash_rust::xxh3::Xxh3;
 
 /// Error returned when parsing an invalid Cachey [`Endpoint`] authority.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid Cachey endpoint `{raw}`: {reason}")]
 pub struct InvalidEndpoint {
-    raw: CompactString,
+    raw: SmolStr,
     reason: &'static str,
 }
 
 impl InvalidEndpoint {
-    fn new(raw: CompactString, reason: &'static str) -> Self {
+    fn new(raw: SmolStr, reason: &'static str) -> Self {
         Self { raw, reason }
     }
 }
@@ -68,19 +68,19 @@ fn validate_endpoint(raw: &str) -> Result<(), &'static str> {
 
 /// Validated `host[:port]` authority identifying one Cachey server endpoint.
 ///
-/// Backed by [`CompactString`] so IPv4 `ip:port` endpoints store inline without heap allocation.
+/// Stores short endpoints (including IPv4 `ip:port`) inline without heap allocation.
 /// Guaranteed to parse as an HTTP [`Authority`] without userinfo, with an optional nonzero `u16`
 /// port, and with a host accepted as a TLS [`ServerName`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Endpoint(CompactString);
+pub struct Endpoint(SmolStr);
 
 impl Endpoint {
-    pub fn new(raw: impl Into<CompactString>) -> Result<Self, InvalidEndpoint> {
-        let raw = raw.into();
-        if let Err(reason) = validate_endpoint(&raw) {
-            return Err(InvalidEndpoint::new(raw, reason));
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, InvalidEndpoint> {
+        let raw = raw.as_ref();
+        if let Err(reason) = validate_endpoint(raw) {
+            return Err(InvalidEndpoint::new(SmolStr::new(raw), reason));
         }
-        Ok(Self(raw))
+        Ok(Self(SmolStr::new(raw)))
     }
 
     #[must_use]
@@ -103,9 +103,13 @@ impl TryFrom<SocketAddr> for Endpoint {
     fn try_from(addr: SocketAddr) -> Result<Self, Self::Error> {
         use std::fmt::Write as _;
 
-        let mut raw = CompactString::default();
+        let mut raw = SmolStrBuilder::new();
         let _ = write!(&mut raw, "{addr}");
-        Self::new(raw)
+        let raw = raw.finish();
+        if let Err(reason) = validate_endpoint(&raw) {
+            return Err(InvalidEndpoint::new(raw, reason));
+        }
+        Ok(Self(raw))
     }
 }
 
