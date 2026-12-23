@@ -393,133 +393,82 @@ pub(super) fn map_get_object_error(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{ops::Range, time::Duration};
 
     use aws_sdk_s3::{
-        error::ErrorMetadata, operation::get_object::GetObjectError, primitives::SdkBody,
+        error::ErrorMetadata,
+        operation::get_object::{GetObjectError, GetObjectOutput},
+        primitives::{ByteStream, SdkBody},
     };
-    use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+    use aws_smithy_runtime_api::client::{
+        orchestrator::HttpResponse,
+        unit_of_work::checksums::{
+            ChecksumEvent, ChecksumEventKind, ChecksumSkip, Match, Mismatch, NotValidated,
+            ObserveResponseChecksum, Validating,
+        },
+    };
+    use rstest::rstest;
 
-    use super::{DownloadError, map_get_object_error};
-    use crate::types::ReplicaName;
+    use super::{
+        Checksum, Crc64NvmeObserver, DownloadError, ResponseTarget, map_get_object_error,
+        read_response,
+    };
+    use crate::types::{ObjectKey, ReplicaName};
 
-    #[test]
-    fn invalid_range_starting_at_zero_infers_empty_object_without_content_range() {
-        for (code, body) in [
-            (
-                Some("InvalidRange"),
-                "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
-            ),
-            (None, ""),
-        ] {
-            let mut meta = ErrorMetadata::builder();
-            if let Some(code) = code {
-                meta = meta.code(code);
-            }
-            let error = GetObjectError::generic(meta.build());
-            let response = HttpResponse::new(416.try_into().unwrap(), SdkBody::from(body));
-            let mapped = map_get_object_error(
-                &ReplicaName::new("zone-a").unwrap(),
-                &(0..16_777_216),
-                Duration::ZERO,
-                aws_sdk_s3::error::SdkError::service_error(error, response),
-            );
-            assert!(
-                matches!(
-                    mapped,
-                    DownloadError::RangeNotSatisfied {
-                        ref requested,
-                        object_size: Some(0),
-                    } if requested == &(0..16_777_216)
-                ),
-                "{mapped:?}"
-            );
+    // Base64 of big-endian CRC64-NVMe for "123456789" (0xae8b14860a799888).
+    const B64_CRC64: &str = "rosUhgp5mIg=";
+    const CRC_123456789: Checksum = Checksum::Crc64Nvme(0xae8b_1486_0a79_9888);
+
+    #[rstest]
+    #[case::zero_start_with_code(Some("InvalidRange"), None, 0..16_777_216, Some(0))]
+    #[case::zero_start_bare_416(None, None, 0..16_777_216, Some(0))]
+    #[case::zero_start_malformed_header(
+        Some("InvalidRange"),
+        Some("not-a-valid-content-range"),
+        0..16_777_216,
+        Some(0)
+    )]
+    #[case::empty_range_not_inferred(Some("InvalidRange"), None, 0..0, None)]
+    #[case::content_range_header(Some("InvalidRange"), Some("bytes */512"), 1024..2048, Some(512))]
+    #[case::nonzero_offset_without_header(Some("InvalidRange"), None, 1024..2048, None)]
+    #[case::nonzero_offset_malformed_header(
+        Some("InvalidRange"),
+        Some("not-a-valid-content-range"),
+        1024..2048,
+        None
+    )]
+    fn invalid_range_object_size_extraction(
+        #[case] code: Option<&str>,
+        #[case] content_range: Option<&'static str>,
+        #[case] range: Range<u64>,
+        #[case] expected_size: Option<u64>,
+    ) {
+        let mut meta = ErrorMetadata::builder();
+        if let Some(code) = code {
+            meta = meta.code(code);
         }
-
-        let error = GetObjectError::generic(ErrorMetadata::builder().code("InvalidRange").build());
-        let response = HttpResponse::new(416.try_into().unwrap(), SdkBody::empty());
-        let mapped = map_get_object_error(
-            &ReplicaName::new("zone-a").unwrap(),
-            &(0..0),
-            Duration::ZERO,
-            aws_sdk_s3::error::SdkError::service_error(error, response),
-        );
-        assert!(
-            matches!(
-                mapped,
-                DownloadError::RangeNotSatisfied {
-                    object_size: None,
-                    ..
-                }
-            ),
-            "{mapped:?}"
-        );
-    }
-
-    #[test]
-    fn invalid_range_uses_content_range_when_present_and_keeps_nonzero_offset_unknown_without_it() {
-        let error = GetObjectError::generic(ErrorMetadata::builder().code("InvalidRange").build());
         let mut response = HttpResponse::new(416.try_into().unwrap(), SdkBody::empty());
-        response
-            .headers_mut()
-            .insert("content-range", "bytes */512");
+        if let Some(content_range) = content_range {
+            response
+                .headers_mut()
+                .insert("content-range", content_range);
+        }
         let mapped = map_get_object_error(
             &ReplicaName::new("zone-a").unwrap(),
-            &(1024..2048),
+            &range,
             Duration::ZERO,
-            aws_sdk_s3::error::SdkError::service_error(error, response),
-        );
-        assert!(
-            matches!(
-                mapped,
-                DownloadError::RangeNotSatisfied {
-                    object_size: Some(512),
-                    ..
-                }
+            aws_sdk_s3::error::SdkError::service_error(
+                GetObjectError::generic(meta.build()),
+                response,
             ),
-            "{mapped:?}"
-        );
-
-        let error = GetObjectError::generic(ErrorMetadata::builder().code("InvalidRange").build());
-        let mut response = HttpResponse::new(416.try_into().unwrap(), SdkBody::empty());
-        response
-            .headers_mut()
-            .insert("content-range", "not-a-valid-content-range");
-        let mapped = map_get_object_error(
-            &ReplicaName::new("zone-a").unwrap(),
-            &(1024..2048),
-            Duration::ZERO,
-            aws_sdk_s3::error::SdkError::service_error(error, response),
         );
         assert!(
             matches!(
                 mapped,
                 DownloadError::RangeNotSatisfied {
-                    object_size: None,
-                    ..
-                }
-            ),
-            "{mapped:?}"
-        );
-
-        let error = GetObjectError::generic(ErrorMetadata::builder().code("InvalidRange").build());
-        let mut response = HttpResponse::new(416.try_into().unwrap(), SdkBody::empty());
-        response
-            .headers_mut()
-            .insert("content-range", "not-a-valid-content-range");
-        let mapped = map_get_object_error(
-            &ReplicaName::new("zone-a").unwrap(),
-            &(0..16_777_216),
-            Duration::ZERO,
-            aws_sdk_s3::error::SdkError::service_error(error, response),
-        );
-        assert!(
-            matches!(
-                mapped,
-                DownloadError::RangeNotSatisfied {
-                    object_size: Some(0),
-                    ..
-                }
+                    ref requested,
+                    object_size,
+                } if requested == &range && object_size == expected_size
             ),
             "{mapped:?}"
         );
@@ -527,72 +476,129 @@ mod tests {
 
     #[test]
     fn crc64nvme_observer_tracks_attempts_algorithms_and_endings() {
-        use aws_smithy_runtime_api::client::unit_of_work::checksums::{
-            ChecksumEvent, ChecksumEventKind, ChecksumSkip, Match, Mismatch, NotValidated,
-            ObserveResponseChecksum, Validating,
-        };
-
-        use super::{Checksum, Crc64NvmeObserver};
-
-        // Base64 of big-endian CRC64-NVMe for "123456789" (0xae8b14860a799888).
-        const B64_CRC64: &str = "rosUhgp5mIg=";
-        const EXPECTED: Checksum = Checksum::Crc64Nvme(0xae8b_1486_0a79_9888);
-
         let observer = Crc64NvmeObserver::default();
-        observer.on_event(&ChecksumEvent::new(
+        let send = |attempt, kind| observer.on_event(&ChecksumEvent::new(attempt, kind));
+
+        // Stale drop from attempt 1 must not clear active validation on attempt 2.
+        send(
             1,
             ChecksumEventKind::Validating(Validating::new("crc64nvme")),
-        ));
+        );
+        send(
+            2,
+            ChecksumEventKind::Validating(Validating::new("crc64nvme")),
+        );
+        send(1, ChecksumEventKind::Dropped);
         assert!(observer.is_validating());
         assert_eq!(observer.matched(), None);
 
-        // Stale drop from an earlier attempt does not clear a newer validating attempt.
-        observer.on_event(&ChecksumEvent::new(
-            2,
-            ChecksumEventKind::Validating(Validating::new("crc64nvme")),
-        ));
-        observer.on_event(&ChecksumEvent::new(1, ChecksumEventKind::Dropped));
+        send(2, ChecksumEventKind::Matched(Match::new(B64_CRC64)));
+        assert_eq!(observer.matched(), Some(CRC_123456789));
+
+        // Non-crc64nvme algorithms are ignored.
+        send(3, ChecksumEventKind::Validating(Validating::new("crc32")));
+        assert!(!observer.is_validating());
+        send(3, ChecksumEventKind::Matched(Match::new("y/Q5Jg==")));
+        assert_eq!(observer.matched(), None);
+
+        // Mismatch and NotValidated clear state.
+        for (attempt, ending) in [
+            (
+                4,
+                ChecksumEventKind::Mismatched(Mismatch::new(B64_CRC64, "AAAAAAAAAAA=")),
+            ),
+            (
+                5,
+                ChecksumEventKind::NotValidated(NotValidated::new(ChecksumSkip::NoChecksum)),
+            ),
+        ] {
+            send(
+                attempt,
+                ChecksumEventKind::Validating(Validating::new("crc64nvme")),
+            );
+            send(attempt, ending);
+            assert!(!observer.is_validating());
+            assert_eq!(observer.matched(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_observer_fires_and_read_response_skips_crc_turbo() {
+        use aws_smithy_runtime_api::client::{
+            http::{HttpConnector, HttpConnectorFuture},
+            orchestrator::HttpRequest,
+        };
+
+        #[derive(Debug)]
+        struct Single206Connector;
+
+        impl HttpConnector for Single206Connector {
+            fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+                let mut resp =
+                    HttpResponse::new(206.try_into().unwrap(), SdkBody::from("123456789"));
+                resp.headers_mut().insert("content-range", "bytes 0-8/9");
+                resp.headers_mut().insert("content-length", "9");
+                resp.headers_mut()
+                    .insert("x-amz-checksum-crc64nvme", B64_CRC64);
+                HttpConnectorFuture::new(std::future::ready(Ok(resp)))
+            }
+        }
+
+        // Verify ChecksumObserverInterceptor actually receives Validating + Matched from aws-sdk-s3
+        // on a 206 Partial Content response.
+        let observer = Crc64NvmeObserver::default();
+        let client = super::super::tests::s3_client_with_connector(Single206Connector, 1);
+        let output = client
+            .get_object()
+            .bucket("zone-a")
+            .key("chunk")
+            .range("bytes=0-15")
+            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+            .customize()
+            .interceptor(super::ChecksumObserverInterceptor(observer.clone()))
+            .send()
+            .await
+            .unwrap();
         assert!(observer.is_validating());
-
-        observer.on_event(&ChecksumEvent::new(
-            2,
-            ChecksumEventKind::Matched(Match::new(B64_CRC64)),
-        ));
-        assert_eq!(observer.matched(), Some(EXPECTED));
-
-        // Non-crc64nvme algorithms are not treated as crc64nvme validation.
-        observer.on_event(&ChecksumEvent::new(
-            3,
-            ChecksumEventKind::Validating(Validating::new("crc32")),
-        ));
-        assert!(!observer.is_validating());
-        observer.on_event(&ChecksumEvent::new(
-            3,
-            ChecksumEventKind::Matched(Match::new("y/Q5Jg==")),
-        ));
         assert_eq!(observer.matched(), None);
 
-        // Mismatches and NotValidated clear state.
-        observer.on_event(&ChecksumEvent::new(
-            4,
-            ChecksumEventKind::Validating(Validating::new("crc64nvme")),
-        ));
-        observer.on_event(&ChecksumEvent::new(
-            4,
-            ChecksumEventKind::Mismatched(Mismatch::new(B64_CRC64, "AAAAAAAAAAA=")),
-        ));
-        assert!(!observer.is_validating());
-        assert_eq!(observer.matched(), None);
+        let piece = read_response(
+            ResponseTarget {
+                bucket: &ReplicaName::new("zone-a").unwrap(),
+                object: &ObjectKey::new("chunk").unwrap(),
+                range: &(0..16),
+                object_size: Some(9),
+                checksum: Some(CRC_123456789),
+            },
+            output,
+            Some(&observer),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(observer.matched(), Some(CRC_123456789));
+        assert_eq!(piece.verified_checksum, Some(CRC_123456789));
 
-        observer.on_event(&ChecksumEvent::new(
-            5,
-            ChecksumEventKind::Validating(Validating::new("crc64nvme")),
-        ));
-        observer.on_event(&ChecksumEvent::new(
-            5,
-            ChecksumEventKind::NotValidated(NotValidated::new(ChecksumSkip::NoChecksum)),
-        ));
-        assert!(!observer.is_validating());
-        assert_eq!(observer.matched(), None);
+        // Sentinel body with an already-validating observer proves read_response skips crc-turbo.
+        let output = GetObjectOutput::builder()
+            .content_range("bytes 0-8/9")
+            .checksum_crc64_nvme(B64_CRC64)
+            .body(ByteStream::from_static(b"987654321"))
+            .build();
+        let piece = read_response(
+            ResponseTarget {
+                bucket: &ReplicaName::new("zone-a").unwrap(),
+                object: &ObjectKey::new("chunk").unwrap(),
+                range: &(0..16),
+                object_size: Some(9),
+                checksum: Some(CRC_123456789),
+            },
+            output,
+            Some(&observer),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(piece.verified_checksum, Some(CRC_123456789));
     }
 }

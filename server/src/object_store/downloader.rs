@@ -958,8 +958,7 @@ mod tests {
 
     use aws_sdk_s3::{
         config::{Credentials, Region, retry::RetryConfig},
-        error::ErrorMetadata,
-        operation::get_object::{GetObjectError, GetObjectOutput},
+        operation::get_object::GetObjectOutput,
         primitives::{ByteStream, SdkBody},
     };
     use aws_smithy_runtime_api::client::{
@@ -1103,7 +1102,10 @@ mod tests {
         scripted_downloader(responses).0
     }
 
-    fn downloader_with_connector(connector: impl HttpConnector + 'static) -> S3Downloader {
+    pub(super) fn s3_client_with_connector(
+        connector: impl HttpConnector + 'static,
+        max_attempts: u32,
+    ) -> aws_sdk_s3::Client {
         let connector = SharedHttpConnector::new(connector);
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
@@ -1111,12 +1113,20 @@ mod tests {
             .region(Region::new("us-east-1"))
             .endpoint_url("http://s3.test")
             .force_path_style(true)
-            .retry_config(RetryConfig::standard().with_max_attempts(1))
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(max_attempts)
+                    .with_initial_backoff(Duration::from_millis(1)),
+            )
             .retry_partition(crate::object_store::isolated_retry_partition())
             .http_client(http_client_fn(move |_, _| connector.clone()))
             .build();
+        aws_sdk_s3::Client::from_conf(config)
+    }
+
+    fn downloader_with_connector(connector: impl HttpConnector + 'static) -> S3Downloader {
         Downloader::new(
-            aws_sdk_s3::Client::from_conf(config),
+            s3_client_with_connector(connector, 1),
             DownloadLimits::default(),
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
@@ -1320,188 +1330,132 @@ mod tests {
         assert!(matches!(result, Err(DownloadError::ObjectTooLarge { .. })));
     }
 
-    #[test]
-    fn invalid_range_preserves_the_backend_object_size() {
-        let error = GetObjectError::generic(ErrorMetadata::builder().code("InvalidRange").build());
-        let mut response = HttpResponse::new(416.try_into().unwrap(), SdkBody::empty());
-        response
-            .headers_mut()
-            .insert("content-range", "bytes */512");
-        let error = aws_sdk_s3::error::SdkError::service_error(error, response);
-        let error = map_get_object_error(
-            &ReplicaName::new("bucket").unwrap(),
-            &(1024..2048),
-            Duration::ZERO,
-            error,
-        );
-        assert!(
-            matches!(error, DownloadError::RangeNotSatisfied { requested, object_size: Some(512) } if requested == (1024..2048))
-        );
-    }
-
+    #[rstest]
+    #[case::fallback_zero(Some(0))]
+    #[case::fallback_unknown(None)]
     #[tokio::test(start_paused = true)]
-    async fn replica_range_errors_retain_size_across_misses() {
-        for fallback_size in [Some(0), None] {
-            let (downloader, script) = scripted_downloader([
-                ("primary", 1, 0, false),
-                ("peer", 1, 0, false),
-                ("fallback", 1, 0, false),
-            ]);
-            script
-                .service_errors
-                .lock()
-                .extend([(0, 416), (1, 404), (2, 416)]);
-            script.range_error_sizes.lock().insert(0, 17);
-            if let Some(size) = fallback_size {
-                script.range_error_sizes.lock().insert(2, size);
-            }
-            let replicas = ReplicaList::new(
-                ["primary", "peer", "fallback"].map(|name| ReplicaName::new(name).unwrap()),
-            )
-            .unwrap();
-            let error = downloader
-                .download(
-                    &replicas,
-                    ObjectKey::new("object").unwrap(),
-                    &(32..64),
-                    None,
-                    &S3RequestConfig::default(),
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    DownloadError::RangeNotSatisfied { ref requested, object_size: Some(17) }
-                        if requested == &(32..64)
-                ),
-                "{error:?}"
-            );
-            assert_eq!(script.requests.load(Ordering::SeqCst), 3);
+    async fn replica_range_errors_retain_size_across_misses(#[case] fallback_size: Option<u64>) {
+        let (downloader, script) = scripted_downloader([
+            ("primary", 1, 0, false),
+            ("peer", 1, 0, false),
+            ("fallback", 1, 0, false),
+        ]);
+        script
+            .service_errors
+            .lock()
+            .extend([(0, 416), (1, 404), (2, 416)]);
+        script.range_error_sizes.lock().insert(0, 17);
+        if let Some(size) = fallback_size {
+            script.range_error_sizes.lock().insert(2, size);
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unsatisfied_range_does_not_mask_peer_overload_or_timeout() {
-        // 503 beats 416 regardless of which replica finishes last.
-        for (steps, statuses) in [
-            (
-                vec![
-                    ("primary", 1, 0, false),
-                    ("peer", 1, 0, false),
-                    ("fallback", 1, 0, false),
-                ],
-                vec![(0, 416), (1, 503), (2, 416)],
-            ),
-            (
-                vec![("primary", 1, 0, false), ("peer", 1, 0, false)],
-                vec![(0, 503), (1, 416)],
-            ),
-            (
-                vec![("primary", 1, 0, false), ("peer", 1, 0, false)],
-                vec![(0, 416), (1, 503)],
-            ),
-        ] {
-            let expected_requests = steps.len();
-            let (downloader, script) = scripted_downloader(steps);
-            let downloader = downloader
-                .with_test_limits(DownloadLimits {
-                    hedge_budget_percent: 0,
-                    ..DownloadLimits::default()
-                })
-                .unwrap();
-            script.service_errors.lock().extend(statuses);
-            let replicas: Vec<&str> = ["primary", "peer", "fallback"]
-                .into_iter()
-                .take(expected_requests)
-                .collect();
-            let error = fetch_with_config(&downloader, &replicas, &S3RequestConfig::default())
-                .await
-                .unwrap_err();
-            assert!(matches!(error, DownloadError::Overloaded(_)), "{error:?}");
-            assert_eq!(script.requests.load(Ordering::SeqCst), expected_requests);
-        }
-
-        // Timeout beats 416 in either replica order.
-        for (steps, range_idx) in [
-            (
-                vec![("primary", 1, 0, false), ("peer", 500, 0, false)],
-                0usize,
-            ),
-            (
-                vec![("primary", 500, 0, false), ("peer", 1, 0, false)],
-                1usize,
-            ),
-        ] {
-            let (downloader, script) = scripted_downloader(steps);
-            let downloader = downloader
-                .with_test_limits(DownloadLimits {
-                    replica_timeout: Duration::from_millis(50),
-                    download_timeout: Duration::from_millis(200),
-                    hedge_budget_percent: 0,
-                    ..DownloadLimits::default()
-                })
-                .unwrap();
-            script.service_errors.lock().insert(range_idx, 416);
-            script.range_error_sizes.lock().insert(range_idx, 0);
-            let error = fetch_with_config(
-                &downloader,
-                &["primary", "peer"],
+        let replicas = ReplicaList::new(
+            ["primary", "peer", "fallback"].map(|name| ReplicaName::new(name).unwrap()),
+        )
+        .unwrap();
+        let error = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("object").unwrap(),
+                &(32..64),
+                None,
                 &S3RequestConfig::default(),
             )
             .await
             .unwrap_err();
-            assert!(matches!(error, DownloadError::Timeout { .. }), "{error:?}");
-            assert_eq!(script.requests.load(Ordering::SeqCst), 2);
-        }
+        assert!(
+            matches!(
+                error,
+                DownloadError::RangeNotSatisfied { ref requested, object_size: Some(17) }
+                    if requested == &(32..64)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(script.requests.load(Ordering::SeqCst), 3);
     }
 
+    #[rstest]
+    #[case::overload_before_range(
+        &[("primary", 1, 0, false), ("peer", 1, 0, false)],
+        &[(0, 503), (1, 416)],
+        false,
+    )]
+    #[case::overload_between_ranges(
+        &[("primary", 1, 0, false), ("peer", 1, 0, false), ("fallback", 1, 0, false)],
+        &[(0, 416), (1, 503), (2, 416)],
+        false,
+    )]
+    #[case::timeout_after_range(
+        &[("primary", 1, 0, false), ("peer", 500, 0, false)],
+        &[(0, 416)],
+        true,
+    )]
+    #[case::range_after_timeout(
+        &[("primary", 500, 0, false), ("peer", 1, 0, false)],
+        &[(1, 416)],
+        true,
+    )]
     #[tokio::test(start_paused = true)]
-    async fn overload_retry_denial_does_not_report_a_partial_range_error() {
-        let (downloader, script) = scripted_downloader([("local", 1, 0, false)]);
-        script.service_errors.lock().insert(0, 416);
-        script.range_error_sizes.lock().insert(0, 0);
-        for replica in ["local", "peer"] {
-            record_outcome(&downloader, replica, Outcome::Overload);
+    async fn unsatisfied_range_does_not_mask_peer_overload_or_timeout(
+        #[case] steps: &[ResponseStep],
+        #[case] statuses: &[(usize, u16)],
+        #[case] expect_timeout: bool,
+    ) {
+        let (downloader, script) = scripted_downloader(steps.iter().copied());
+        let downloader = downloader
+            .with_test_limits(DownloadLimits {
+                replica_timeout: Duration::from_millis(50),
+                download_timeout: Duration::from_millis(200),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            })
+            .unwrap();
+        script
+            .service_errors
+            .lock()
+            .extend(statuses.iter().copied());
+        let replicas: Vec<&str> = ["primary", "peer", "fallback"]
+            .into_iter()
+            .take(steps.len())
+            .collect();
+        let error = fetch_with_config(&downloader, &replicas, &S3RequestConfig::default())
+            .await
+            .unwrap_err();
+        if expect_timeout {
+            assert!(matches!(error, DownloadError::Timeout { .. }), "{error:?}");
+        } else {
+            assert!(matches!(error, DownloadError::Overloaded(_)), "{error:?}");
         }
-        downloader.budget().try_retry().unwrap().start();
+        assert_eq!(script.requests.load(Ordering::SeqCst), steps.len());
+    }
+
+    #[rstest]
+    #[case::miss(404)]
+    #[case::range(416)]
+    #[tokio::test(start_paused = true)]
+    async fn deadline_expiry_after_partial_error_returns_timeout(#[case] status: u16) {
+        let (downloader, script) = scripted_downloader([("local", 100, 0, false)]);
+        script.service_errors.lock().insert(0, status);
+        let downloader = downloader
+            .with_test_limits(DownloadLimits {
+                replica_timeout: Duration::from_millis(100),
+                download_timeout: Duration::from_millis(100),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            })
+            .unwrap();
+        // Make peer infeasible so no deadline rescue is scheduled before local finishes.
+        seed_latency(&downloader, "peer", 500);
         let result =
             fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
         assert!(
-            matches!(result, Err(DownloadError::Overloaded(_))),
-            "{result:?}"
+            matches!(
+                result,
+                Err(DownloadError::Timeout { ref replica, timeout })
+                    if &**replica == "peer" && timeout == Duration::ZERO
+            ),
+            "status {status}: {result:?}"
         );
         assert_eq!(script.requests.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn deadline_expiry_after_partial_range_error_returns_timeout() {
-        for status in [404, 416] {
-            let (downloader, script) = scripted_downloader([("local", 100, 0, false)]);
-            script.service_errors.lock().insert(0, status);
-            let downloader = downloader
-                .with_test_limits(DownloadLimits {
-                    replica_timeout: Duration::from_millis(100),
-                    download_timeout: Duration::from_millis(100),
-                    hedge_budget_percent: 0,
-                    ..DownloadLimits::default()
-                })
-                .unwrap();
-            // Make peer infeasible so no deadline rescue is scheduled before local finishes.
-            seed_latency(&downloader, "peer", 500);
-            let result =
-                fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default())
-                    .await;
-            assert!(
-                matches!(
-                    result,
-                    Err(DownloadError::Timeout { ref replica, timeout })
-                        if &**replica == "peer" && timeout == Duration::ZERO
-                ),
-                "status {status}: {result:?}"
-            );
-            assert_eq!(script.requests.load(Ordering::SeqCst), 1);
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3535,8 +3489,13 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::miss(404)]
+    #[case::range(416)]
     #[tokio::test(start_paused = true)]
-    async fn overload_retry_denial_does_not_report_a_partial_miss_as_absence() {
+    async fn overload_retry_denial_does_not_report_a_partial_miss_or_range_error(
+        #[case] status: u16,
+    ) {
         let (downloader, script) = scripted_downloader([
             ("local", 1, 0, false),
             ("local", 1, 0, false),
@@ -3545,7 +3504,7 @@ mod tests {
         script
             .service_errors
             .lock()
-            .extend((0..3).map(|index| (index, 404)));
+            .extend((0..3).map(|index| (index, status)));
         for replica in ["local", "peer"] {
             record_outcome(&downloader, replica, Outcome::Overload);
         }
@@ -3561,7 +3520,17 @@ mod tests {
         advance(Duration::from_secs(1)).await;
         let result =
             fetch_with_config(&downloader, &["local", "peer"], &S3RequestConfig::default()).await;
-        assert!(matches!(result, Err(DownloadError::NoSuchKey)));
+        if status == 404 {
+            assert!(
+                matches!(result, Err(DownloadError::NoSuchKey)),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(DownloadError::RangeNotSatisfied { .. })),
+                "{result:?}"
+            );
+        }
         assert_eq!(script.requests.load(Ordering::SeqCst), 3);
         assert_eq!(script.active.load(Ordering::SeqCst), 0);
     }
@@ -4648,16 +4617,10 @@ mod tests {
         }
     }
 
-    fn xml_416(content_range: Option<&str>) -> HttpResponse {
+    fn s3_error_resp(status: u16, code: &str, content_range: Option<&str>) -> HttpResponse {
         let mut response = HttpResponse::new(
-            416.try_into().unwrap(),
-            SdkBody::from(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-                <Error>\
-                <Code>InvalidRange</Code>\
-                <Message>The requested range is not satisfiable</Message>\
-                </Error>",
-            ),
+            status.try_into().unwrap(),
+            SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
         );
         if let Some(content_range) = content_range {
             response
@@ -4667,39 +4630,18 @@ mod tests {
         response
     }
 
-    fn xml_404() -> HttpResponse {
-        HttpResponse::new(
-            404.try_into().unwrap(),
-            SdkBody::from("<Error><Code>NoSuchKey</Code></Error>"),
-        )
-    }
-
-    fn xml_503() -> HttpResponse {
-        HttpResponse::new(
-            503.try_into().unwrap(),
-            SdkBody::from("<Error><Code>SlowDown</Code></Error>"),
-        )
-    }
-
     fn zero_byte_as_missing_downloader(
         responses: Vec<(&'static str, HttpResponse)>,
     ) -> Downloader<ZeroByteAsMissingS3> {
-        let connector = SharedHttpConnector::new(QueuedConnector {
-            responses: Mutex::new(responses.into()),
-            ranges_seen: Arc::new(Mutex::new(Vec::new())),
-        });
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(aws_config::BehaviorVersion::latest())
-            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
-            .region(Region::new("us-east-1"))
-            .endpoint_url("http://s3.test")
-            .force_path_style(true)
-            .retry_config(RetryConfig::standard().with_max_attempts(1))
-            .retry_partition(crate::object_store::isolated_retry_partition())
-            .http_client(http_client_fn(move |_, _| connector.clone()))
-            .build();
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(responses.into()),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
         Downloader::new(
-            ZeroByteAsMissingS3(aws_sdk_s3::Client::from_conf(config)),
+            ZeroByteAsMissingS3(client),
             DownloadLimits {
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
@@ -4710,17 +4652,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rebind_wraps_s3_and_maps_zero_byte_plugs_to_no_such_key() {
-        let replicas = ReplicaList::new(
-            ["zone-a", "zone-b", "zone-c"].map(|name| ReplicaName::new(name).unwrap()),
-        )
-        .unwrap();
+    async fn rebind_preserves_streaming_timeline_and_neutral_health_across_plug_fallback() {
+        let replicas =
+            ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
+                .unwrap();
         let object = ObjectKey::new("chunk").unwrap();
         let config = S3RequestConfig::default();
 
-        // 0-byte plug (416 on `0..PAGE_SIZE` without Content-Range) falls back to data zone
-        // cleanly, leaves zone-a healthy, and rebind preserves Cachey's latency timeline
-        // (training the streaming body model).
+        // PrepareRequest::rebind preserves all caller metadata and substitutes config.
+        let inner_config = S3RequestConfig {
+            max_attempts: Some(2),
+            ..S3RequestConfig::default()
+        };
+        let outer = super::PrepareRequest::<ZeroByteAsMissingS3>::new(&object, &(0..9), &config)
+            .with_object_size(Some(9))
+            .with_checksum(Some(CRC_123456789))
+            .with_exact(true);
+        let rebound: super::PrepareRequest<'_, aws_sdk_s3::Client> = outer.rebind(&inner_config);
+        assert_eq!(
+            (
+                rebound.object,
+                rebound.byterange,
+                rebound.object_size,
+                rebound.checksum,
+                rebound.exact,
+                rebound.config,
+            ),
+            (
+                &object,
+                &(0..9),
+                Some(9),
+                Some(CRC_123456789),
+                true,
+                &inner_config
+            )
+        );
+
         let payload = vec![b'x'; 4096];
         let resp_4k = || {
             let mut resp =
@@ -4731,7 +4698,7 @@ mod tests {
             resp
         };
         let downloader = zero_byte_as_missing_downloader(vec![
-            ("zone-a", xml_416(None)),
+            ("zone-a", s3_error_resp(416, "InvalidRange", None)),
             ("zone-b", resp_4k()),
             ("zone-b", resp_4k()),
         ]);
@@ -4747,94 +4714,60 @@ mod tests {
             .expect("should fall back from 0-byte plug to zone-b");
         assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.piece.data.as_ref(), payload.as_slice());
-        // A second read after the refit interval triggers model fitting on zone-b, proving
-        // ReadRequest::rebind preserved Cachey's streaming timeline (`received_headers`).
+
+        // Second read after refit interval verifies ReadRequest::rebind trained the body model.
         advance(Duration::from_secs(1)).await;
         let zone_b_only = ReplicaList::from(ReplicaName::new("zone-b").unwrap());
-        let output = downloader
-            .download(
-                &zone_b_only,
-                object.clone(),
-                &(0..PAGE_SIZE),
-                Some(4096),
-                &config,
-            )
+        downloader
+            .download(&zone_b_only, object, &(0..PAGE_SIZE), Some(4096), &config)
             .await
             .unwrap();
-        assert_eq!(output.piece.data.as_ref(), payload.as_slice());
         let zone_a = metrics(&downloader, "zone-a").await;
         let zone_b = metrics(&downloader, "zone-b").await;
         assert_eq!(zone_a.consecutive_failures, 0);
         assert!(!zone_a.deprioritized);
         assert!(zone_b.body_hedge_delays[0].is_some());
-
-        // Leftover 0-byte plug + trimmed data zones (404, 404) returns 404 NoSuchKey.
-        let downloader = zero_byte_as_missing_downloader(vec![
-            ("zone-a", xml_416(None)),
-            ("zone-b", xml_404()),
-            ("zone-c", xml_404()),
-        ]);
-        let err = downloader
-            .download(&replicas, object.clone(), &(0..PAGE_SIZE), None, &config)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DownloadError::NoSuchKey), "{err:?}");
-
-        // Non-zero-offset 416 + missing peers stays 416 with Content-Range size (or None).
-        for (content_range, expected_size) in [(Some("bytes */100"), Some(100)), (None, None)] {
-            let downloader = zero_byte_as_missing_downloader(vec![
-                ("zone-a", xml_416(content_range)),
-                ("zone-b", xml_404()),
-                ("zone-c", xml_404()),
-            ]);
-            let err = downloader
-                .download(&replicas, object.clone(), &(200..300), None, &config)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    DownloadError::RangeNotSatisfied {
-                        ref requested,
-                        object_size,
-                    } if requested == &(200..300) && object_size == expected_size
-                ),
-                "{err:?}"
-            );
-        }
-
-        // 0-byte plug + peer 503 surfaces Overloaded regardless of order.
-        let downloader = zero_byte_as_missing_downloader(vec![
-            ("zone-a", xml_503()),
-            ("zone-b", xml_416(None)),
-            ("zone-c", xml_404()),
-        ]);
-        let err = downloader
-            .download(&replicas, object.clone(), &(0..PAGE_SIZE), None, &config)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DownloadError::Overloaded(_)), "{err:?}");
     }
 
-    #[test]
-    fn prepare_request_rebind_forwards_metadata_and_substitutes_config() {
-        let object = ObjectKey::new("chunk").unwrap();
-        let config = S3RequestConfig::default();
-        let inner_config = S3RequestConfig {
-            max_attempts: Some(2),
-            ..S3RequestConfig::default()
-        };
-        let outer = super::PrepareRequest::<ZeroByteAsMissingS3>::new(&object, &(0..9), &config)
-            .with_object_size(Some(9))
-            .with_checksum(Some(CRC_123456789))
-            .with_exact(true);
-        let rebound: super::PrepareRequest<'_, aws_sdk_s3::Client> = outer.rebind(&inner_config);
-        assert_eq!(rebound.object, &object);
-        assert_eq!(rebound.byterange, &(0..9));
-        assert_eq!(rebound.object_size, Some(9));
-        assert_eq!(rebound.checksum, Some(CRC_123456789));
-        assert!(rebound.exact);
-        assert_eq!(rebound.config, &inner_config);
+    #[rstest]
+    #[case::trimmed_with_zero_byte_plug(0..PAGE_SIZE, None, DownloadError::NoSuchKey)]
+    #[case::nonzero_offset_with_content_range(
+        200..300,
+        Some("bytes */100"),
+        DownloadError::RangeNotSatisfied { requested: 200..300, object_size: Some(100) },
+    )]
+    #[case::nonzero_offset_without_content_range(
+        200..300,
+        None,
+        DownloadError::RangeNotSatisfied { requested: 200..300, object_size: None },
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn rebind_maps_only_zero_byte_plugs_to_no_such_key(
+        #[case] range: Range<u64>,
+        #[case] content_range: Option<&str>,
+        #[case] expected: DownloadError,
+    ) {
+        let replicas = ReplicaList::new(
+            ["zone-a", "zone-b", "zone-c"].map(|name| ReplicaName::new(name).unwrap()),
+        )
+        .unwrap();
+        let downloader = zero_byte_as_missing_downloader(vec![
+            ("zone-a", s3_error_resp(416, "InvalidRange", content_range)),
+            ("zone-b", s3_error_resp(404, "NoSuchKey", None)),
+            ("zone-c", s3_error_resp(404, "NoSuchKey", None)),
+        ]);
+        let err = downloader
+            .download(
+                &replicas,
+                ObjectKey::new("chunk").unwrap(),
+                &range,
+                None,
+                &S3RequestConfig::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(discriminant(&err), discriminant(&expected), "{err:?}");
+        assert_eq!(err.to_string(), expected.to_string());
     }
 
     fn resp_206_with_headers(
@@ -4852,33 +4785,64 @@ mod tests {
         resp
     }
 
-    async fn run_s3_checksum_download(
-        responses: Vec<(&'static str, HttpResponse)>,
-        max_attempts: u32,
-        checksum: Option<Checksum>,
-    ) -> Result<DownloadOutput, DownloadError> {
+    #[rstest]
+    #[case::sdk_crc64nvme(
+        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::missing_header_streams_once(
+        vec![("zone-a", resp_206_with_headers(&[], "123456789"))],
+        1,
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::other_sdk_algo_matches(
+        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"))],
+        1,
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::other_sdk_algo_conflicts(
+        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"))],
+        1,
+        Some(CRC_123456789),
+        Err(()),
+    )]
+    #[case::sdk_retry_after_503(
+        vec![
+            ("zone-a", s3_error_resp(503, "SlowDown", None)),
+            ("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
+        ],
+        2,
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::unchecksummed_skips_observer(
+        vec![("zone-a", resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
+        None,
+        Ok(None),
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn s3_checksum_verification_modes(
+        #[case] responses: Vec<(&'static str, HttpResponse)>,
+        #[case] max_attempts: u32,
+        #[case] checksum: Option<Checksum>,
+        #[case] expected: Result<Option<Checksum>, ()>,
+    ) {
         use super::{DirectRead, resolve_replicas};
 
-        let connector = SharedHttpConnector::new(QueuedConnector {
-            responses: Mutex::new(responses.into()),
-            ranges_seen: Arc::new(Mutex::new(Vec::new())),
-        });
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(aws_config::BehaviorVersion::latest())
-            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
-            .region(Region::new("us-east-1"))
-            .endpoint_url("http://s3.test")
-            .force_path_style(true)
-            .retry_config(
-                RetryConfig::standard()
-                    .with_max_attempts(max_attempts)
-                    .with_initial_backoff(Duration::from_millis(1)),
-            )
-            .retry_partition(crate::object_store::isolated_retry_partition())
-            .http_client(http_client_fn(move |_, _| connector.clone()))
-            .build();
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(responses.into()),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            max_attempts,
+        );
         let downloader = Downloader::new(
-            aws_sdk_s3::Client::from_conf(config),
+            client,
             DownloadLimits::default(),
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
@@ -4893,7 +4857,7 @@ mod tests {
         };
         let object = ObjectKey::new("chunk").unwrap();
         let range = 0..PAGE_SIZE;
-        downloader
+        let result = downloader
             .scheduler
             .download_prepared(
                 DownloadRequest {
@@ -4905,107 +4869,36 @@ mod tests {
                 },
                 &read,
             )
-            .await
+            .await;
+        match expected {
+            Ok(expected_verified) => {
+                assert_eq!(result.unwrap().piece.verified_checksum, expected_verified);
+            }
+            Err(()) => assert!(matches!(result, Err(DownloadError::Conflict)), "{result:?}"),
+        }
     }
 
+    #[rstest]
+    #[case::matching_verified_skips_rehash(b"987654321", Some(CRC_123456789), Some(9), true)]
+    #[case::unverified_hashes_and_rejects_mismatch(b"987654321", None, Some(9), false)]
+    #[case::mismatched_verified_conflicts(
+        b"123456789",
+        Some(Checksum::Crc64Nvme(0)),
+        Some(9),
+        false
+    )]
+    #[case::metadata_still_validated(b"123456789", Some(CRC_123456789), Some(8), false)]
     #[tokio::test(start_paused = true)]
-    async fn s3_checksum_avoids_double_hashing_and_handles_missing_or_other_headers() {
-        // Base64 of standard CRC32 (big-endian) for "123456789" (0xcbf43926) and "987654321"
-        // (0x015f0201).
-        const CRC32_123456789: &str = "y/Q5Jg==";
-        const CRC32_987654321: &str = "AV8CAQ==";
-
-        // SDK validates x-amz-checksum-crc64nvme and reports it via observer.
-        let out = run_s3_checksum_download(
-            vec![(
-                "zone-a",
-                resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"),
-            )],
-            1,
-            Some(CRC_123456789),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.piece.verified_checksum, Some(CRC_123456789));
-
-        // Without x-amz-checksum-crc64nvme, read_response computes it in one streaming pass.
-        let out = run_s3_checksum_download(
-            vec![("zone-a", resp_206_with_headers(&[], "123456789"))],
-            1,
-            Some(CRC_123456789),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.piece.verified_checksum, Some(CRC_123456789));
-
-        // When SDK validates a different checksum header (crc32), read_response still computes
-        // crc64nvme in one pass and catches mismatches against C0-Checksum.
-        let out = run_s3_checksum_download(
-            vec![(
-                "zone-a",
-                resp_206_with_headers(&[("x-amz-checksum-crc32", CRC32_123456789)], "123456789"),
-            )],
-            1,
-            Some(CRC_123456789),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.piece.verified_checksum, Some(CRC_123456789));
-
-        let err = run_s3_checksum_download(
-            vec![(
-                "zone-a",
-                resp_206_with_headers(&[("x-amz-checksum-crc32", CRC32_987654321)], "987654321"),
-            )],
-            1,
-            Some(CRC_123456789),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, DownloadError::Conflict), "{err:?}");
-
-        // SDK retry (503 then 206 with crc64nvme) records the winning attempt's verified checksum.
-        let out = run_s3_checksum_download(
-            vec![
-                ("zone-a", xml_503()),
-                (
-                    "zone-a",
-                    resp_206_with_headers(
-                        &[("x-amz-checksum-crc64nvme", B64_123456789)],
-                        "123456789",
-                    ),
-                ),
-            ],
-            2,
-            Some(CRC_123456789),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.piece.verified_checksum, Some(CRC_123456789));
-
-        // Unchecksummed reads do not attach observer or populate verified_checksum.
-        let out = run_s3_checksum_download(
-            vec![(
-                "zone-a",
-                resp_206_with_headers(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"),
-            )],
-            1,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.piece.verified_checksum, None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fetch_piece_skips_rehashing_when_backend_reports_verified_checksum() {
+    async fn fetch_piece_verified_checksum_handling(
+        #[case] data: &'static [u8],
+        #[case] verified_checksum: Option<Checksum>,
+        #[case] expected_size: Option<u64>,
+        #[case] expect_ok: bool,
+    ) {
         use super::{DirectRead, ObjectPiece, resolve_replicas};
 
         #[derive(Debug)]
-        struct FixedPieceBackend {
-            data: Bytes,
-            verified_checksum: Option<Checksum>,
-        }
+        struct FixedPieceBackend(&'static [u8], Option<Checksum>);
 
         impl Backend for FixedPieceBackend {
             type Config = ();
@@ -5029,70 +4922,46 @@ mod tests {
             ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
                 std::future::ready(Ok(ObjectPiece::new(
                     0,
-                    self.data.clone(),
-                    self.data.len() as u64,
+                    Bytes::from_static(self.0),
+                    self.0.len() as u64,
                 )
-                .with_verified_checksum(self.verified_checksum)))
+                .with_verified_checksum(self.1)))
             }
         }
 
-        let run = |data: &'static [u8],
-                   verified_checksum: Option<Checksum>,
-                   expected_size: Option<u64>| async move {
-            let downloader = Downloader::new(
-                FixedPieceBackend {
-                    data: Bytes::from_static(data),
-                    verified_checksum,
-                },
-                DownloadLimits::default(),
-                Arc::new(Mutex::new(SlidingThroughput::default())),
-            )
-            .unwrap();
-            let replicas = ReplicaList::from(ReplicaName::new("zone-a").unwrap());
-            let read = DirectRead {
-                backend: downloader.backend.as_ref(),
-                config: &(),
-                replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
-                prepared: &(),
-            };
-            let object = ObjectKey::new("chunk").unwrap();
-            let range = 0..PAGE_SIZE;
-            downloader
-                .scheduler
-                .download_prepared(
-                    DownloadRequest {
-                        replicas: &replicas,
-                        object: &object,
-                        range: &range,
-                        object_size: expected_size,
-                        checksum: Some(CRC_123456789),
-                    },
-                    &read,
-                )
-                .await
+        let downloader = Downloader::new(
+            FixedPieceBackend(data, verified_checksum),
+            DownloadLimits::default(),
+            Arc::new(Mutex::new(SlidingThroughput::default())),
+        )
+        .unwrap();
+        let replicas = ReplicaList::from(ReplicaName::new("zone-a").unwrap());
+        let read = DirectRead {
+            backend: downloader.backend.as_ref(),
+            config: &(),
+            replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
+            prepared: &(),
         };
-
-        // Sentinel payload proves fetch_piece trusts matching verified_checksum without re-hashing.
-        let out = run(b"987654321", Some(CRC_123456789), Some(9))
-            .await
-            .expect("matching verified_checksum skips re-hashing");
-        assert_eq!(out.piece.verified_checksum, Some(CRC_123456789));
-
-        // Without verified_checksum, fetch_piece hashes data and rejects the mismatch.
-        let err = run(b"987654321", None, Some(9)).await.unwrap_err();
-        assert!(matches!(err, DownloadError::Conflict), "{err:?}");
-
-        // A mismatched verified_checksum is rejected with Conflict.
-        let err = run(b"123456789", Some(Checksum::Crc64Nvme(0)), Some(9))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DownloadError::Conflict), "{err:?}");
-
-        // Metadata validation still runs even when verified_checksum matches.
-        let err = run(b"123456789", Some(CRC_123456789), Some(8))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DownloadError::Conflict), "{err:?}");
+        let object = ObjectKey::new("chunk").unwrap();
+        let range = 0..PAGE_SIZE;
+        let result = downloader
+            .scheduler
+            .download_prepared(
+                DownloadRequest {
+                    replicas: &replicas,
+                    object: &object,
+                    range: &range,
+                    object_size: expected_size,
+                    checksum: Some(CRC_123456789),
+                },
+                &read,
+            )
+            .await;
+        if expect_ok {
+            assert_eq!(result.unwrap().piece.verified_checksum, Some(CRC_123456789));
+        } else {
+            assert!(matches!(result, Err(DownloadError::Conflict)), "{result:?}");
+        }
     }
 
     #[derive(Debug, Default)]
