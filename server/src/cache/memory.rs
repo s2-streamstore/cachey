@@ -9,8 +9,12 @@ use std::{
 };
 
 use parking_lot::RwLock;
+use smallvec::SmallVec;
 
 use super::ttl::{Ttl, TtlPolicy};
+
+pub(crate) type EvictedBatch<K, V> = SmallVec<[Evicted<K, V>; 2]>;
+type DroppedEntries<K, V> = SmallVec<[(Arc<K>, Arc<V>); 4]>;
 
 const MAX_FREQ: u8 = 3;
 const SMALL_QUEUE_PERCENT: u64 = 10;
@@ -207,8 +211,8 @@ where
     fn evict_one_from_small(
         &mut self,
         ttl_now: Option<(TtlPolicy, u64)>,
-        evicted: &mut Vec<Evicted<K, V>>,
-        dropped: &mut Vec<(Arc<K>, Arc<V>)>,
+        evicted: &mut EvictedBatch<K, V>,
+        dropped: &mut DroppedEntries<K, V>,
     ) {
         while let Some((key_arc, generation)) = self.small.pop_front() {
             let hash_map::Entry::Occupied(mut occupied) = self.map.entry(key_arc) else {
@@ -253,8 +257,8 @@ where
     fn evict_one_from_main(
         &mut self,
         ttl_now: Option<(TtlPolicy, u64)>,
-        evicted: &mut Vec<Evicted<K, V>>,
-        dropped: &mut Vec<(Arc<K>, Arc<V>)>,
+        evicted: &mut EvictedBatch<K, V>,
+        dropped: &mut DroppedEntries<K, V>,
     ) {
         while let Some((key_arc, generation)) = self.main.pop_front() {
             let hash_map::Entry::Occupied(occupied) = self.map.entry(key_arc) else {
@@ -297,8 +301,8 @@ where
         value: Arc<V>,
         meta: InsertMeta,
         ttl_now: Option<(TtlPolicy, u64)>,
-        evicted: &mut Vec<Evicted<K, V>>,
-        dropped: &mut Vec<(Arc<K>, Arc<V>)>,
+        evicted: &mut EvictedBatch<K, V>,
+        dropped: &mut DroppedEntries<K, V>,
     ) {
         if meta.weight > self.capacity {
             return;
@@ -488,9 +492,9 @@ where
         key: impl Into<Arc<K>>,
         value: Arc<V>,
         meta: InsertMeta,
-    ) -> Vec<Evicted<K, V>> {
-        let mut evicted = Vec::new();
-        let mut dropped = Vec::new();
+    ) -> EvictedBatch<K, V> {
+        let mut evicted = EvictedBatch::new();
+        let mut dropped = DroppedEntries::new();
         let slot = &self.shards[self.shard_index(meta.hash64)];
         {
             let mut shard = slot.shard.write();

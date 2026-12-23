@@ -6,6 +6,7 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
@@ -15,6 +16,8 @@ use super::{PAGE_SIZE, ServiceError};
 use crate::types::{DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT, Priority, normal_priority_cap};
 
 const MAX_WAITING_REQUESTS: usize = 4096;
+
+type Wakeups = SmallVec<[Arc<Notify>; 4]>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResponseLimits {
@@ -137,17 +140,17 @@ impl BudgetState {
         max_bytes: u64,
         normal_max_bytes: u64,
         exclude: Option<(Priority, u64)>,
-    ) -> Vec<Arc<Notify>> {
+    ) -> Wakeups {
         let high_waiters = &self.waiters[Priority::High.index()];
         let normal_waiters = &self.waiters[Priority::Normal.index()];
         if high_waiters.is_empty() && normal_waiters.is_empty() {
-            return Vec::new();
+            return Wakeups::new();
         }
         let mut total_free = max_bytes.saturating_sub(self.total_reserved());
         if total_free == 0 {
-            return Vec::new();
+            return Wakeups::new();
         }
-        let mut wakeups = Vec::new();
+        let mut wakeups = Wakeups::new();
         if !high_waiters.is_empty() {
             for waiter in high_waiters {
                 if exclude == Some((Priority::High, waiter.id)) {
@@ -184,7 +187,7 @@ impl BudgetState {
     }
 }
 
-fn wake_all(wakeups: Vec<Arc<Notify>>) {
+fn wake_all(wakeups: Wakeups) {
     for notify in wakeups {
         notify.notify_one();
     }
@@ -425,7 +428,7 @@ impl ResponseAdmission {
                     {
                         state.collect_wakeups(self.max_bytes, self.normal_max_bytes, None)
                     } else {
-                        Vec::new()
+                        Wakeups::new()
                     };
                     drop(state);
                     wake_all(wakeups);

@@ -7,7 +7,7 @@ use crate::{
     cache::CacheTier,
     object_store::{
         Backend, DownloadError, DownloadPolicyOverrides, ObjectPiece, PrepareRequest, PreparedRead,
-        ReadAttempt, ReplicaLimits, resolve_replicas,
+        ReadAttempt, ReplicaLimits, ResolvedReplicas, resolve_replicas,
     },
     types::Priority,
 };
@@ -174,7 +174,7 @@ impl<B: Backend> ErasedBackend for Adapter<B> {
 
 struct ResolvedRead<B: Backend> {
     client: Arc<Adapter<B>>,
-    replicas: Vec<B::Replica>,
+    replicas: ResolvedReplicas<B::Replica>,
     config: Option<B::Config>,
     prepared: B::Request,
 }

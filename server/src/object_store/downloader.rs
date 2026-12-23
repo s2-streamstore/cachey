@@ -3,6 +3,7 @@ use std::{ops::Range, pin::pin, sync::Arc, time::Duration};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use tokio::{
     select,
     time::{Instant, sleep_until},
@@ -314,11 +315,13 @@ pub(crate) trait PreparedRead: Send + Sync {
     ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>>;
 }
 
+pub(crate) type ResolvedReplicas<R> = SmallVec<[R; 3]>;
+
 pub(crate) fn resolve_replicas<B: Backend>(
     backend: &B,
     names: &ReplicaList,
-) -> Result<Vec<B::Replica>, DownloadError> {
-    let mut replicas = Vec::with_capacity(names.len());
+) -> Result<ResolvedReplicas<B::Replica>, DownloadError> {
+    let mut replicas = ResolvedReplicas::with_capacity(names.len());
     for name in names.iter() {
         replicas.push(
             backend
@@ -332,7 +335,7 @@ pub(crate) fn resolve_replicas<B: Backend>(
 struct DirectRead<'a, B: Backend> {
     backend: &'a B,
     config: &'a B::Config,
-    replicas: Vec<B::Replica>,
+    replicas: ResolvedReplicas<B::Replica>,
     prepared: &'a B::Request,
 }
 

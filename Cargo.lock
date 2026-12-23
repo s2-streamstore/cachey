@@ -1096,6 +1096,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "testcontainers",
  "thiserror",

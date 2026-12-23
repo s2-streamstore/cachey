@@ -418,17 +418,19 @@ where
 
 fn dispatch_evictions<V: CacheEntry>(
     priority: Priority,
-    evicted: Vec<Evicted<CacheKey, V>>,
+    evicted: impl IntoIterator<Item = Evicted<CacheKey, V>, IntoIter: ExactSizeIterator>,
     disk: Option<&DiskCache>,
 ) {
-    if evicted.is_empty() {
+    let evicted = evicted.into_iter();
+    let count = evicted.len();
+    if count == 0 {
         return;
     }
     counter!(
         "cachey_memory_cache_evictions_total",
         "priority" => priority.as_label(),
     )
-    .increment(evicted.len() as u64);
+    .increment(count as u64);
     let Some(disk) = disk else {
         return;
     };
