@@ -1066,8 +1066,9 @@ dependencies = [
  "base64ct",
  "bytes",
  "bytesize",
+ "cachey-client",
+ "cachey-common",
  "clap",
- "compact_str",
  "crc-turbo",
  "dashmap",
  "eyre",
@@ -1105,6 +1106,51 @@ dependencies = [
  "tracing-subscriber",
  "xxhash-rust",
  "zeroize",
+]
+
+[[package]]
+name = "cachey-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cachey-common",
+ "compact_str",
+ "dashmap",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "metrics",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rand 0.10.5",
+ "rcgen",
+ "rstest",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde_json",
+ "smallvec",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "cachey-common"
+version = "0.1.0"
+dependencies = [
+ "compact_str",
+ "http",
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4123,9 +4169,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"
@@ -4495,6 +4541,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

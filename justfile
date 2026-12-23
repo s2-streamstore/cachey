@@ -4,7 +4,7 @@ default:
 
 # Build the server binary
 build:
-    cargo build --locked --release --bin server
+    cargo build --locked --release -p cachey --bin server
 
 # Run clippy linter
 clippy:
@@ -24,11 +24,11 @@ fmt:
 
 # Run tests with nextest
 test:
-    cargo nextest run --locked --all-features
+    cargo nextest run --locked --workspace --all-features
 
 # Run the server locally
 run:
-    cargo run --locked --release --bin server
+    cargo run --locked --release -p cachey --bin server
 
 # Verify Cargo.lock is up-to-date
 check-locked:

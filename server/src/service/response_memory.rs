@@ -75,11 +75,7 @@ impl ResponseLimits {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
-pub(crate) struct ResponseMemoryUtilization {
-    pub normal: f64,
-    pub high: f64,
-}
+pub(crate) use cachey_common::ResponseMemoryUtilization;
 
 #[derive(Debug)]
 struct WaiterEntry {

@@ -10,7 +10,7 @@ Cachey compares replicas in this order.
 
 1. **Feasibility** depends on whether the predicted request p99 at the requested size fits within both the remaining download time and `replica_timeout`. Replicas without measurements count as feasible.
 2. **Health** favors healthy replicas. Among deprioritized replicas, the lower `error_rate` wins.
-3. **Routing latency** favors the lowest effective latency estimate after a 1.5× locality adjustment for peers after the first replica. When [`ReplicaLimits`](../src/object_store/config.rs) is configured and a replica is at capacity, Cachey adds its estimated queue wait—observed departure-interval wait, or `raw_latency × (waiting + 1) / max(active, 1)` before departures are observed—so microbursts stay local while sustained queues spill to comparable peers without routing to a much slower replica. Ties (including cold starts) favor immediate headroom and shorter queue depth.
+3. **Routing latency** favors the lowest effective latency estimate after a 1.5× locality adjustment for peers after the first replica. When [`ReplicaLimits`](../server/src/object_store/config.rs) is configured and a replica is at capacity, Cachey adds its estimated queue wait—observed departure-interval wait, or `raw_latency × (waiting + 1) / max(active, 1)` before departures are observed—so microbursts stay local while sustained queues spill to comparable peers without routing to a much slower replica. Ties (including cold starts) favor immediate headroom and shorter queue depth.
 4. **Client order** breaks ties.
 
 All supplied replicas remain eligible for fallback.

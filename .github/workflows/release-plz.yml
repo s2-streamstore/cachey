@@ -21,8 +21,8 @@ jobs:
       pull-requests: read
       id-token: write
     outputs:
-      releases_created: ${{ steps.release-plz.outputs.releases_created }}
-      version: ${{ steps.release-plz.outputs.releases_created == 'true' && fromJSON(steps.release-plz.outputs.releases)[0].version || '' }}
+      version: ${{ steps.cachey-release.outputs.version }}
+      tag: ${{ steps.cachey-release.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -40,6 +40,20 @@ jobs:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Crates in this workspace depend on versions published earlier in the same run (or
+          # within the 3-day cooldown window).
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
+
+      - name: Extract cachey release metadata
+        id: cachey-release
+        if: steps.release-plz.outputs.releases_created == 'true'
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          version=$(printf '%s' "$RELEASES" | jq -r '.[] | select(.package_name == "cachey") | .version')
+          tag=$(printf '%s' "$RELEASES" | jq -r '.[] | select(.package_name == "cachey") | .tag')
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
   release-plz-pr:
     name: release PR
@@ -70,7 +84,7 @@ jobs:
   build-images:
     name: Build ${{ matrix.arch }} image
     needs: release-plz-release
-    if: needs.release-plz-release.outputs.releases_created == 'true'
+    if: needs.release-plz-release.outputs.version != ''
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -87,7 +101,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.release-plz-release.outputs.version }}
+          ref: ${{ needs.release-plz-release.outputs.tag }}
           persist-credentials: false
 
       - name: Log in to Container Registry

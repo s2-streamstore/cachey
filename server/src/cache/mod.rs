@@ -356,6 +356,7 @@ pub(crate) fn hash_key(key: &CacheKey) -> (u64, [u64; 2]) {
             hasher.update(&[1u8]);
             hasher.update(&crc.to_le_bytes());
         }
+        Some(_) => unreachable!("unsupported checksum algorithm"),
     }
     let h128 = hasher.digest128();
     let lo = h128 as u64;

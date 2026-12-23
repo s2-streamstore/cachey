@@ -1,18 +1,12 @@
-use std::ops::Deref;
+use std::{io::Write as _, ops::Deref};
 
 use compact_str::CompactString;
-use itertools::Itertools;
+use http::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 pub type PageId = u16;
 
-pub const DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT: u8 = 25;
-
-pub(crate) fn normal_priority_cap(max: u64, reserve_percent: u8) -> u64 {
-    ((u128::from(max) * u128::from(100u8.saturating_sub(reserve_percent))) / 100) as u64
-}
-
-/// Admission priority for a registered backend's downloads and HTTP responses.
+/// Request and admission priority tier shared by Cachey servers and clients.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Priority {
     #[default]
@@ -21,18 +15,20 @@ pub enum Priority {
 }
 
 impl Priority {
-    pub(crate) const COUNT: usize = 2;
+    pub const COUNT: usize = 2;
 
-    pub(crate) const ALL: [Self; Self::COUNT] = [Self::Normal, Self::High];
+    pub const ALL: [Self; Self::COUNT] = [Self::Normal, Self::High];
 
-    pub(crate) const fn index(self) -> usize {
+    #[must_use]
+    pub const fn index(self) -> usize {
         match self {
             Self::Normal => 0,
             Self::High => 1,
         }
     }
 
-    pub(crate) const fn as_label(self) -> &'static str {
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::High => "high",
@@ -130,6 +126,12 @@ impl Deref for ObjectKind {
     }
 }
 
+impl AsRef<str> for ObjectKind {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl TryFrom<ObjectKind> for ReplicaName {
     type Error = &'static str;
 
@@ -180,6 +182,12 @@ impl Deref for ObjectKey {
     }
 }
 
+impl AsRef<str> for ObjectKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Nonempty list of replicas in client preference order. Only the first occurrence
 /// of each name is retained.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,12 +195,16 @@ pub struct ReplicaList(Vec<ReplicaName>);
 
 impl ReplicaList {
     pub fn new(replicas: impl IntoIterator<Item = ReplicaName>) -> Result<Self, &'static str> {
-        let replicas: Vec<_> = replicas.into_iter().collect();
-        match replicas.len() {
-            0 => Err("At least one replica is required"),
-            1 => Ok(Self(replicas)),
-            _ => Ok(Self(replicas.into_iter().unique().collect())),
+        let mut unique = Vec::new();
+        for replica in replicas {
+            if !unique.contains(&replica) {
+                unique.push(replica);
+            }
         }
+        if unique.is_empty() {
+            return Err("At least one replica is required");
+        }
+        Ok(Self(unique))
     }
 }
 
@@ -202,7 +214,7 @@ impl From<ReplicaName> for ReplicaList {
     }
 }
 
-impl std::ops::Deref for ReplicaList {
+impl Deref for ReplicaList {
     type Target = [ReplicaName];
 
     fn deref(&self) -> &Self::Target {
@@ -218,17 +230,30 @@ pub enum Checksum {
 }
 
 impl Checksum {
-    pub(crate) fn crc64nvme(data: &[u8]) -> Self {
-        Self::Crc64Nvme(crc_turbo::checksum(
-            crc_turbo::CrcAlgorithm::Crc64Nvme,
-            data,
-        ))
-    }
-
-    pub(crate) fn compute_matching(self, data: &[u8]) -> Self {
+    /// Formats this checksum as a `C0-Checksum` HTTP header value without an intermediate `String`
+    /// allocation.
+    #[must_use]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "ASCII hex formatting into a 26-byte buffer is infallible"
+    )]
+    pub fn to_header_value(self) -> HeaderValue {
         match self {
-            Self::Crc64Nvme(_) => Self::crc64nvme(data),
+            Self::Crc64Nvme(value) => {
+                // Exact length: "crc64nvme:" (10) + 16 lowercase hex digits = 26 bytes.
+                let mut buf = [0u8; 26];
+                let mut cursor = std::io::Cursor::new(&mut buf[..]);
+                write!(cursor, "crc64nvme:{value:016x}").expect("fits in stack buffer");
+                let len = cursor.position() as usize;
+                HeaderValue::from_bytes(&buf[..len]).expect("valid ASCII C0-Checksum header")
+            }
         }
+    }
+}
+
+impl From<Checksum> for HeaderValue {
+    fn from(checksum: Checksum) -> Self {
+        checksum.to_header_value()
     }
 }
 
@@ -278,7 +303,7 @@ impl std::str::FromStr for Checksum {
 mod tests {
     use proptest::{arbitrary::any, prop_assert_eq, proptest};
 
-    use super::{Checksum, ObjectKey, ObjectKind, ReplicaName};
+    use super::{Checksum, ObjectKey, ObjectKind, ReplicaList, ReplicaName};
 
     proptest! {
         #[test]
@@ -287,6 +312,8 @@ mod tests {
             let encoded = checksum.to_string();
             prop_assert_eq!(encoded.len(), "crc64nvme:".len() + 16);
             prop_assert_eq!(encoded.parse::<Checksum>(), Ok(checksum));
+            let header = checksum.to_header_value();
+            prop_assert_eq!(header.to_str().unwrap(), encoded.as_str());
         }
     }
 
@@ -315,6 +342,18 @@ mod tests {
         }
         let kind = ObjectKind::new("café").unwrap();
         assert!(ReplicaName::try_from(kind).is_err());
+    }
+
+    #[test]
+    fn replica_list_deduplicates_preserving_order() {
+        let list =
+            ReplicaList::new(["b", "a", "b", "c", "a"].map(|name| ReplicaName::new(name).unwrap()))
+                .unwrap();
+        assert_eq!(
+            list.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+        assert!(ReplicaList::new([]).is_err());
     }
 
     #[test]

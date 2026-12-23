@@ -4,7 +4,7 @@ A backend is a storage client configured by the server and registered under a na
 
 ## Registering an additional S3-compatible endpoint
 
-For example, configure a second `aws_sdk_s3::Client` with the endpoint and credentials for Cloudflare R2. Pass that client to Cachey under the name `r2`. The SDK client already implements [`Backend`](../src/object_store/downloader.rs).
+For example, configure a second `aws_sdk_s3::Client` with the endpoint and credentials for Cloudflare R2. Pass that client to Cachey under the name `r2`. The SDK client already implements [`Backend`](../server/src/object_store/downloader.rs).
 
 ```rust
 use cachey::{server, service::RegisteredBackend};
@@ -14,9 +14,9 @@ async fn serve(r2: aws_sdk_s3::Client) -> eyre::Result<()> {
 }
 ```
 
-[`server::run`](../src/server.rs) parses the server's command-line options and registers the default AWS SDK client as `s3`. Pass only additional clients to this entry point.
+[`server::run`](../server/src/server.rs) parses the server's command-line options and registers the default AWS SDK client as `s3`. Pass only additional clients to this entry point.
 
-To customize `s3`, share one `aws_sdk_s3::Client` across registrations, or omit AWS S3 altogether, use [`server::run_with_backends`](../src/server.rs), which serves only the clients you pass without loading AWS defaults:
+To customize `s3`, share one `aws_sdk_s3::Client` across registrations, or omit AWS S3 altogether, use [`server::run_with_backends`](../server/src/server.rs), which serves only the clients you pass without loading AWS defaults:
 
 ```rust
 use cachey::{
