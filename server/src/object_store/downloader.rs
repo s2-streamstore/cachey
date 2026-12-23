@@ -329,6 +329,11 @@ impl<'a, B: Backend + ?Sized> ReadRequest<'a, B> {
     /// Rebind this attempt to an inner [`Backend`], preserving Cachey's deadline, hedge flag,
     /// and latency timeline while substituting the inner backend's replica, config, and prepared
     /// state.
+    ///
+    /// Because the shared timeline records [`Self::received_headers`] once per attempt, the inner
+    /// backend must announce the same payload length that the outer wrapper returns. If a wrapper
+    /// transforms [`ObjectPiece::data`], build a new [`ObjectPiece`] or clear/recompute
+    /// [`ObjectPiece::verified_checksum`].
     #[must_use]
     pub const fn rebind<'b, Inner: Backend + ?Sized>(
         &self,
@@ -404,7 +409,8 @@ pub struct ObjectPiece {
     /// Whole-object checksum already verified over `data` by the backend.
     ///
     /// Set this only when the backend has actually verified `data` against the checksum (not
-    /// merely observed an unverified header). When present with the same algorithm as
+    /// merely observed an unverified header). Wrappers that transform `data` must build a new
+    /// [`ObjectPiece`] or clear/recompute this field. When present with the same algorithm as
     /// `C0-Checksum`, Cachey skips re-hashing `data` while still validating size/range metadata
     /// and rejecting mismatches with [`DownloadError::Conflict`].
     pub verified_checksum: Option<Checksum>,
@@ -1452,11 +1458,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn denied_overload_rescue_does_not_mask_later_deadline_timeout() {
+        let (downloader, script) =
+            scripted_downloader([("local", 1100, 0, false), ("peer", 100, 0, false)]);
+        script.service_errors.lock().extend([(0, 404), (1, 416)]);
+        let downloader = downloader
+            .with_test_limits(DownloadLimits {
+                replica_timeout: Duration::from_millis(1200),
+                download_timeout: Duration::from_millis(1200),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            })
+            .unwrap();
+        // `peer` rescue fires at ~400ms during the 1s overload window (denied for lack of retry
+        // credit); `fallback` is infeasible so no rescue runs for it.
+        seed_latency(&downloader, "local", 10);
+        seed_latency(&downloader, "peer", 500);
+        seed_latency(&downloader, "fallback", 1500);
+        for replica in ["local", "peer", "fallback"] {
+            record_outcome(&downloader, replica, Outcome::Overload);
+        }
+        spend_retry_budget(&downloader);
+
+        let result = fetch_with_config(
+            &downloader,
+            &["local", "peer", "fallback"],
+            &S3RequestConfig::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(DownloadError::Timeout { ref replica, timeout })
+                    if &**replica == "fallback" && timeout == Duration::ZERO
+            ),
+            "{result:?}"
+        );
+        assert_eq!(script.requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn misses_ranges_and_overload_are_recognised_by_status_or_code() {
         let missing = DownloadError::NoSuchKey;
         let unsatisfied = DownloadError::RangeNotSatisfied {
             requested: 0..4,
-            object_size: None,
+            object_size: Some(0),
         };
         let overloaded = DownloadError::Overloaded(String::new());
         let unknown = DownloadError::Unknown(String::new());
@@ -1503,6 +1549,9 @@ mod tests {
                 Some(discriminant(expected)),
                 "{status} {body:?}: {result:?}"
             );
+            if let Some(DownloadError::RangeNotSatisfied { .. }) = error {
+                assert_eq!(error.unwrap().to_string(), expected.to_string());
+            }
             if let Some(DownloadError::Overloaded(message)) = error {
                 assert!(
                     message.starts_with(&format!("HTTP {status}: ")),
@@ -4548,6 +4597,22 @@ mod tests {
         ],
         true
     )]
+    #[case::crc64nvme_takes_priority_over_crc32(
+        vec![
+            (
+                "zone-a",
+                resp_206(
+                    &[
+                        ("x-amz-checksum-crc32", "AV8CAQ=="),
+                        ("x-amz-checksum-crc64nvme", B64_123456789),
+                    ],
+                    "987654321",
+                ),
+            ),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
+        ],
+        true
+    )]
     #[case::body_mismatch_conflicts(
         vec![("zone-a", resp_206(&[], "987654321"))],
         false
@@ -4658,41 +4723,155 @@ mod tests {
         .unwrap()
     }
 
+    #[derive(Debug)]
+    struct RebindInnerBackend {
+        deadline: tokio::time::Instant,
+        seen_hedges: Mutex<Vec<bool>>,
+    }
+
+    impl Backend for RebindInnerBackend {
+        type Config = u16;
+        type Replica = u32;
+        type Request = u8;
+
+        fn resolve_replica(&self, _: &ReplicaName) -> Option<u32> {
+            Some(7)
+        }
+
+        fn prepare_request(
+            &self,
+            request: super::PrepareRequest<'_, Self>,
+        ) -> Result<u8, &'static str> {
+            assert_eq!(
+                (
+                    &**request.object,
+                    request.byterange,
+                    request.object_size,
+                    request.checksum,
+                    request.exact,
+                    *request.config,
+                ),
+                ("chunk", &(1..8), Some(9), Some(CRC_123456789), true, 42)
+            );
+            Ok(9)
+        }
+
+        fn read(
+            &self,
+            request: super::ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<super::ObjectPiece, DownloadError>> {
+            assert_eq!(
+                (
+                    &**request.replica_name,
+                    *request.replica,
+                    &**request.object,
+                    request.range,
+                    request.object_size,
+                    request.checksum,
+                    request.deadline,
+                    *request.config,
+                    *request.prepared,
+                ),
+                (
+                    "zone-a",
+                    7,
+                    "chunk",
+                    &(1..8),
+                    Some(9),
+                    Some(CRC_123456789),
+                    self.deadline,
+                    42,
+                    9,
+                )
+            );
+            request.received_headers(7);
+            self.seen_hedges.lock().push(request.is_hedge);
+            std::future::ready(Ok(super::ObjectPiece::new(
+                0,
+                Bytes::from_static(b"1234567"),
+                9,
+            )))
+        }
+    }
+
+    #[derive(Debug)]
+    struct RebindOuterBackend(RebindInnerBackend);
+
+    impl Backend for RebindOuterBackend {
+        type Config = ();
+        type Replica = ();
+        type Request = ();
+
+        fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        fn prepare_request(
+            &self,
+            request: super::PrepareRequest<'_, Self>,
+        ) -> Result<(), &'static str> {
+            let inner_config = 42u16;
+            self.0
+                .prepare_request(request.rebind(&inner_config))
+                .map(|_| ())
+        }
+
+        async fn read(
+            &self,
+            request: super::ReadRequest<'_, Self>,
+        ) -> Result<super::ObjectPiece, DownloadError> {
+            let (inner_replica, inner_config, inner_prepared) = (7u32, 42u16, 9u8);
+            self.0
+                .read(request.rebind(&inner_replica, &inner_config, &inner_prepared))
+                .await
+        }
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn rebind_preserves_metadata_timeline_and_neutral_health() {
+    async fn rebind_forwards_all_request_fields() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let wrapper = RebindOuterBackend(RebindInnerBackend {
+            deadline,
+            seen_hedges: Mutex::new(Vec::new()),
+        });
+        let object = ObjectKey::new("chunk").unwrap();
+        wrapper
+            .prepare_request(
+                super::PrepareRequest::<RebindOuterBackend>::new(&object, &(1..8), &())
+                    .with_object_size(Some(9))
+                    .with_checksum(Some(CRC_123456789))
+                    .with_exact(true),
+            )
+            .unwrap();
+
+        let replica_name = ReplicaName::new("zone-a").unwrap();
+        let range = 1..8;
+        for is_hedge in [false, true] {
+            let timeline = RequestTimeline::default();
+            let attempt = super::ReadAttempt {
+                index: 0,
+                replica_name: &replica_name,
+                object: &object,
+                range: &range,
+                object_size: Some(9),
+                checksum: Some(CRC_123456789),
+                deadline,
+                is_hedge,
+                timeline: &timeline,
+            };
+            attempt.execute(&wrapper, &(), &[()], &()).await.unwrap();
+            assert_eq!(timeline.announced_body_bytes(), Some(7));
+        }
+        assert_eq!(*wrapper.0.seen_hedges.lock(), vec![false, true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebind_s3_wrapper_trains_body_model_and_keeps_health_neutral() {
         let replicas =
             ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
                 .unwrap();
         let object = ObjectKey::new("chunk").unwrap();
         let config = S3RequestConfig::default();
-
-        let inner_config = S3RequestConfig {
-            max_attempts: Some(2),
-            ..S3RequestConfig::default()
-        };
-        let outer = super::PrepareRequest::<ZeroByteAsMissingS3>::new(&object, &(0..9), &config)
-            .with_object_size(Some(9))
-            .with_checksum(Some(CRC_123456789))
-            .with_exact(true);
-        let rebound: super::PrepareRequest<'_, aws_sdk_s3::Client> = outer.rebind(&inner_config);
-        assert_eq!(
-            (
-                rebound.object,
-                rebound.byterange,
-                rebound.object_size,
-                rebound.checksum,
-                rebound.exact,
-                rebound.config,
-            ),
-            (
-                &object,
-                &(0..9),
-                Some(9),
-                Some(CRC_123456789),
-                true,
-                &inner_config
-            )
-        );
 
         let payload = vec![b'x'; 4096];
         let resp_4k = || resp_206_body(payload.len(), &[], SdkBody::from(payload.clone()));

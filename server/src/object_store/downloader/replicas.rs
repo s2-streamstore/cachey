@@ -147,14 +147,6 @@ struct ReplicaStates {
     largest_object_size: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-enum Exhaustion {
-    #[default]
-    None,
-    Deadline,
-    RetryBudget,
-}
-
 impl ReplicaStates {
     fn new(replica_count: usize) -> Self {
         Self {
@@ -183,7 +175,7 @@ impl ReplicaStates {
         replica.error = Some((self.failure_sequence, error));
     }
 
-    fn into_error(self, replicas: &[ReplicaName], exhaustion: Exhaustion) -> DownloadError {
+    fn into_error(self, replicas: &[ReplicaName], retry_budget_exhausted: bool) -> DownloadError {
         let first_unsettled = self.replicas.iter().position(|replica| !replica.settled());
         let mut last_error = self
             .replicas
@@ -194,24 +186,22 @@ impl ReplicaStates {
         if let Some(DownloadError::RangeNotSatisfied { object_size, .. }) = &mut last_error {
             *object_size = self.largest_object_size;
         }
-        match (last_error, exhaustion, first_unsettled) {
+        match (last_error, first_unsettled) {
             (
                 None | Some(DownloadError::NoSuchKey | DownloadError::RangeNotSatisfied { .. }),
-                Exhaustion::RetryBudget,
                 Some(_),
-            ) => DownloadError::Overloaded(
+            ) if retry_budget_exhausted => DownloadError::Overloaded(
                 "Replica retry budget exhausted during widespread overload".to_owned(),
             ),
             (
-                None | Some(DownloadError::NoSuchKey | DownloadError::RangeNotSatisfied { .. }),
-                Exhaustion::Deadline,
+                Some(DownloadError::NoSuchKey | DownloadError::RangeNotSatisfied { .. }),
                 Some(index),
             ) => DownloadError::Timeout {
                 replica: replicas[index].clone(),
                 timeout: Duration::ZERO,
             },
-            (Some(error), _, _) => error,
-            (None, _, _) => DownloadError::Unknown("No replica could complete the read".to_owned()),
+            (Some(error), _) => error,
+            (None, _) => DownloadError::Unknown("No replica could complete the read".to_owned()),
         }
     }
 }
@@ -424,7 +414,7 @@ struct Followups<'a> {
     retried: bool,
     /// Whether a final per-replica wait cap has already been spent, preventing repeated 1 s waits.
     final_queue_exhausted: bool,
-    exhaustion: Exhaustion,
+    retry_budget_exhausted: bool,
     backup_admission: Option<BackupPermit>,
 }
 
@@ -445,7 +435,7 @@ impl Followups<'_> {
 
     fn into_error(self) -> DownloadError {
         self.states
-            .into_error(self.request.download.replicas, self.exhaustion)
+            .into_error(self.request.download.replicas, self.retry_budget_exhausted)
     }
 
     /// A later copy needs the time its replica would allow before a timeout counts as a
@@ -667,15 +657,16 @@ impl Followups<'_> {
         {
             return None;
         }
+        let is_fallback = matches!(trigger, Trigger::Fallback);
+        if is_fallback {
+            self.retry_budget_exhausted = false;
+        }
         let now = Instant::now();
         let remaining = self
             .request
             .download_deadline
             .saturating_duration_since(now);
         if remaining.is_zero() {
-            if matches!(trigger, Trigger::Fallback) && matches!(self.exhaustion, Exhaustion::None) {
-                self.exhaustion = Exhaustion::Deadline;
-            }
             return None;
         }
         let scheduler = self.request.scheduler;
@@ -714,8 +705,8 @@ impl Followups<'_> {
                             allow_body_retry = false;
                             continue;
                         }
-                        if overloaded {
-                            self.exhaustion = Exhaustion::RetryBudget;
+                        if overloaded && is_fallback {
+                            self.retry_budget_exhausted = true;
                         }
                         return None;
                     };
@@ -841,7 +832,7 @@ impl DownloadScheduler {
             primary_idx: primary,
             retried: false,
             final_queue_exhausted: false,
-            exhaustion: Exhaustion::None,
+            retry_budget_exhausted: false,
             backup_admission,
         };
         followups.started(primary);
@@ -1053,7 +1044,7 @@ mod tests {
         strategy::{Just, Strategy},
     };
 
-    use super::{DownloadError, Exhaustion, ReplicaStates, priority};
+    use super::{DownloadError, ReplicaStates, priority};
     use crate::types::ReplicaName;
 
     #[derive(Debug, Clone)]
@@ -1066,6 +1057,7 @@ mod tests {
         InvalidResponse(u8),
         BodyStreaming(u8),
         Overloaded(u8),
+        ObjectTooLarge(u8),
         Unknown(u8),
     }
 
@@ -1080,6 +1072,7 @@ mod tests {
                 | Self::InvalidResponse(_)
                 | Self::BodyStreaming(_)
                 | Self::Overloaded(_)
+                | Self::ObjectTooLarge(_)
                 | Self::Unknown(_) => 4,
             }
         }
@@ -1087,7 +1080,10 @@ mod tests {
         fn settles_replica(&self) -> bool {
             matches!(
                 self,
-                Self::NoSuchKey | Self::RangeNotSatisfied(_) | Self::InvalidObjectState(_)
+                Self::NoSuchKey
+                    | Self::RangeNotSatisfied(_)
+                    | Self::InvalidObjectState(_)
+                    | Self::ObjectTooLarge(_)
             )
         }
 
@@ -1107,6 +1103,10 @@ mod tests {
                 Self::InvalidResponse(id) => DownloadError::InvalidResponse(format!("r{id}")),
                 Self::BodyStreaming(id) => DownloadError::BodyStreaming(format!("b{id}")),
                 Self::Overloaded(id) => DownloadError::Overloaded(format!("o{id}")),
+                Self::ObjectTooLarge(id) => DownloadError::ObjectTooLarge {
+                    object_size: 2 + u64::from(id),
+                    max_object_size: 1,
+                },
                 Self::Unknown(id) => DownloadError::Unknown(format!("u{id}")),
             }
         }
@@ -1122,6 +1122,7 @@ mod tests {
             (0u8..8).prop_map(ErrorSpec::InvalidResponse),
             (0u8..8).prop_map(ErrorSpec::BodyStreaming),
             (0u8..8).prop_map(ErrorSpec::Overloaded),
+            (0u8..8).prop_map(ErrorSpec::ObjectTooLarge),
             (0u8..8).prop_map(ErrorSpec::Unknown),
         ]
     }
@@ -1175,9 +1176,8 @@ mod tests {
                 states.record(*index, spec.clone().into_error());
             }
 
-            let none = states.clone().into_error(&replicas, Exhaustion::None);
-            let deadline = states.clone().into_error(&replicas, Exhaustion::Deadline);
-            let budget = states.into_error(&replicas, Exhaustion::RetryBudget);
+            let normal = states.clone().into_error(&replicas, false);
+            let budget = states.into_error(&replicas, true);
 
             let effective: [Option<(usize, &ErrorSpec)>; 3] = std::array::from_fn(|replica| {
                 let mut replica_events = events
@@ -1214,34 +1214,33 @@ mod tests {
                 .flatten()
                 .max_by_key(|&(step, spec)| (spec.tier(), step));
 
-            match winner {
-                None => prop_assert!(matches!(none, DownloadError::Unknown(_)), "{none:?}"),
-                Some((_, spec)) => {
-                    prop_assert_eq!(priority(&none), spec.tier());
+            match (winner, first_unsettled) {
+                (None, _) => {
+                    prop_assert!(matches!(normal, DownloadError::Unknown(_)), "{normal:?}");
+                    prop_assert!(matches!(budget, DownloadError::Overloaded(_)), "{budget:?}");
+                }
+                (Some((_, spec)), Some(idx)) if spec.tier() <= 1 => {
+                    prop_assert!(
+                        matches!(
+                            normal,
+                            DownloadError::Timeout { ref replica, timeout }
+                                if replica == &replicas[idx] && timeout.is_zero()
+                        ),
+                        "{normal:?}"
+                    );
+                    prop_assert!(matches!(budget, DownloadError::Overloaded(_)), "{budget:?}");
+                }
+                (Some((_, spec)), _) => {
+                    prop_assert_eq!(priority(&normal), spec.tier());
                     let expected = match spec {
                         ErrorSpec::RangeNotSatisfied(_) => {
                             ErrorSpec::RangeNotSatisfied(largest_range_size).into_error()
                         }
                         other => other.clone().into_error(),
                     };
-                    prop_assert_eq!(none.to_string(), expected.to_string());
+                    prop_assert_eq!(normal.to_string(), expected.to_string());
+                    prop_assert_eq!(budget.to_string(), normal.to_string());
                 }
-            }
-
-            let partial_conclusive = winner.is_none_or(|(_, spec)| spec.tier() <= 1);
-            if partial_conclusive && let Some(idx) = first_unsettled {
-                prop_assert!(
-                    matches!(
-                        deadline,
-                        DownloadError::Timeout { ref replica, timeout }
-                            if replica == &replicas[idx] && timeout.is_zero()
-                    ),
-                    "{deadline:?}"
-                );
-                prop_assert!(matches!(budget, DownloadError::Overloaded(_)), "{budget:?}");
-            } else {
-                prop_assert_eq!(deadline.to_string(), none.to_string());
-                prop_assert_eq!(budget.to_string(), none.to_string());
             }
         }
     }
