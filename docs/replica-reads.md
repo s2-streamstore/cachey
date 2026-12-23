@@ -147,7 +147,9 @@ The `cachey_replica_*` series identify each replica by its `backend` and `replic
 | `cachey_replica_latency_predictions_exceeded_total` | Observations exceeding the predicted median (`quantile="0.5"`) or p99 (`quantile="0.99"`) |
 | `cachey_replica_error_ratio` / `cachey_replica_consecutive_failures` | Backend health outcomes |
 | `cachey_replica_deprioritized` | Whether the replica is currently deprioritized |
-| `cachey_replica_inflight_requests` / `cachey_replica_inflight_bytes` / `cachey_replica_admission_waiting` | Per-replica admission reservations and waiter count (emitted only when `ReplicaLimits` is enabled) |
+| `cachey_replica_inflight_requests` / `cachey_replica_inflight_requests_limit` | Active copies reserved against per-replica admission (per `backend`, `replica`, emitted when `ReplicaLimits` is enabled) and configured per-replica copy cap (per `backend`, emitted only when `max_inflight_requests` is set) |
+| `cachey_replica_inflight_bytes` / `cachey_replica_inflight_limit_bytes` | Bytes (body plus overhead) reserved against per-replica admission (per `backend`, `replica`) and configured per-replica byte cap (per `backend`), emitted only when `max_inflight_bytes` is set |
+| `cachey_replica_admission_waiting` | Copies currently queued waiting for per-replica admission (emitted only when `ReplicaLimits` is enabled) |
 | `cachey_replica_hedge_delay_seconds` | Early hedge delay by `phase` (`first_byte` or `body`) and `bytes` |
 | `cachey_hedges_total` | Started early hedges of successful downloads by `phase`, `target` (`primary` or `peer`), and `outcome` (`won` or `lost`) |
 | `cachey_download_latency_seconds` | Successful download latency, including admission, retries, and fallback |

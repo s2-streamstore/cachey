@@ -575,7 +575,6 @@ impl CacheyService {
                 "minimum usable cache TTL is not greater than download timeout; slow fetches may finish already expired"
             );
         }
-        crate::metrics::ensure_installed();
         Ok(Self {
             cache,
             backends: Arc::new(backends),
@@ -604,6 +603,9 @@ impl CacheyService {
             client.scheduler.observe_replica_metrics(|replica, stats| {
                 client.metrics.set_replica_stats(replica, stats);
             });
+            if let Some(limits) = client.scheduler.replica_limits() {
+                client.metrics.set_replica_admission_limits(limits);
+            }
             client
                 .scheduler
                 .observe_replica_admission_metrics(|replica, admission| {
@@ -638,9 +640,10 @@ impl CacheyService {
     /// Refreshes scrape-time gauges and renders the Prometheus text served at `/metrics` from
     /// Cachey's installed `metrics` exporter.
     ///
-    /// Returns empty bytes if the application installed its own `metrics` recorder instead of
-    /// [`crate::metrics::builder`]; in that setup, call [`Self::observe_metrics`] before rendering
-    /// from your own exporter.
+    /// Returns empty bytes unless Cachey's exporter was installed via [`crate::metrics::builder`]
+    /// or [`crate::server::run`] / [`crate::server::run_with_backends`]. Embedders using their own
+    /// `metrics` recorder should call [`Self::observe_metrics`] before rendering from their own
+    /// exporter.
     #[must_use]
     pub fn metrics_text(&self) -> Bytes {
         self.observe_metrics();
@@ -1384,6 +1387,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_address_space_records_all_pages() {
+        crate::metrics::ensure_installed();
         let service = service("http://unused.invalid", ByteSize::mib(16));
 
         drop(service.get(
@@ -1616,6 +1620,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_reads_with_different_replica_orders_share_one_download() {
+        crate::metrics::ensure_installed();
         let kind = ObjectKind::new("coalesced-reads").unwrap();
         let object = ObjectKey::new("object").unwrap();
         let replica = ReplicaName::new("bucket").unwrap();
@@ -1885,6 +1890,7 @@ mod tests {
     async fn s3_applies_retry_overrides_and_validates_headers_on_hits() {
         use axum::response::IntoResponse as _;
 
+        crate::metrics::ensure_installed();
         let reads = Arc::new(AtomicUsize::new(0));
         let attempts = reads.clone();
         let app = Router::new().route(
@@ -1960,6 +1966,7 @@ mod tests {
     async fn named_s3_clients_use_distinct_endpoints_and_share_cache_fills() {
         use http_body_util::BodyExt as _;
 
+        crate::metrics::ensure_installed();
         let replica = ReplicaName::new("bucket").unwrap();
         let key = ObjectKey::new("object").unwrap();
         let data = Bytes::from_static(b"abcdefg");
@@ -2019,6 +2026,7 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_facade_exports_cachey_and_custom_metrics_together() -> eyre::Result<()> {
+        crate::metrics::ensure_installed();
         let fetch = RegisteredBackend::new("fetch", TestBackend::default());
         let service = service_with_backends(ByteSize::mib(16), vec![fetch])?;
         metrics::fetch_request_bytes(&ObjectKind::new("test").unwrap(), 42);
@@ -2036,6 +2044,7 @@ mod tests {
     async fn default_backend_shares_replica_metrics_across_kinds_and_supports_isolated_observe() {
         use http_body_util::BodyExt as _;
 
+        crate::metrics::ensure_installed();
         let backend = RegisteredBackend::new("s3", TestBackend::default());
         let service = service_with_backends(ByteSize::mib(16), vec![backend]).unwrap();
         let router = service.clone().into_router();
@@ -2552,6 +2561,7 @@ mod tests {
     async fn per_backend_timeouts_deprioritize_cold_replica_without_affecting_default_backend() {
         use std::collections::HashMap;
 
+        crate::metrics::ensure_installed();
         for observe_deadline in [false, true] {
             let native_calls = Arc::new(parking_lot::Mutex::new(HashMap::new()));
             let native = RegisteredBackend::new(
@@ -3036,6 +3046,7 @@ mod tests {
     async fn service_wires_priority_cache_tiers_metrics_and_ephemeral_disk() {
         use crate::cache::{DiskCacheConfig, DiskCapacity};
 
+        crate::metrics::ensure_installed();
         let disk_dir = tempfile::tempdir().unwrap();
         let make_service = |backends| {
             CacheyService::new(
@@ -3337,6 +3348,7 @@ mod tests {
 
     #[tokio::test]
     async fn checksum_http_validation_cache_isolation_and_enforcement() {
+        crate::metrics::ensure_installed();
         let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let data = Bytes::from_static(b"123456789");
         let good_crc = crate::types::crc64nvme(&data);
@@ -3796,22 +3808,38 @@ mod tests {
         assert_eq!(*backend.seen_prepared.lock(), vec![direct_req]);
     }
 
+    fn delayed_backend(
+        delays: &[(&'static str, u64)],
+    ) -> (
+        DelayedServiceBackend,
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, usize>>>,
+    ) {
+        let calls = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+        let backend = DelayedServiceBackend {
+            delays: delays
+                .iter()
+                .map(|&(k, ms)| (k, Some(Duration::from_millis(ms))))
+                .collect(),
+            calls: Arc::clone(&calls),
+            observe_deadline: false,
+        };
+        (backend, calls)
+    }
+
+    fn observe_isolated_metrics(service: &CacheyService) -> String {
+        let recorder = crate::metrics::builder().build_recorder().unwrap();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || {
+            crate::metrics::describe();
+            service.observe_metrics();
+        });
+        handle.render()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn service_wires_registered_backend_replica_limits() {
-        let mk_backend = |delays: &[(&'static str, u64)]| {
-            let calls = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
-            let backend = DelayedServiceBackend {
-                delays: delays
-                    .iter()
-                    .map(|&(k, ms)| (k, Some(Duration::from_millis(ms))))
-                    .collect(),
-                calls: Arc::clone(&calls),
-                observe_deadline: false,
-            };
-            (backend, calls)
-        };
-        let (capped, capped_calls) = mk_backend(&[("z0", 20), ("z1", 20)]);
-        let (uncapped, uncapped_calls) = mk_backend(&[("z0", 20)]);
+        let (capped, capped_calls) = delayed_backend(&[("z0", 20), ("z1", 20)]);
+        let (uncapped, uncapped_calls) = delayed_backend(&[("z0", 20)]);
         let service = service_with_backends(
             ByteSize::mib(16),
             vec![
@@ -3854,17 +3882,111 @@ mod tests {
         );
         assert!(u1.is_ok() && u2.is_ok() && start.elapsed() == Duration::from_millis(20));
         assert_eq!(uncapped_calls.lock().get("z0").copied(), Some(2));
+    }
 
-        let metrics = String::from_utf8(service.metrics_text().to_vec()).unwrap();
+    #[tokio::test(start_paused = true)]
+    async fn replica_admission_metrics_export_limits_and_omit_unconfigured_bytes() {
+        let (req_only, _) = delayed_backend(&[("z0", 0)]);
+        let (bytes_only, _) = delayed_backend(&[("z0", 20)]);
+        let (both, _) = delayed_backend(&[("z0", 0)]);
+        let (uncapped, _) = delayed_backend(&[("z0", 0)]);
+        let service = service_with_backends(
+            ByteSize::mib(16),
+            vec![
+                RegisteredBackend::new("req_only", req_only)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits {
+                        max_inflight_requests: Some(1),
+                        ..ReplicaLimits::default()
+                    }),
+                RegisteredBackend::new("bytes_only", bytes_only)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits {
+                        max_inflight_bytes: Some(64 * 1024),
+                        per_request_overhead_bytes: 1024,
+                        ..ReplicaLimits::default()
+                    }),
+                RegisteredBackend::new("both", both)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits {
+                        max_inflight_requests: Some(8),
+                        max_inflight_bytes: Some(128 * 1024),
+                        per_request_overhead_bytes: 2048,
+                    }),
+                RegisteredBackend::new("uncapped", uncapped)
+                    .with_hedge_budget_percent(0)
+                    .with_replica_limits(ReplicaLimits::default()),
+            ],
+        )
+        .unwrap();
+
+        let before = observe_isolated_metrics(&service);
+        for present in [
+            r#"cachey_replica_inflight_requests_limit{backend="req_only"} 1"#,
+            r#"cachey_replica_inflight_limit_bytes{backend="bytes_only"} 65536"#,
+            r#"cachey_replica_inflight_requests_limit{backend="both"} 8"#,
+            r#"cachey_replica_inflight_limit_bytes{backend="both"} 131072"#,
+        ] {
+            assert!(before.contains(present), "missing {present} in:\n{before}");
+        }
+        for absent in [
+            r#"cachey_replica_inflight_limit_bytes{backend="req_only"}"#,
+            r#"cachey_replica_inflight_requests_limit{backend="bytes_only"}"#,
+            r#"backend="uncapped""#,
+        ] {
+            assert!(
+                !before.contains(absent),
+                "unexpected {absent} in:\n{before}"
+            );
+        }
+
+        let fetch = |backend, key| {
+            service
+                .clone()
+                .get(
+                    exact_fetch_request(Some(backend), "k", key, &["z0"]),
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+        };
+
+        assert!(fetch("req_only", "r1").await.is_ok());
+        let (b1, mid_flight) = tokio::join!(fetch("bytes_only", "b1"), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            observe_isolated_metrics(&service)
+        });
+        assert!(b1.is_ok());
         assert!(
-            metrics
-                .contains(r#"cachey_replica_inflight_requests{backend="capped",replica="z0"} 0"#)
+            mid_flight.contains(
+                r#"cachey_replica_inflight_requests{backend="bytes_only",replica="z0"} 1"#
+            ) && mid_flight.contains(
+                r#"cachey_replica_inflight_bytes{backend="bytes_only",replica="z0"} 1028"#
+            ),
+            "{mid_flight}"
         );
-        assert!(
-            metrics
-                .contains(r#"cachey_replica_admission_waiting{backend="capped",replica="z0"} 0"#)
-        );
-        assert!(!metrics.contains(r#"cachey_replica_inflight_requests{backend="uncapped""#));
+        assert!(fetch("both", "m1").await.is_ok());
+        assert!(fetch("uncapped", "u1").await.is_ok());
+
+        let after = observe_isolated_metrics(&service);
+        for present in [
+            "# HELP cachey_replica_inflight_requests_limit ",
+            "# HELP cachey_replica_inflight_limit_bytes ",
+            r#"cachey_replica_inflight_requests{backend="req_only",replica="z0"} 0"#,
+            r#"cachey_replica_admission_waiting{backend="req_only",replica="z0"} 0"#,
+            r#"cachey_replica_inflight_requests{backend="bytes_only",replica="z0"} 0"#,
+            r#"cachey_replica_inflight_bytes{backend="bytes_only",replica="z0"} 0"#,
+            r#"cachey_replica_inflight_requests{backend="both",replica="z0"} 0"#,
+            r#"cachey_replica_inflight_bytes{backend="both",replica="z0"} 0"#,
+        ] {
+            assert!(after.contains(present), "missing {present} in:\n{after}");
+        }
+        for absent in [
+            r#"cachey_replica_inflight_bytes{backend="req_only""#,
+            r#"cachey_replica_inflight_requests{backend="uncapped""#,
+            r#"cachey_replica_inflight_bytes{backend="uncapped""#,
+        ] {
+            assert!(!after.contains(absent), "unexpected {absent} in:\n{after}");
+        }
     }
 
     #[tokio::test]

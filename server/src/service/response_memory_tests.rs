@@ -367,6 +367,7 @@ async fn fetch_stats_json(addr: SocketAddr) -> serde_json::Value {
 
 #[tokio::test]
 async fn http2_slow_pipelined_clients_bound_response_memory_and_return_503() {
+    crate::metrics::ensure_installed();
     let seg_size = 8 * 1024 * 1024usize;
     let objects: Vec<(String, Bytes)> = (0u8..4)
         .map(|idx| (format!("seg-{idx}"), Bytes::from(vec![idx + 1; seg_size])))
@@ -1047,6 +1048,7 @@ async fn http2_stalled_small_cross_page_reads_bound_prefetched_backing_pages() {
 
 #[tokio::test]
 async fn http2_coalesced_misses_share_single_exact_lease_without_holding_response_budget() {
+    crate::metrics::ensure_installed();
     let blocker_data = Bytes::from(vec![0x11; PAGE_SIZE as usize]);
     let shared_page = Bytes::from(vec![0x33; PAGE_SIZE as usize]);
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1606,6 +1608,7 @@ async fn http2_evicted_while_waiting_refetches_and_releases_response_memory() {
 
 #[tokio::test]
 async fn http2_queued_waiters_wake_when_sibling_attaches_shared_lease() {
+    crate::metrics::ensure_installed();
     let full_page = Bytes::from(vec![0x6e; PAGE_SIZE as usize]);
     let (service, addr, server_handle, _) = spawn_http2_map_service(
         [
@@ -1767,6 +1770,7 @@ async fn http2_evicted_queued_waiters_wake_when_sibling_refetches_and_attaches_l
 #[tokio::test]
 async fn http2_high_priority_backend_isolated_from_normal_saturation_and_reports_stats_and_metrics()
 {
+    crate::metrics::ensure_installed();
     let page_len = PAGE_SIZE as usize;
     let page = |byte: u8| Bytes::from(vec![byte; page_len]);
     let (s3, s3_calls) = MapBackend::new((0u8..4).map(|i| (format!("bulk-{i}"), page(i + 1))));

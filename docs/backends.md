@@ -123,7 +123,7 @@ Replica metrics include both `backend` and `replica` labels, so clients with ide
 
 Cachey records all server, replica, cache, and process metrics through the process-wide `metrics` (`0.24`) facade and exports them on `/metrics` via a single Prometheus exporter (multiple `CacheyService` instances in the same process share exported series). Custom backends can record metrics directly with `metrics::counter!`, `metrics::gauge!`, and `metrics::histogram!`, and they appear alongside Cachey's metrics automatically.
 
-If a backend needs custom histogram buckets (or binds metric handles when constructed), configure and install Cachey's exporter via `cachey::metrics::builder()` before constructing clients or calling `server::run` / `server::run_with_backends`:
+`server::run` and `server::run_with_backends` lazily install the default Prometheus recorder if none is pre-installed. If a backend needs custom histogram buckets (or binds metric handles when constructed), configure and install Cachey's exporter via `cachey::metrics::builder()` before constructing clients or calling `server::run` / `server::run_with_backends`:
 
 ```rust
 use cachey::{server, service::RegisteredBackend};
@@ -137,4 +137,6 @@ async fn serve(r2: aws_sdk_s3::Client) -> eyre::Result<()> {
 }
 ```
 
-For a custom metrics handler, call `CacheyService::metrics_text()` to refresh scrape-time gauges and get the same Prometheus text as `/metrics`. If your application installs its own `metrics` recorder instead of `cachey::metrics::builder()`, call `cachey::metrics::describe()` once after installing it and call `CacheyService::observe_metrics()` before each scrape.
+Use `.with_histograms(...)` to register any iterator of `(metric_name, buckets)` pairs (such as `HISTOGRAMS.iter().copied()` or mapped backend histogram specs) in bulk.
+
+Callers constructing `CacheyService::new` directly (without `server::run` / `server::run_with_backends`) do not get an implicit global recorder; either call `cachey::metrics::builder().install()?` at startup so `/metrics` and `CacheyService::metrics_text()` render metrics, or install your own `metrics` recorder, apply `cachey::metrics::HISTOGRAMS`, call `cachey::metrics::describe()` once after installing it, and call `CacheyService::observe_metrics()` before each scrape.

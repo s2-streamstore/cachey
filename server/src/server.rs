@@ -322,6 +322,7 @@ async fn run_with_args(
 
     let server_handle = axum_server::Handle::new();
     let service = CacheyService::new(service_config, server_handle.clone())?;
+    crate::metrics::ensure_installed();
     let app = service.into_router();
 
     tokio::spawn(shutdown_signal(server_handle.clone()));

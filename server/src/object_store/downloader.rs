@@ -863,6 +863,12 @@ impl DownloadScheduler {
         self.stats.export_replica_metrics(f);
     }
 
+    pub(crate) fn replica_limits(&self) -> Option<ReplicaLimits> {
+        self.replica_admission
+            .as_ref()
+            .map(|admission| admission.limits())
+    }
+
     pub(crate) fn observe_replica_admission_metrics(
         &self,
         f: impl FnMut(&ReplicaName, ReplicaAdmissionMetrics),

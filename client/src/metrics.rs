@@ -12,12 +12,27 @@ use std::{borrow::Cow, time::Duration};
 
 use cachey_common::Priority;
 
+/// 1, 2.5, and 5 per decade, from sub-millisecond RAM hits to multi-second origin fills.
+const LATENCY_BUCKETS: [f64; 15] = [
+    0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+    10.0,
+];
+
+/// Recommended Prometheus histogram bucket boundaries for all histograms recorded by
+/// `cachey-client`, as `(metric_name, buckets)` pairs.
+pub const HISTOGRAMS: &[(&str, &[f64])] = &[(
+    "cachey_client_fetch_success_latency_seconds",
+    &LATENCY_BUCKETS,
+)];
+
 /// Registers descriptions and units for all `cachey-client` metrics with the installed `metrics`
 /// recorder.
 ///
-/// No-op when the `metrics` feature is disabled. Install the global `metrics` recorder before
-/// calling `describe()`, [`crate::CacheyClient::new`], or [`crate::Profile::new`], because client
-/// and profile metric handles bind when constructed.
+/// No-op when the `metrics` feature is disabled. [`crate::CacheyClient::new`] and
+/// [`crate::Profile::new`] call `describe()` automatically, so manual calls are only needed if you
+/// want descriptions registered before constructing any client or profile. Install the global
+/// `metrics` recorder before constructing [`crate::CacheyClient`] or [`crate::Profile`], because
+/// metric handles bind on construction.
 pub fn describe() {
     #[cfg(feature = "metrics")]
     {
@@ -73,6 +88,7 @@ pub(crate) struct ProfileMetrics {
 
 impl ProfileMetrics {
     pub(crate) fn new(kind: Cow<'static, str>) -> Self {
+        describe();
         Self {
             #[cfg(feature = "metrics")]
             success_latency: metrics::histogram!(
@@ -168,5 +184,24 @@ impl PoolMetrics {
     pub(crate) fn dec_ready_connections(&self) {
         #[cfg(feature = "metrics")]
         self.ready_connections.decrement(1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HISTOGRAMS;
+
+    #[test]
+    fn histograms_table_has_valid_strictly_increasing_sub_ms_buckets() {
+        assert_eq!(HISTOGRAMS.len(), 1);
+        let (name, buckets) = HISTOGRAMS[0];
+        assert_eq!(name, "cachey_client_fetch_success_latency_seconds");
+        assert!(buckets.first().is_some_and(|&first| first < 0.001));
+        let mut prev = f64::NEG_INFINITY;
+        for &bound in buckets {
+            assert!(bound.is_finite());
+            assert!(bound > prev);
+            prev = bound;
+        }
     }
 }

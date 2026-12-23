@@ -534,12 +534,12 @@ impl DownloadAdmission {
         }
     }
 
-    fn admission_metrics(&self, priority: Priority) -> ReplicaAdmissionMetrics {
+    fn admission_metrics(&self, priority: Priority, track_bytes: bool) -> ReplicaAdmissionMetrics {
         let state = self.state.lock();
         let idx = priority.index();
         ReplicaAdmissionMetrics {
             inflight_requests: state.reserved_requests[idx],
-            inflight_bytes: state.reserved_bytes[idx],
+            inflight_bytes: track_bytes.then_some(state.reserved_bytes[idx]),
             waiting: state.queues[idx].waiting(),
         }
     }
@@ -654,7 +654,7 @@ impl Default for ReplicaHeadroom {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReplicaAdmissionMetrics {
     pub inflight_requests: u32,
-    pub inflight_bytes: u64,
+    pub inflight_bytes: Option<u64>,
     pub waiting: u32,
 }
 
@@ -735,9 +735,17 @@ impl ReplicaAdmission {
             })
     }
 
+    pub(super) const fn limits(&self) -> ReplicaLimits {
+        self.limits
+    }
+
     pub(super) fn observe_metrics(&self, mut f: impl FnMut(&ReplicaName, ReplicaAdmissionMetrics)) {
+        let track_bytes = self.limits.max_inflight_bytes.is_some();
         for entry in &self.by_replica {
-            f(entry.key(), entry.value().admission_metrics(Priority::High));
+            f(
+                entry.key(),
+                entry.value().admission_metrics(Priority::High, track_bytes),
+            );
         }
     }
 
