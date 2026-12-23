@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/s2-streamstore/cachey/compare/0.20.1...0.21.0) - 2026-12-23
+
+### Added
+
+- *(object_store)* [**breaking**] add MapError and verified checksums, stop 416 masking peer failures ([#282](https://github.com/s2-streamstore/cachey/pull/282))
+
+### Other
+
+- centralize dependencies in workspace.dependencies ([#281](https://github.com/s2-streamstore/cachey/pull/281))
+- [**breaking**] replace compact_str with smol_str and inline small hot-path collections ([#279](https://github.com/s2-streamstore/cachey/pull/279))
+
 ## [0.20.1](https://github.com/s2-streamstore/cachey/compare/0.20.0...0.20.1) - 2026-12-23
 
 ### Added
