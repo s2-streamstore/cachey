@@ -75,12 +75,15 @@ fn validate_endpoint(raw: &str) -> Result<(), &'static str> {
 pub struct Endpoint(SmolStr);
 
 impl Endpoint {
-    pub fn new(raw: impl AsRef<str>) -> Result<Self, InvalidEndpoint> {
-        let raw = raw.as_ref();
-        if let Err(reason) = validate_endpoint(raw) {
-            return Err(InvalidEndpoint::new(SmolStr::new(raw), reason));
+    fn from_raw(raw: SmolStr) -> Result<Self, InvalidEndpoint> {
+        if let Err(reason) = validate_endpoint(&raw) {
+            return Err(InvalidEndpoint::new(raw, reason));
         }
-        Ok(Self(SmolStr::new(raw)))
+        Ok(Self(raw))
+    }
+
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, InvalidEndpoint> {
+        Self::from_raw(SmolStr::new(raw.as_ref()))
     }
 
     #[must_use]
@@ -105,11 +108,7 @@ impl TryFrom<SocketAddr> for Endpoint {
 
         let mut raw = SmolStrBuilder::new();
         let _ = write!(&mut raw, "{addr}");
-        let raw = raw.finish();
-        if let Err(reason) = validate_endpoint(&raw) {
-            return Err(InvalidEndpoint::new(raw, reason));
-        }
-        Ok(Self(raw))
+        Self::from_raw(raw.finish())
     }
 }
 

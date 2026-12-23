@@ -1597,6 +1597,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn build_object_and_path_handles_multi_fragment_display_across_inline_boundary() {
+        struct MultiFragmentKey<'a>(&'a [&'a str]);
+
+        impl std::fmt::Display for MultiFragmentKey<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                for fragment in self.0 {
+                    f.write_str(fragment)?;
+                }
+                Ok(())
+            }
+        }
+
+        let inline_key = MultiFragmentKey(&["tenant/", "01234567/", "0123456"]);
+        assert_eq!(inline_key.to_string().len(), 23);
+        let (object, path) = build_object_and_path("chunks", &inline_key).unwrap();
+        assert_eq!(object.as_str(), "tenant/01234567/0123456");
+        assert_eq!(path.as_str(), "/fetch/chunks/tenant/01234567/0123456");
+
+        let spilled_key = MultiFragmentKey(&["tenant/", "01234567/", "01234567"]);
+        assert_eq!(spilled_key.to_string().len(), 24);
+        let (object, path) = build_object_and_path("chunks", &spilled_key).unwrap();
+        assert_eq!(object.as_str(), "tenant/01234567/01234567");
+        assert_eq!(path.as_str(), "/fetch/chunks/tenant/01234567/01234567");
+    }
+
     proptest! {
         #[test]
         fn select_endpoint_matches_sorted_reference_across_tiers_priorities_and_exclusions(

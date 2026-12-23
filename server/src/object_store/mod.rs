@@ -25,7 +25,7 @@ pub use downloader::{
 };
 pub(crate) use downloader::{
     DownloadRequest, DownloadResources, DownloadScheduler, PreparedRead, ReadAttempt,
-    ResolvedReplicas, resolve_replicas,
+    resolve_replicas,
 };
 pub use stats::{
     LatencyEstimate, Predictions, QUANTILES, REPORTED_SIZES, ReplicaMetrics, SizeLatency,

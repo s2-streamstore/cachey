@@ -21,7 +21,7 @@ mod singleflight;
 mod ttl;
 
 use disk::{DiskCache, DiskMetricsObserver, DiskReadOutcome, DiskReclaimReason, DiskWriteOutcome};
-use memory::{Evicted, InsertMeta, MemoryCache};
+use memory::{EvictedBatch, InsertMeta, MemoryCache};
 use singleflight::{FillOrigin, Filled, Singleflight};
 pub(crate) use singleflight::{LookupOutcome, SingleflightError};
 use ttl::{AbortOnPanic, CacheClock, Ttl, TtlPolicy};
@@ -418,19 +418,17 @@ where
 
 fn dispatch_evictions<V: CacheEntry>(
     priority: Priority,
-    evicted: impl IntoIterator<Item = Evicted<CacheKey, V>, IntoIter: ExactSizeIterator>,
+    evicted: EvictedBatch<CacheKey, V>,
     disk: Option<&DiskCache>,
 ) {
-    let evicted = evicted.into_iter();
-    let count = evicted.len();
-    if count == 0 {
+    if evicted.is_empty() {
         return;
     }
     counter!(
         "cachey_memory_cache_evictions_total",
         "priority" => priority.as_label(),
     )
-    .increment(count as u64);
+    .increment(evicted.len() as u64);
     let Some(disk) = disk else {
         return;
     };
@@ -763,7 +761,7 @@ where
         for priority in Priority::ALL {
             if let Some(partition) = self.partition_opt(priority) {
                 let evicted = partition.memory.evict_all();
-                dispatch_evictions(priority, evicted, partition.disk.as_deref());
+                dispatch_evictions(priority, evicted.into(), partition.disk.as_deref());
             }
         }
     }
