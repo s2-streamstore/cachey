@@ -10,48 +10,48 @@ description = "Read-through cache for object storage"
 exclude = ["tests/client_integration_test.rs"]
 
 [dependencies]
-aegis.workspace = true
-aligned-vec.workspace = true
-async-stream.workspace = true
-aws-config.workspace = true
+aegis = { workspace = true }
+aligned-vec = { workspace = true }
+async-stream = { workspace = true }
+aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-smithy-runtime-api.workspace = true
+aws-smithy-runtime-api = { workspace = true }
 axum = { workspace = true, features = ["macros"] }
 axum-server = { workspace = true, features = ["tls-rustls"] }
-base64ct.workspace = true
-bytes.workspace = true
-bytesize.workspace = true
-cachey-common.workspace = true
+base64ct = { workspace = true }
+bytes = { workspace = true }
+bytesize = { workspace = true }
+cachey-common = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 crc-turbo = { workspace = true, features = ["std"] }
-dashmap.workspace = true
-eyre.workspace = true
-futures.workspace = true
-getrandom.workspace = true
-http.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
-http-content-range.workspace = true
-http-range-header.workspace = true
-httpdate.workspace = true
+dashmap = { workspace = true }
+eyre = { workspace = true }
+futures = { workspace = true }
+getrandom = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+http-content-range = { workspace = true }
+http-range-header = { workspace = true }
+httpdate = { workspace = true }
 jemalloc_pprof = { workspace = true, optional = true, features = ["flamegraph"] }
-metrics.workspace = true
-metrics-exporter-prometheus.workspace = true
-metrics-process.workspace = true
-parking_lot.workspace = true
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+metrics-process = { workspace = true }
+parking_lot = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 rustix = { workspace = true, features = ["fs", "std"] }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
-smallvec.workspace = true
-tempfile.workspace = true
-thiserror.workspace = true
+smallvec = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
 tikv-jemallocator = { workspace = true, optional = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
-tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
-zeroize.workspace = true
+zeroize = { workspace = true }
 
 [features]
 jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ctl"]
@@ -59,14 +59,14 @@ jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ct
 [dev-dependencies]
 aws-smithy-types = { workspace = true, features = ["test-util"] }
 cachey-client = { path = "../client", features = ["metrics"] }
-hyper.workspace = true
+hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["client", "client-legacy", "http2", "tokio"] }
-itertools.workspace = true
-proptest.workspace = true
+itertools = { workspace = true }
+proptest = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-rstest.workspace = true
+rstest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true }
 testcontainers = { workspace = true, features = ["aws-lc-rs", "http_wait"] }
 
 [lints]

@@ -8,14 +8,14 @@ repository.workspace = true
 description = "Wire protocol types, headers, and constants for Cachey"
 
 [dependencies]
-http.workspace = true
+http = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-smallvec.workspace = true
+smallvec = { workspace = true }
 smol_str = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-proptest.workspace = true
-serde_json.workspace = true
+proptest = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
