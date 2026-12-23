@@ -302,10 +302,18 @@ impl Response {
 impl Backend for SimulatedBackend {
     type Config = Delivery;
     type Replica = usize;
+    type Request = ();
 
     fn resolve_replica(&self, name: &ReplicaName) -> Option<usize> {
         let index = name.strip_prefix("replica-")?.parse().ok()?;
         (index < self.scenario.replicas.len()).then_some(index)
+    }
+
+    fn prepare_request(
+        &self,
+        _: crate::object_store::PrepareRequest<'_, Self>,
+    ) -> Result<(), &'static str> {
+        Ok(())
     }
 
     async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {

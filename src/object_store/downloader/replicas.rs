@@ -22,19 +22,52 @@ use super::{
 };
 #[cfg(test)]
 use crate::object_store::simulation::{self, AttemptKind};
-use crate::object_store::{
-    admission::DownloadPermit,
-    budget::{HedgePermit, RetryPermit},
-    stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
+use crate::{
+    object_store::{
+        admission::{AcquireError, CopyPermit, TryAcquireCopy, try_acquire_copy},
+        budget::{HedgePermit, RetryPermit},
+        stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
+    },
+    types::{ReplicaList, ReplicaName},
 };
 
 const MAX_CONCURRENT_COPIES: usize = 3;
+
+enum VisitedReplicas {
+    Mask(u64),
+    Bits(Vec<bool>),
+}
+
+impl VisitedReplicas {
+    fn new(len: usize) -> Self {
+        if len <= u64::BITS as usize {
+            Self::Mask(0)
+        } else {
+            Self::Bits(vec![false; len])
+        }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        match self {
+            Self::Mask(mask) => (*mask & (1u64 << index)) != 0,
+            Self::Bits(bits) => bits[index],
+        }
+    }
+
+    fn insert(&mut self, index: usize) {
+        match self {
+            Self::Mask(mask) => *mask |= 1u64 << index,
+            Self::Bits(bits) => bits[index] = true,
+        }
+    }
+}
 
 struct Completion {
     index: usize,
     is_primary: bool,
     is_hedge: bool,
-    result: Result<ObjectPiece, DownloadError>,
+    final_wait: bool,
+    result: Result<ObjectPiece, AcquireError>,
 }
 
 async fn next_completion<F: Future<Output = Completion>>(
@@ -71,9 +104,29 @@ fn priority(error: &DownloadError) -> u8 {
     }
 }
 
+/// Whether a copy gave up in the local per-replica queue before contacting the backend.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LocalQueue {
+    #[default]
+    NotTimedOut,
+    /// Timed out once in the local queue; eligible for one requeue or immediate retry.
+    TimedOut,
+    /// Currently running a requeued or immediate-retry attempt.
+    Requeued,
+    /// Timed out on a requeued attempt; eligible only for immediate admission once free.
+    Exhausted,
+}
+
+impl LocalQueue {
+    const fn can_retry_immediately(self) -> bool {
+        matches!(self, Self::TimedOut | Self::Exhausted)
+    }
+}
+
 #[derive(Default)]
 struct ReplicaState {
     tried: bool,
+    local_queue: LocalQueue,
     body_failed: bool,
     error: Option<(usize, DownloadError)>,
 }
@@ -148,8 +201,13 @@ enum AttemptCredit {
 }
 
 struct AttemptPermits {
-    admission: DownloadPermit,
+    admission: CopyPermit,
     credit: Option<AttemptCredit>,
+}
+
+struct BackupPermit {
+    replica_idx: usize,
+    permit: CopyPermit,
 }
 
 struct InFlightCopy<'a>(&'a AtomicUsize);
@@ -166,7 +224,6 @@ struct ReplicaRequest<'a> {
     bytes: u64,
     read: &'a dyn PreparedRead,
     download_deadline: Instant,
-    primary: usize,
     deadlines: Vec<ReplicaDeadline>,
     primary_timeline: RequestTimeline,
     /// Response length announced to a finished copy.
@@ -182,6 +239,7 @@ struct CopyAttempt {
     index: usize,
     model: LatencyModel,
     is_primary: bool,
+    has_escape_peers: bool,
     #[cfg(test)]
     kind: AttemptKind,
     probe: Option<ProbePermit>,
@@ -208,13 +266,19 @@ impl ReplicaRequest<'_> {
     fn output(
         &self,
         piece: ObjectPiece,
+        primary: usize,
         used: usize,
         start: Instant,
-        hedge: Option<Hedge>,
+        is_hedge: bool,
     ) -> DownloadOutput {
+        let hedge = self.started_hedge.get().map(|&(phase, replica)| Hedge {
+            phase,
+            same_replica: replica == primary,
+            won: is_hedge,
+        });
         DownloadOutput {
             piece,
-            primary_replica_idx: self.primary,
+            primary_replica_idx: primary,
             used_replica_idx: used,
             latency: start.elapsed(),
             hedged: self.hedged.load(Ordering::Relaxed),
@@ -227,6 +291,7 @@ impl ReplicaRequest<'_> {
             index,
             model,
             is_primary,
+            has_escape_peers,
             #[cfg(test)]
             kind,
             probe,
@@ -252,6 +317,7 @@ impl ReplicaRequest<'_> {
             timeline,
             deadline: &self.deadlines[index],
             unmeasured: self.unmeasured(),
+            has_escape_peers,
             probe,
         }
         .execute(admission, async move |deadline| {
@@ -304,6 +370,7 @@ impl ReplicaRequest<'_> {
             index,
             is_primary,
             is_hedge,
+            final_wait: !has_escape_peers,
             result,
         }
     }
@@ -329,15 +396,24 @@ enum Trigger {
 struct Followups<'a> {
     request: &'a ReplicaRequest<'a>,
     states: ReplicaStates,
+    /// Replica currently driving `primary_timeline` and early hedging (advances on escape from a
+    /// pre-start primary queue timeout).
+    primary_idx: usize,
     /// Whether a failed body was retried against its replica.
     retried: bool,
+    /// Whether a final per-replica wait cap has already been spent, preventing repeated 1 s waits.
+    final_queue_exhausted: bool,
     retry_budget_exhausted: bool,
-    backup_admission: Option<DownloadPermit>,
+    backup_admission: Option<BackupPermit>,
 }
 
 impl Followups<'_> {
     fn started(&mut self, index: usize) {
-        self.states.replicas[index].tried = true;
+        let replica = &mut self.states.replicas[index];
+        replica.tried = true;
+        if replica.local_queue.can_retry_immediately() {
+            replica.local_queue = LocalQueue::Requeued;
+        }
     }
 
     fn failed(&mut self, index: usize, error: DownloadError) {
@@ -366,6 +442,10 @@ impl Followups<'_> {
             })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal follow-up selector keeping eligibility criteria in one place"
+    )]
     fn select_replica(
         &self,
         routing: &RoutingSnapshot,
@@ -373,40 +453,184 @@ impl Followups<'_> {
         idle: bool,
         now: Instant,
         remaining: Duration,
+        excluded: &VisitedReplicas,
+        allow_body_retry: bool,
     ) -> Option<usize> {
-        let untried = |index: usize| !self.states.replicas[index].tried;
+        let untried =
+            |index: usize| !self.states.replicas[index].tried && !excluded.contains(index);
+        let untried_or_escaped = |index: usize| {
+            (!self.states.replicas[index].tried
+                || self.states.replicas[index]
+                    .local_queue
+                    .can_retry_immediately())
+                && !excluded.contains(index)
+        };
         match trigger {
-            Trigger::Rescue(rescue) => routing
-                .feasible(rescue.index, rescue.budget)
-                .then_some(rescue.index),
+            Trigger::Rescue(rescue) => (!excluded.contains(rescue.index)
+                && routing.feasible(rescue.index, rescue.budget))
+            .then_some(rescue.index),
             Trigger::Hedge(_) => routing
                 .best(
                     |index| {
-                        untried(index)
+                        untried_or_escaped(index)
                             && !routing.overloaded(index)
                             && routing.feasible(index, remaining)
+                            && routing.has_headroom(index)
                     },
                     remaining,
                 )
                 .or_else(|| {
-                    let primary = self.request.primary;
-                    (!routing.overloaded(primary) && self.has_time(routing, primary, now))
-                        .then_some(primary)
+                    let primary = self.primary_idx;
+                    (!excluded.contains(primary)
+                        && !routing.overloaded(primary)
+                        && routing.has_headroom(primary)
+                        && self.has_time(routing, primary, now))
+                    .then_some(primary)
                 }),
             Trigger::Fallback => routing.best(untried, remaining).or_else(|| {
-                if self.retried || !idle {
+                if !idle {
                     return None;
+                }
+                if allow_body_retry
+                    && !self.retried
+                    && let Some(index) = routing.best(
+                        |index| {
+                            let replica = &self.states.replicas[index];
+                            !excluded.contains(index)
+                                && replica.body_failed
+                                && !replica.settled()
+                                && self.has_time(routing, index, now)
+                        },
+                        remaining,
+                    )
+                {
+                    return Some(index);
                 }
                 routing.best(
                     |index| {
                         let replica = &self.states.replicas[index];
-                        replica.body_failed
-                            && !replica.settled()
-                            && self.has_time(routing, index, now)
+                        let can_queue = replica.local_queue == LocalQueue::TimedOut
+                            && !self.final_queue_exhausted;
+                        replica.local_queue.can_retry_immediately()
+                            && !excluded.contains(index)
+                            && (can_queue || routing.has_headroom(index))
                     },
                     remaining,
                 )
             }),
+        }
+    }
+
+    /// Selects a follow-up replica and, when immediate admission is required, claims capacity
+    /// while skipping replicas whose per-replica budget is full.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal follow-up admission loop"
+    )]
+    fn select_and_admit(
+        &mut self,
+        routing: &RoutingSnapshot,
+        trigger: Trigger,
+        idle: bool,
+        now: Instant,
+        remaining: Duration,
+        overloaded: bool,
+        allow_body_retry: bool,
+    ) -> Option<(usize, bool, Option<CopyPermit>)> {
+        let early = matches!(trigger, Trigger::Hedge(_));
+        let scheduler = self.request.scheduler;
+        let mut excluded = VisitedReplicas::new(self.request.download.replicas.len());
+        loop {
+            let index = self.select_replica(
+                routing,
+                trigger,
+                idle,
+                now,
+                remaining,
+                &excluded,
+                allow_body_retry,
+            )?;
+            let local_queue = self.states.replicas[index].local_queue;
+            let retrying =
+                !early && self.states.replicas[index].tried && !local_queue.can_retry_immediately();
+            let immediate_only = early
+                || retrying
+                || overloaded
+                || self.final_queue_exhausted
+                || local_queue == LocalQueue::Exhausted;
+            let record_denied = (overloaded || self.final_queue_exhausted)
+                && !retrying
+                && matches!(trigger, Trigger::Fallback);
+            if let Some(backup) = &mut self.backup_admission {
+                match &scheduler.replica_admission {
+                    None => {
+                        backup.replica_idx = index;
+                        return Some((index, retrying, None));
+                    }
+                    Some(_) if backup.replica_idx == index => {
+                        return Some((index, retrying, None));
+                    }
+                    Some(replica_admission) => {
+                        if let Some(new_replica) = replica_admission
+                            .try_acquire(&self.request.download.replicas[index], self.request.bytes)
+                        {
+                            backup.permit.swap_replica(Some(new_replica));
+                            backup.replica_idx = index;
+                            return Some((index, retrying, None));
+                        }
+                        if matches!(trigger, Trigger::Rescue(_)) {
+                            // Keep the reserved backup intact rather than dropping its global slot
+                            // to queue on a saturated rescue target.
+                            return None;
+                        }
+                        if immediate_only {
+                            if record_denied {
+                                self.states.record(index, DownloadError::AdmissionTimeout);
+                            }
+                            excluded.insert(index);
+                            continue;
+                        }
+                        if !self.states.replicas[backup.replica_idx].tried
+                            && !excluded.contains(backup.replica_idx)
+                        {
+                            // Skip a saturated non-backup fallback while the pre-reserved backup
+                            // is still eligible so fallback consumes its reserved slot.
+                            excluded.insert(index);
+                            continue;
+                        }
+                        // Reserved backup is no longer eligible: drop its permit before queueing
+                        // so we never hold global memory while waiting.
+                        self.backup_admission = None;
+                        return Some((index, retrying, None));
+                    }
+                }
+            }
+            // Hedges, retries, overload copies, exhausted replicas, and fallbacks after a final
+            // wait never queue for admission, so a copy cannot spend a credit or repeat a final
+            // wait.
+            if !immediate_only {
+                return Some((index, retrying, None));
+            }
+            match scheduler
+                .try_acquire_copy(&self.request.download.replicas[index], self.request.bytes)
+            {
+                TryAcquireCopy::Acquired(permit) => return Some((index, retrying, Some(permit))),
+                TryAcquireCopy::ReplicaFull => {
+                    if record_denied {
+                        self.states.record(index, DownloadError::AdmissionTimeout);
+                    }
+                    excluded.insert(index);
+                }
+                TryAcquireCopy::GlobalFull if retrying && !overloaded => {
+                    excluded.insert(index);
+                }
+                TryAcquireCopy::GlobalFull => {
+                    if record_denied {
+                        self.states.record(index, DownloadError::AdmissionTimeout);
+                    }
+                    return None;
+                }
+            }
         }
     }
 
@@ -415,6 +639,9 @@ impl Followups<'_> {
     fn next(&mut self, trigger: Trigger, idle: bool) -> Option<CopyAttempt> {
         if let Trigger::Rescue(rescue) = trigger
             && self.states.replicas[rescue.index].tried
+            && !self.states.replicas[rescue.index]
+                .local_queue
+                .can_retry_immediately()
         {
             return None;
         }
@@ -426,58 +653,74 @@ impl Followups<'_> {
         if remaining.is_zero() {
             return None;
         }
-        let early = matches!(trigger, Trigger::Hedge(_));
         let scheduler = self.request.scheduler;
-        let shared = &scheduler.shared;
-        let routing = scheduler.stats.snapshot(
+        let mut routing = scheduler.stats.snapshot(
             self.request.download.replicas,
             self.request.bytes,
             scheduler.policy,
+            scheduler.replica_admission.as_deref(),
         );
-        let index = self.select_replica(&routing, trigger, idle, now, remaining)?;
+        if let Some(backup) = &self.backup_admission {
+            routing.mark_reserved_headroom(backup.replica_idx);
+        }
         let overloaded = routing.all_overloaded();
-        let retrying = !early && self.states.replicas[index].tried;
-        // Hedges, retries, and overload copies never queue for admission, so a copy
-        // cannot spend a credit and then run out of time before it starts.
-        let admission = if (early || retrying || overloaded) && self.backup_admission.is_none() {
-            let Some(permit) = shared
-                .admission
-                .try_acquire(scheduler.priority, self.request.bytes)
-            else {
-                if overloaded && !retrying && matches!(trigger, Trigger::Fallback) {
-                    self.states.record(index, DownloadError::AdmissionTimeout);
-                }
-                return None;
-            };
-            Some(permit)
-        } else {
-            None
+        let (index, retrying, admission, credit) = {
+            let mut allow_body_retry = true;
+            loop {
+                let (index, retrying, admission) = self.select_and_admit(
+                    &routing,
+                    trigger,
+                    idle,
+                    now,
+                    remaining,
+                    overloaded,
+                    allow_body_retry,
+                )?;
+                let credit = if let Trigger::Hedge(phase) = trigger {
+                    Some(AttemptCredit::Hedge(
+                        phase,
+                        scheduler
+                            .attempt_budget
+                            .try_hedge(&self.request.download.replicas[index])?,
+                    ))
+                } else if overloaded || retrying {
+                    let Some(permit) = scheduler.attempt_budget.try_retry() else {
+                        if retrying && !overloaded {
+                            allow_body_retry = false;
+                            continue;
+                        }
+                        self.retry_budget_exhausted |= overloaded;
+                        return None;
+                    };
+                    Some(AttemptCredit::Retry(permit))
+                } else {
+                    None
+                };
+                break (index, retrying, admission, credit);
+            }
         };
-        let credit = if let Trigger::Hedge(phase) = trigger {
-            Some(AttemptCredit::Hedge(
-                phase,
-                scheduler
-                    .attempt_budget
-                    .try_hedge(&self.request.download.replicas[index])?,
-            ))
-        } else if overloaded || retrying {
-            let Some(permit) = scheduler.attempt_budget.try_retry() else {
-                self.retry_budget_exhausted |= overloaded;
-                return None;
-            };
-            Some(AttemptCredit::Retry(permit))
-        } else {
-            None
-        };
+        let admission = admission.or_else(|| {
+            self.backup_admission
+                .take_if(|backup| backup.replica_idx == index)
+                .map(|backup| backup.permit)
+        });
         self.retried |= retrying;
-        let permits = admission
-            .or_else(|| self.backup_admission.take())
-            .map(|admission| AttemptPermits { admission, credit });
+        let permits = admission.map(|admission| AttemptPermits { admission, credit });
         self.started(index);
+        let has_escape_peers = self.states.replicas[index].local_queue != LocalQueue::Requeued
+            && self
+                .states
+                .replicas
+                .iter()
+                .enumerate()
+                .any(|(peer, replica)| {
+                    !replica.tried && routing.worth_escaping_to(peer, remaining)
+                });
         Some(CopyAttempt {
             index,
             model: routing.model(index).clone(),
             is_primary: false,
+            has_escape_peers,
             #[cfg(test)]
             kind: match trigger {
                 Trigger::Hedge(_) => AttemptKind::EarlyHedge,
@@ -492,6 +735,16 @@ impl Followups<'_> {
 }
 
 impl DownloadScheduler {
+    fn try_acquire_copy(&self, replica: &ReplicaName, bytes: u64) -> TryAcquireCopy {
+        try_acquire_copy(
+            &self.shared.admission,
+            self.priority,
+            self.replica_admission.as_deref(),
+            replica,
+            bytes,
+        )
+    }
+
     /// Conclusive errors settle a replica, so its remaining copies cannot keep the download
     /// waiting.
     pub(super) async fn download_replicas(
@@ -500,6 +753,10 @@ impl DownloadScheduler {
         bytes: u64,
         read: &dyn PreparedRead,
     ) -> Result<DownloadOutput, DownloadError> {
+        self.shared.admission.check_fits(self.priority, bytes)?;
+        if let Some(replica_admission) = &self.replica_admission {
+            replica_admission.check_fits(bytes)?;
+        }
         let start = Instant::now();
         let deadline = start
             .checked_add(self.policy.download_timeout)
@@ -508,14 +765,18 @@ impl DownloadScheduler {
                     "Download timeout exceeds the clock's supported range".to_owned(),
                 )
             })?;
-        let routing = self.stats.snapshot(download.replicas, bytes, self.policy);
+        let routing = self.stats.snapshot(
+            download.replicas,
+            bytes,
+            self.policy,
+            self.replica_admission.as_deref(),
+        );
         let (primary_copy, backup_admission) = self.prepare_primary(
+            download.replicas,
             bytes,
             deadline.saturating_duration_since(Instant::now()),
             &routing,
         );
-        let primary = primary_copy.index;
-        let probing = primary_copy.probe.is_some();
         let replica_count = download.replicas.len();
         let request = ReplicaRequest {
             scheduler: self,
@@ -523,7 +784,6 @@ impl DownloadScheduler {
             bytes,
             read,
             download_deadline: deadline,
-            primary,
             deadlines: (0..replica_count)
                 .map(|_| ReplicaDeadline::new(deadline))
                 .collect(),
@@ -533,11 +793,27 @@ impl DownloadScheduler {
             hedged: AtomicBool::new(false),
             started_hedge: OnceLock::new(),
         };
+        self.drive_copies(&request, &routing, start, primary_copy, backup_admission)
+            .await
+    }
+
+    async fn drive_copies(
+        &self,
+        request: &ReplicaRequest<'_>,
+        routing: &RoutingSnapshot,
+        start: Instant,
+        primary_copy: CopyAttempt,
+        backup_admission: Option<BackupPermit>,
+    ) -> Result<DownloadOutput, DownloadError> {
+        let primary = primary_copy.index;
+        let probing = primary_copy.probe.is_some();
         let mut rescues = routing.rescue_schedule(primary, probing);
         let mut followups = Followups {
-            request: &request,
-            states: ReplicaStates::new(replica_count),
+            request,
+            states: ReplicaStates::new(request.download.replicas.len()),
+            primary_idx: primary,
             retried: false,
+            final_queue_exhausted: false,
             retry_budget_exhausted: false,
             backup_admission,
         };
@@ -545,25 +821,38 @@ impl DownloadScheduler {
         let mut hedge = HedgeTimer::new(
             primary_copy.model.clone(),
             &request.primary_timeline,
-            bytes,
+            request.bytes,
             self.policy.hedge_budget_percent > 0 && !probing,
         );
         let mut active = Vec::with_capacity(MAX_CONCURRENT_COPIES);
         active.push((primary, Box::pin(request.attempt(primary_copy))));
         while !active.is_empty() {
+            let mut take_over_primary = false;
             let trigger = select! {
                 biased;
-                Completion { index, is_primary, is_hedge, result } = next_completion(&mut active) => {
-                    let error = match result {
+                Completion { index, is_primary, is_hedge, final_wait, result } = next_completion(&mut active) => {
+                    let (error, replica_admission_timeout) = match result {
                         Ok(piece) => {
-                            let hedge = request.started_hedge.get().map(|&(phase, replica)| Hedge {
-                                phase,
-                                same_replica: replica == primary,
-                                won: is_hedge,
-                            });
-                            return Ok(request.output(piece, index, start, hedge));
+                            return Ok(request.output(
+                                piece,
+                                followups.primary_idx,
+                                index,
+                                start,
+                                is_hedge,
+                            ));
                         }
-                        Err(error) => error,
+                        Err(AcquireError::ReplicaTimeout { queued }) => {
+                            followups.final_queue_exhausted |= final_wait && queued;
+                            let replica = &mut followups.states.replicas[index];
+                            replica.local_queue = match replica.local_queue {
+                                LocalQueue::NotTimedOut => LocalQueue::TimedOut,
+                                LocalQueue::TimedOut
+                                | LocalQueue::Requeued
+                                | LocalQueue::Exhausted => LocalQueue::Exhausted,
+                            };
+                            (DownloadError::AdmissionTimeout, true)
+                        }
+                        Err(AcquireError::Download(error)) => (error, false),
                     };
                     if error.ends_read() {
                         return Err(error);
@@ -573,8 +862,10 @@ impl DownloadScheduler {
                     }
                     if is_primary {
                         hedge.disarm();
+                        take_over_primary = replica_admission_timeout;
                     }
-                    let fallback = error.should_attempt_fallback_replica();
+                    let fallback =
+                        replica_admission_timeout || error.should_attempt_fallback_replica();
                     followups.failed(index, error);
                     if !fallback {
                         continue;
@@ -585,8 +876,25 @@ impl DownloadScheduler {
                 phase = hedge.due() => Trigger::Hedge(phase),
             };
             if active.len() < MAX_CONCURRENT_COPIES
-                && let Some(copy) = followups.next(trigger, active.is_empty())
+                && let Some(mut copy) = followups.next(trigger, active.is_empty())
             {
+                if take_over_primary {
+                    copy.is_primary = true;
+                    followups.primary_idx = copy.index;
+                    hedge = HedgeTimer::new(
+                        copy.model.clone(),
+                        &request.primary_timeline,
+                        request.bytes,
+                        self.policy.hedge_budget_percent > 0 && !probing,
+                    );
+                    let fresh = self.stats.snapshot(
+                        request.download.replicas,
+                        request.bytes,
+                        self.policy,
+                        self.replica_admission.as_deref(),
+                    );
+                    rescues = fresh.rescue_schedule(copy.index, probing);
+                }
                 if matches!(trigger, Trigger::Hedge(_)) {
                     hedge.disarm();
                 }
@@ -599,35 +907,113 @@ impl DownloadScheduler {
     /// The primary copy, and admission reserved for a backup while it probes recovery.
     fn prepare_primary(
         &self,
+        replicas: &ReplicaList,
         bytes: u64,
         remaining: Duration,
         routing: &RoutingSnapshot,
-    ) -> (CopyAttempt, Option<DownloadPermit>) {
-        let (mut index, mut probe) = routing.primary(remaining);
-        let reservations = probe.as_ref().and_then(|_| {
-            Some((
-                self.shared.admission.try_acquire(self.priority, bytes)?,
-                self.shared.admission.try_acquire(self.priority, bytes)?,
-            ))
-        });
-        if probe.is_some() && reservations.is_none() {
-            probe = None;
-            index = routing.best(|_| true, remaining).unwrap_or(index);
-        }
-        let (admission, backup_admission) = reservations.unzip();
-        let copy = CopyAttempt {
-            index,
-            model: routing.model(index).clone(),
-            is_primary: true,
-            #[cfg(test)]
-            kind: AttemptKind::Primary,
-            probe,
-            permits: admission.map(|admission| AttemptPermits {
-                admission,
-                credit: None,
-            }),
+    ) -> (CopyAttempt, Option<BackupPermit>) {
+        let mut index = match routing.primary_with_backup(remaining) {
+            (backup_idx, Some((probe_idx, probe))) => {
+                let reservations = self
+                    .try_acquire_copy(&replicas[probe_idx], bytes)
+                    .into_permit()
+                    .and_then(|probe_permit| {
+                        match self.try_acquire_copy(&replicas[backup_idx], bytes) {
+                            TryAcquireCopy::Acquired(permit) => Some((
+                                probe_permit,
+                                Some(BackupPermit {
+                                    replica_idx: backup_idx,
+                                    permit,
+                                }),
+                            )),
+                            // The read would queue on the full winner anyway, so probe the idle
+                            // peer now and queue on fallback only if the probe fails.
+                            TryAcquireCopy::ReplicaFull => Some((probe_permit, None)),
+                            TryAcquireCopy::GlobalFull => None,
+                        }
+                    });
+                if let Some((admission, backup)) = reservations {
+                    return (
+                        CopyAttempt {
+                            index: probe_idx,
+                            model: routing.model(probe_idx).clone(),
+                            is_primary: true,
+                            has_escape_peers: (0..replicas.len()).any(|peer| {
+                                peer != probe_idx && routing.worth_escaping_to(peer, remaining)
+                            }),
+                            #[cfg(test)]
+                            kind: AttemptKind::Primary,
+                            probe: Some(probe),
+                            permits: Some(AttemptPermits {
+                                admission,
+                                credit: None,
+                            }),
+                        },
+                        backup,
+                    );
+                }
+                backup_idx
+            }
+            (winner, None) => winner,
         };
-        (copy, backup_admission)
+
+        // When per-replica limits are configured, claim immediate capacity on the best healthy
+        // feasible replica whose latency beats queuing on the full primary so simultaneous bursts
+        // spill across comparable peers without routing to a much slower one. Stop immediately if
+        // global admission is full, since all replicas share the global pool.
+        let mut permits = None;
+        if let Some(replica_admission) = &self.replica_admission
+            && !routing.deprioritized(index)
+            && routing.feasible(index, remaining)
+        {
+            let mut visited = VisitedReplicas::new(replicas.len());
+            let mut candidate = Some(index);
+            while let Some(current) = candidate {
+                visited.insert(current);
+                match self.try_acquire_copy(&replicas[current], bytes) {
+                    TryAcquireCopy::Acquired(admission) => {
+                        index = current;
+                        permits = Some(AttemptPermits {
+                            admission,
+                            credit: None,
+                        });
+                        break;
+                    }
+                    TryAcquireCopy::ReplicaFull => {
+                        candidate = if replicas.len() > 1 {
+                            let full_headroom = replica_admission.headroom(&replicas[index], bytes);
+                            routing.best(
+                                |i| {
+                                    !visited.contains(i)
+                                        && !routing.deprioritized(i)
+                                        && routing.feasible(i, remaining)
+                                        && routing.should_spill(i, index, full_headroom)
+                                },
+                                remaining,
+                            )
+                        } else {
+                            None
+                        };
+                    }
+                    TryAcquireCopy::GlobalFull => break,
+                }
+            }
+        }
+
+        (
+            CopyAttempt {
+                index,
+                model: routing.model(index).clone(),
+                is_primary: true,
+                has_escape_peers: (0..replicas.len())
+                    .any(|peer| peer != index && routing.worth_escaping_to(peer, remaining)),
+                #[cfg(test)]
+                kind: AttemptKind::Primary,
+                probe: None,
+                permits,
+            },
+            None,
+        )
     }
 }
 

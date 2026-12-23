@@ -12,9 +12,12 @@ use tracing::warn;
 use crate::{
     object_store::{
         ReplicaMetrics,
-        admission::{DownloadAdmission, DownloadPermit},
+        admission::{
+            AcquireError, CopyPermit, DownloadAdmission, ReplicaAdmission, ReplicaAdmissionMetrics,
+            acquire_copy,
+        },
         budget::AttemptBudget,
-        config::{DownloadLimits, DownloadPolicy, DownloadPolicyOverrides},
+        config::{DownloadLimits, DownloadPolicy, DownloadPolicyOverrides, ReplicaLimits},
         stats::{LatencyModel, Outcome, ProbePermit, ReplicaStats, RequestTimeline},
     },
     service::{MAX_OBJECT_SIZE, PAGE_SIZE, SlidingThroughput},
@@ -82,8 +85,8 @@ impl DownloadError {
         )
     }
 
-    /// Every replica's copies wait in the same admission queue, so admission failures do
-    /// not fall back.
+    /// Global admission is shared across replicas, so global admission failures do not fall back;
+    /// per-replica admission timeouts are handled separately as `AcquireError::ReplicaTimeout`.
     fn should_attempt_fallback_replica(&self) -> bool {
         match self {
             Self::AdmissionTimeout
@@ -142,6 +145,61 @@ impl DownloadError {
     }
 }
 
+/// Request metadata passed to [`Backend::prepare_request`] once before cache lookup.
+#[non_exhaustive]
+pub struct PrepareRequest<'a, B: Backend + ?Sized> {
+    pub object: &'a ObjectKey,
+    /// Full caller-requested byte range (`start < end <= MAX_RANGE_END`), unclipped by
+    /// `object_size`. May span multiple cache pages or start at or past `object_size` (those
+    /// ranges fail later with `RangeNotSatisfied` if `prepare_request` succeeds).
+    pub byterange: &'a Range<u64>,
+    /// Expected full object size from `C0-Object-Size`, when provided by the caller.
+    pub object_size: Option<u64>,
+    /// Expected whole-object checksum from `C0-Checksum`, when provided. Already validated by
+    /// Cachey's single-page checksum rules before `prepare_request` runs.
+    pub checksum: Option<Checksum>,
+    /// Whether `C0-Exact` requested this exact range as a single cache entry.
+    pub exact: bool,
+    /// Parsed `C0-Config` overrides, or the backend's default settings when omitted.
+    pub config: &'a B::Config,
+}
+
+impl<'a, B: Backend + ?Sized> PrepareRequest<'a, B> {
+    #[must_use]
+    pub const fn new(
+        object: &'a ObjectKey,
+        byterange: &'a Range<u64>,
+        config: &'a B::Config,
+    ) -> Self {
+        Self {
+            object,
+            byterange,
+            object_size: None,
+            checksum: None,
+            exact: false,
+            config,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_object_size(mut self, object_size: Option<u64>) -> Self {
+        self.object_size = object_size;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_checksum(mut self, checksum: Option<Checksum>) -> Self {
+        self.checksum = checksum;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+}
+
 /// A storage client that reads immutable objects from the replica Cachey selects for each attempt.
 /// Cachey owns admission, deadlines and hedging. Dropping the future cancels the attempt.
 pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
@@ -152,6 +210,14 @@ pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
     /// Per-replica state, such as a client handle. Use `()` if the name alone is sufficient.
     type Replica: Send + Sync + 'static;
 
+    /// Per-request state parsed once before cache lookup and shared across all pages, retries,
+    /// and hedges. Use `()` for a backend without request-level preparation.
+    ///
+    /// Coalesced cache fills reuse the initiating caller's prepared state across all waiters, so
+    /// [`Backend::read`] must always read [`ReadRequest::range`] rather than a caller byte range
+    /// captured in `Self::Request`.
+    type Request: Send + Sync + 'static;
+
     /// Resolve each distinct name once before cache lookup. Returning `None` rejects the request.
     fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica>;
 
@@ -160,6 +226,14 @@ pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
     fn parse_config(&self, _value: &str) -> Result<Self::Config, &'static str> {
         Err("This backend does not support C0-Config")
     }
+
+    /// Validate and parse request-level inputs once before cache lookup. Clients see errors as
+    /// HTTP 400 (`ServiceError::InvalidRequest`). Coalesced cache fills share the initiating
+    /// caller's prepared state across concurrent waiters.
+    fn prepare_request(
+        &self,
+        request: PrepareRequest<'_, Self>,
+    ) -> Result<Self::Request, &'static str>;
 
     /// Verify the response before returning the requested bytes, clipped at EOF.
     fn read(
@@ -181,6 +255,8 @@ pub struct ReadRequest<'a, B: Backend + ?Sized> {
     pub checksum: Option<Checksum>,
     pub deadline: Instant,
     pub config: &'a B::Config,
+    /// State returned by [`Backend::prepare_request`] for this read.
+    pub prepared: &'a B::Request,
     /// Only an early, latency-triggered hedge. Fallback and rescue copies get normal retries.
     pub is_hedge: bool,
     timeline: &'a RequestTimeline,
@@ -204,6 +280,7 @@ impl<'a> ReadAttempt<'a> {
         backend: &'a B,
         config: &'a B::Config,
         replicas: &'a [B::Replica],
+        prepared: &'a B::Request,
     ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
         Box::pin(backend.read(ReadRequest {
             replica_name: self.replica_name,
@@ -215,6 +292,7 @@ impl<'a> ReadAttempt<'a> {
             deadline: self.deadline,
             is_hedge: self.is_hedge,
             config,
+            prepared,
             timeline: self.timeline,
         }))
     }
@@ -255,6 +333,7 @@ struct DirectRead<'a, B: Backend> {
     backend: &'a B,
     config: &'a B::Config,
     replicas: Vec<B::Replica>,
+    prepared: &'a B::Request,
 }
 
 impl<B: Backend> PreparedRead for DirectRead<'_, B> {
@@ -262,7 +341,7 @@ impl<B: Backend> PreparedRead for DirectRead<'_, B> {
         &'a self,
         attempt: ReadAttempt<'a>,
     ) -> BoxFuture<'a, Result<ObjectPiece, DownloadError>> {
-        attempt.execute(self.backend, self.config, &self.replicas)
+        attempt.execute(self.backend, self.config, &self.replicas, self.prepared)
     }
 }
 
@@ -322,6 +401,7 @@ struct ReplicaOperation<'a> {
     deadline: &'a ReplicaDeadline,
     /// Time allowed for each unmeasured phase.
     unmeasured: Duration,
+    has_escape_peers: bool,
     probe: Option<ProbePermit>,
 }
 
@@ -334,26 +414,33 @@ impl ReplicaOperation<'_> {
         )
     }
 
+    async fn acquire_admission(&self) -> Result<CopyPermit, AcquireError> {
+        let deadline = self.deadline.download();
+        let allowance = self
+            .timeout_allowance()
+            .min(self.scheduler.policy.replica_timeout);
+        let latest_start = deadline.checked_sub(allowance).unwrap_or_else(Instant::now);
+        acquire_copy(
+            &self.scheduler.shared.admission,
+            self.scheduler.priority,
+            self.scheduler.replica_admission.as_deref(),
+            self.replica,
+            self.bytes,
+            latest_start,
+            allowance,
+            self.has_escape_peers,
+        )
+        .await
+    }
+
     async fn execute(
         mut self,
-        admission: Option<DownloadPermit>,
+        admission: Option<CopyPermit>,
         fetch: impl AsyncFnOnce(Instant) -> Result<(ObjectPiece, Instant), DownloadError>,
-    ) -> Result<ObjectPiece, DownloadError> {
-        let _admission = if let Some(permit) = admission {
-            permit
-        } else {
-            // A copy queues while it can still finish by the deadline. Only a replica's first
-            // copy queues, and admission caps its budget at `replica_timeout`.
-            let deadline = self.deadline.download();
-            let allowance = self
-                .timeout_allowance()
-                .min(self.scheduler.policy.replica_timeout);
-            let latest_start = deadline.checked_sub(allowance).unwrap_or_else(Instant::now);
-            self.scheduler
-                .shared
-                .admission
-                .acquire(self.scheduler.priority, self.bytes, latest_start, allowance)
-                .await?
+    ) -> Result<ObjectPiece, AcquireError> {
+        let _admission = match admission {
+            Some(permit) => permit,
+            None => self.acquire_admission().await?,
         };
         let now = Instant::now();
         let replica_deadline = self
@@ -361,10 +448,10 @@ impl ReplicaOperation<'_> {
             .admit(now, self.scheduler.policy.replica_timeout);
         let budget = replica_deadline.saturating_duration_since(now);
         if budget.is_zero() {
-            return Err(DownloadError::Timeout {
+            return Err(AcquireError::Download(DownloadError::Timeout {
                 replica: self.replica.clone(),
                 timeout: budget,
-            });
+            }));
         }
         let mut observation = self.scheduler.stats.begin(
             self.replica,
@@ -413,7 +500,7 @@ impl ReplicaOperation<'_> {
                 outcome => outcome,
             };
         observation.complete(outcome);
-        Err(error)
+        Err(AcquireError::Download(error))
     }
 }
 
@@ -452,9 +539,12 @@ impl<B: Backend> Downloader<B> {
     ///
     /// A known object size sets how much of the range the read is expected to return, by
     /// which it is admitted and timed. The whole range is still requested, so a wrong size
-    /// never shortens the download, but a range starting at or past it fails at once. Direct
-    /// calls do not perform whole-object checksum validation; use [`CacheyService`](crate::service::CacheyService)
-    /// when `C0-Checksum` verification is required.
+    /// never shortens the download, but a range starting at or past it fails at once.
+    ///
+    /// Direct calls do not run [`Backend::parse_config`], [`Backend::prepare_request`], or
+    /// whole-object checksum validation; use [`CacheyService`](crate::service::CacheyService) for
+    /// HTTP/service validation, or [`Self::download_with_request`] to pass pre-prepared
+    /// [`Backend::Request`] state explicitly.
     pub async fn download(
         &self,
         replicas: &ReplicaList,
@@ -462,11 +552,31 @@ impl<B: Backend> Downloader<B> {
         byterange: &Range<u64>,
         object_size: Option<u64>,
         config: &B::Config,
+    ) -> Result<DownloadOutput, DownloadError>
+    where
+        B: Backend<Request = ()>,
+    {
+        self.download_with_request(replicas, object, byterange, object_size, config, &())
+            .await
+    }
+
+    /// Like [`Self::download`], passing pre-prepared [`Backend::Request`] state to every attempt.
+    /// Does not invoke [`Backend::prepare_request`]; callers construct `prepared` directly (for
+    /// example via [`Backend::prepare_request`] with [`PrepareRequest::new`]).
+    pub async fn download_with_request(
+        &self,
+        replicas: &ReplicaList,
+        object: ObjectKey,
+        byterange: &Range<u64>,
+        object_size: Option<u64>,
+        config: &B::Config,
+        prepared: &B::Request,
     ) -> Result<DownloadOutput, DownloadError> {
         let read = DirectRead {
             backend: self.backend.as_ref(),
             config,
             replicas: resolve_replicas(self.backend.as_ref(), replicas)?,
+            prepared,
         };
         self.scheduler
             .download_prepared(
@@ -480,6 +590,16 @@ impl<B: Backend> Downloader<B> {
                 &read,
             )
             .await
+    }
+
+    /// Configure optional per-replica concurrency and byte admission limits on this downloader.
+    pub fn with_replica_limits(mut self, limits: ReplicaLimits) -> eyre::Result<Self> {
+        limits.validate()?;
+        let global = Arc::clone(&self.scheduler.shared.admission);
+        self.scheduler.replica_admission = limits
+            .is_enabled()
+            .then(|| ReplicaAdmission::new(limits, Some(global)));
+        Ok(self)
     }
 
     pub fn observe_replica_metrics(&self, f: impl FnMut(&ReplicaName, &ReplicaMetrics)) {
@@ -547,6 +667,7 @@ impl DownloadResources {
             policy: self.default_policy,
             priority: Priority::Normal,
             attempt_budget: self.attempt_budget.clone(),
+            replica_admission: None,
             stats: ReplicaStats::default(),
         }
     }
@@ -558,6 +679,14 @@ impl DownloadResources {
     ) -> eyre::Result<DownloadScheduler> {
         let policy = overrides.apply(self.default_policy);
         policy.validate()?;
+        let replica_admission = if let Some(limits) = overrides.replica_limits {
+            limits.validate()?;
+            limits
+                .is_enabled()
+                .then(|| ReplicaAdmission::new(limits, Some(Arc::clone(&self.admission))))
+        } else {
+            None
+        };
         Ok(DownloadScheduler {
             shared: self.clone(),
             policy,
@@ -565,6 +694,7 @@ impl DownloadResources {
             attempt_budget: self
                 .attempt_budget
                 .with_hedge_budget(policy.hedge_budget_percent),
+            replica_admission,
             stats: ReplicaStats::default(),
         })
     }
@@ -585,6 +715,7 @@ pub(crate) struct DownloadScheduler {
     policy: DownloadPolicy,
     priority: Priority,
     attempt_budget: AttemptBudget,
+    replica_admission: Option<Arc<ReplicaAdmission>>,
     stats: ReplicaStats,
 }
 
@@ -624,6 +755,15 @@ pub(super) fn validate_checksum_metadata(
 impl DownloadScheduler {
     pub(crate) fn observe_replica_metrics(&self, f: impl FnMut(&ReplicaName, &ReplicaMetrics)) {
         self.stats.export_replica_metrics(f);
+    }
+
+    pub(crate) fn observe_replica_admission_metrics(
+        &self,
+        f: impl FnMut(&ReplicaName, ReplicaAdmissionMetrics),
+    ) {
+        if let Some(replica_admission) = &self.replica_admission {
+            replica_admission.observe_metrics(f);
+        }
     }
 
     pub(crate) async fn download_prepared(
@@ -759,7 +899,7 @@ mod tests {
     };
     use crate::{
         object_store::{
-            S3RequestConfig,
+            ReplicaLimits, S3RequestConfig,
             admission::MIN_WAIT,
             stats::{LatencyModel, Outcome, Sample},
         },
@@ -928,7 +1068,7 @@ mod tests {
     }
 
     async fn fetch_with_config(
-        downloader: &Downloader<impl Backend<Config = S3RequestConfig>>,
+        downloader: &Downloader<impl Backend<Config = S3RequestConfig, Request = ()>>,
         replicas: &[&str],
         config: &S3RequestConfig,
     ) -> Result<DownloadOutput, DownloadError> {
@@ -936,7 +1076,7 @@ mod tests {
     }
 
     async fn fetch_range(
-        downloader: &Downloader<impl Backend<Config = S3RequestConfig>>,
+        downloader: &Downloader<impl Backend<Config = S3RequestConfig, Request = ()>>,
         replicas: &[&str],
         range: Range<u64>,
         object_size: Option<u64>,
@@ -1304,12 +1444,20 @@ mod tests {
         impl Backend for Buffered {
             type Config = Duration;
             type Replica = usize;
+            type Request = ();
 
             fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
                 self.resolutions.fetch_add(1, Ordering::Relaxed);
                 ["local", "peer"]
                     .iter()
                     .position(|&zone| zone == name.as_ref())
+            }
+
+            fn prepare_request(
+                &self,
+                _: super::PrepareRequest<'_, Self>,
+            ) -> Result<(), &'static str> {
+                Ok(())
             }
 
             async fn read(
@@ -1535,7 +1683,7 @@ mod tests {
                         Priority::Normal,
                         4,
                         start + Duration::from_secs(60),
-                        Duration::from_secs(60),
+                        Some(Duration::from_secs(60)),
                     )
                     .await
                     .unwrap()
@@ -1580,9 +1728,17 @@ mod tests {
         impl Backend for TimedOut {
             type Config = S3RequestConfig;
             type Replica = ();
+            type Request = ();
 
             fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
                 Some(())
+            }
+
+            fn prepare_request(
+                &self,
+                _: super::PrepareRequest<'_, Self>,
+            ) -> Result<(), &'static str> {
+                Ok(())
             }
 
             async fn read(
@@ -1651,9 +1807,14 @@ mod tests {
     impl Backend for DelayedTestBackend {
         type Config = ();
         type Replica = Option<Duration>;
+        type Request = ();
 
         fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
             self.delays.get(name.as_ref()).copied()
+        }
+
+        fn prepare_request(&self, _: super::PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
         }
 
         async fn read(
@@ -1884,6 +2045,7 @@ mod tests {
                 replica_timeout: Some(Duration::from_millis(250)),
                 download_timeout: native_download_timeout,
                 hedge_budget_percent: None,
+                replica_limits: None,
             };
             let native = Downloader {
                 backend: Arc::new(DelayedTestBackend {
@@ -2078,6 +2240,7 @@ mod tests {
                     tokio::time::Instant::now() + Duration::from_millis(budget_ms),
                 ),
                 unmeasured: Duration::from_millis(20),
+                has_escape_peers: false,
                 probe: None,
             }
             .execute(None, async |_| {
@@ -2090,7 +2253,10 @@ mod tests {
             })
             .await;
             assert!(
-                matches!(result, Err(DownloadError::Timeout { .. })),
+                matches!(
+                    result,
+                    Err(super::AcquireError::Download(DownloadError::Timeout { .. }))
+                ),
                 "{result:?}"
             );
             assert_eq!(
@@ -2962,13 +3128,17 @@ mod tests {
             timeline: &RequestTimeline::default(),
             deadline: &ReplicaDeadline::new(tokio::time::Instant::now()),
             unmeasured: Duration::from_millis(5),
+            has_escape_peers: false,
             probe: None,
         }
-        .execute(Some(permit), async |_| {
+        .execute(Some(super::CopyPermit::from_global(permit)), async |_| {
             unreachable!("expired before dispatch")
         })
         .await;
-        assert!(matches!(result, Err(DownloadError::Timeout { .. })));
+        assert!(matches!(
+            result,
+            Err(super::AcquireError::Download(DownloadError::Timeout { .. }))
+        ));
         assert_eq!(script.requests.load(Ordering::SeqCst), 0);
         let local = metrics(&downloader, "local").await;
         assert!(!local.deprioritized);
@@ -3351,7 +3521,7 @@ mod tests {
                         Priority::Normal,
                         4,
                         start + download_timeout,
-                        download_timeout,
+                        Some(download_timeout),
                     )
                     .await
                     .unwrap();
@@ -3423,7 +3593,7 @@ mod tests {
             let (result, elapsed) = tokio::select! {
                 biased;
                 read = read => read,
-                _ = downloader.admission().acquire(Priority::Normal, 4, far, Duration::from_secs(60)) => {
+                _ = downloader.admission().acquire(Priority::Normal, 4, far, Some(Duration::from_secs(60))) => {
                     unreachable!("the only slot stays held")
                 }
             };
@@ -3773,7 +3943,7 @@ mod tests {
                         Priority::Normal,
                         4,
                         start + download_timeout,
-                        download_timeout,
+                        Some(download_timeout),
                     )
                     .await
                     .unwrap();
@@ -4196,6 +4366,7 @@ mod tests {
             backend: downloader.backend.as_ref(),
             config: &config,
             replicas: resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
+            prepared: &(),
         };
         let object = ObjectKey::new("segment").unwrap();
         let range = 0..PAGE_SIZE;
@@ -4230,5 +4401,1308 @@ mod tests {
             assert!(matches!(result, Err(DownloadError::Conflict)), "{result:?}");
             assert_eq!(*ranges_seen.lock(), vec![expected_range]);
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct TrackingState {
+        delays: HashMap<&'static str, Duration>,
+        active: Mutex<HashMap<String, usize>>,
+        max_active: Mutex<HashMap<String, usize>>,
+        calls: Mutex<HashMap<String, usize>>,
+        fail_target: Mutex<Option<&'static str>>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ConcurrencyTrackingBackend(Arc<TrackingState>);
+
+    impl ConcurrencyTrackingBackend {
+        fn new(delays: &[(&'static str, u64)]) -> Self {
+            Self(Arc::new(TrackingState {
+                delays: delays
+                    .iter()
+                    .map(|&(name, ms)| (name, Duration::from_millis(ms)))
+                    .collect(),
+                ..TrackingState::default()
+            }))
+        }
+
+        fn calls(&self, replica: &str) -> usize {
+            self.0.calls.lock().get(replica).copied().unwrap_or(0)
+        }
+
+        fn max_active(&self, replica: &str) -> usize {
+            self.0.max_active.lock().get(replica).copied().unwrap_or(0)
+        }
+
+        fn set_fail(&self, target: Option<&'static str>) {
+            *self.0.fail_target.lock() = target;
+        }
+    }
+
+    struct ActiveGuard<'a>(&'a Mutex<HashMap<String, usize>>, String);
+
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(count) = self.0.lock().get_mut(&self.1) {
+                *count -= 1;
+            }
+        }
+    }
+
+    impl Backend for ConcurrencyTrackingBackend {
+        type Config = ();
+        type Replica = Duration;
+        type Request = ();
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<Duration> {
+            self.0.delays.get(name.as_ref()).copied()
+        }
+
+        fn prepare_request(&self, _: super::PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
+        }
+
+        async fn read(
+            &self,
+            request: super::ReadRequest<'_, Self>,
+        ) -> Result<super::ObjectPiece, DownloadError> {
+            let replica = request.replica_name.to_string();
+            *self.0.calls.lock().entry(replica.clone()).or_default() += 1;
+            let active = {
+                let mut map = self.0.active.lock();
+                let entry = map.entry(replica.clone()).or_default();
+                *entry += 1;
+                *entry
+            };
+            self.0
+                .max_active
+                .lock()
+                .entry(replica.clone())
+                .and_modify(|max| *max = (*max).max(active))
+                .or_insert(active);
+            let _guard = ActiveGuard(&self.0.active, replica.clone());
+            sleep(*request.replica).await;
+            if *self.0.fail_target.lock() == Some(replica.as_str()) {
+                return Err(DownloadError::Unknown("injected failure".to_owned()));
+            }
+            let len = request
+                .object_size
+                .unwrap_or(request.range.end - request.range.start) as usize;
+            Ok(super::ObjectPiece {
+                mtime: 1,
+                data: Bytes::from(vec![b'a'; len]),
+                object_size: len as u64,
+            })
+        }
+    }
+
+    fn replica_list(names: &[&str]) -> ReplicaList {
+        ReplicaList::new(names.iter().map(|n| ReplicaName::new(*n).unwrap())).unwrap()
+    }
+
+    fn capped_downloader(
+        delays: &[(&'static str, u64)],
+        limits: DownloadLimits,
+        replica_limits: ReplicaLimits,
+    ) -> (
+        Downloader<ConcurrencyTrackingBackend>,
+        ConcurrencyTrackingBackend,
+    ) {
+        let backend = ConcurrencyTrackingBackend::new(delays);
+        let downloader = Downloader::new(backend.clone(), limits, Arc::default())
+            .unwrap()
+            .with_replica_limits(replica_limits)
+            .unwrap();
+        (downloader, backend)
+    }
+
+    async fn read_sized(
+        downloader: &Downloader<ConcurrencyTrackingBackend>,
+        replicas: &[&str],
+        key: impl Into<String>,
+        len: u64,
+        object_size: Option<u64>,
+    ) -> Result<DownloadOutput, DownloadError> {
+        downloader
+            .download(
+                &replica_list(replicas),
+                ObjectKey::new(key.into()).unwrap(),
+                &(0..len),
+                object_size,
+                &(),
+            )
+            .await
+    }
+
+    fn cap_one() -> ReplicaLimits {
+        ReplicaLimits {
+            max_inflight_requests: Some(1),
+            ..ReplicaLimits::default()
+        }
+    }
+
+    fn no_hedge_limits() -> DownloadLimits {
+        DownloadLimits {
+            replica_timeout: Duration::from_secs(5),
+            download_timeout: Duration::from_secs(10),
+            hedge_budget_percent: 0,
+            ..DownloadLimits::default()
+        }
+    }
+
+    async fn deprioritize_replica(
+        dl: &Downloader<ConcurrencyTrackingBackend>,
+        backend: &ConcurrencyTrackingBackend,
+        replica: &'static str,
+    ) {
+        backend.set_fail(Some(replica));
+        assert!(
+            read_sized(dl, &[replica], format!("dep-{replica}"), 4096, Some(4096))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_replica_limits_queue_outside_timing_hedging_and_replica_timeout() {
+        let (downloader, backend) = capped_downloader(
+            &[("z0", 40)],
+            DownloadLimits {
+                replica_timeout: Duration::from_millis(60),
+                download_timeout: Duration::from_secs(1),
+                hedge_budget_percent: 100,
+                ..DownloadLimits::default()
+            },
+            ReplicaLimits {
+                max_inflight_requests: Some(4),
+                max_inflight_bytes: Some(8 * MIB),
+                per_request_overhead_bytes: MIB,
+            },
+        );
+
+        // Seed 40ms latency so hedges would fire if local queueing were timed.
+        for i in 0..4 {
+            let out = read_sized(
+                &downloader,
+                &["z0"],
+                format!("seed-{i}"),
+                2 * MIB,
+                Some(2 * MIB),
+            )
+            .await
+            .unwrap();
+            assert!(!out.hedged);
+        }
+
+        // 2 MiB + 1 MiB overhead caps at 2 concurrent (bytes); 128 KiB caps at 4 (slots).
+        for (prefix, size, expected_concurrency) in
+            [("large", 2 * MIB, 2), ("small", 128 * 1024, 4)]
+        {
+            backend.0.max_active.lock().clear();
+            let futs = (0..6).map(|i| {
+                read_sized(
+                    &downloader,
+                    &["z0"],
+                    format!("{prefix}-{i}"),
+                    size,
+                    Some(size),
+                )
+            });
+            for out in futures::future::join_all(futs).await {
+                assert!(!out.expect("queued read succeeds").hedged);
+            }
+            assert_eq!(backend.max_active("z0"), expected_concurrency, "{prefix}");
+        }
+
+        let mut observed = None;
+        downloader.observe_replica_metrics(|r, m| {
+            if r.as_ref() == "z0" {
+                observed = Some(m.clone());
+            }
+        });
+        let m = observed.unwrap();
+        assert_eq!(m.error_rate, 0.0);
+        assert!(!m.deprioritized);
+        let median_1m = m
+            .request
+            .unwrap()
+            .sizes
+            .iter()
+            .find(|s| s.bytes == MIB)
+            .unwrap()
+            .quantiles[0];
+        assert!(
+            median_1m <= Duration::from_millis(50),
+            "queue polluted latency: {median_1m:?}"
+        );
+
+        // Unsized 16 MiB page read exceeds 8 MiB per-replica cap immediately.
+        let oversized = read_sized(&downloader, &["z0"], "unsized", PAGE_SIZE, None).await;
+        assert!(matches!(
+            oversized,
+            Err(DownloadError::AdmissionExhausted { requested_bytes, limit_bytes })
+                if requested_bytes == PAGE_SIZE + MIB && limit_bytes == 8 * MIB
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_replica_saturation_steers_simultaneous_burst_to_healthy_peer_only() {
+        let (downloader, backend) = capped_downloader(
+            &[("z0", 10), ("z1", 20)],
+            DownloadLimits {
+                replica_timeout: Duration::from_millis(250),
+                download_timeout: Duration::from_secs(1),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            ReplicaLimits {
+                max_inflight_requests: Some(2),
+                ..ReplicaLimits::default()
+            },
+        );
+
+        let used: Vec<_> = futures::future::join_all((0..4).map(|i| {
+            read_sized(
+                &downloader,
+                &["z0", "z1"],
+                format!("burst-{i}"),
+                4096,
+                Some(4096),
+            )
+        }))
+        .await
+        .into_iter()
+        .map(|r| r.unwrap().used_replica_idx)
+        .collect();
+        assert_eq!(used.iter().filter(|&&idx| idx == 0).count(), 2);
+        assert_eq!(used.iter().filter(|&&idx| idx == 1).count(), 2);
+        assert_eq!((backend.max_active("z0"), backend.max_active("z1")), (2, 2));
+
+        // Deprioritize z1: burst past z0's cap queues on z0 instead of steering to z1.
+        backend.set_fail(Some("z1"));
+        assert!(
+            read_sized(&downloader, &["z1"], "fail-z1", 4096, Some(4096))
+                .await
+                .is_err()
+        );
+        backend.set_fail(None);
+        let z1_before = backend.calls("z1");
+
+        for res in futures::future::join_all((0..4).map(|i| {
+            read_sized(
+                &downloader,
+                &["z0", "z1"],
+                format!("queued-{i}"),
+                4096,
+                Some(4096),
+            )
+        }))
+        .await
+        {
+            assert_eq!(res.unwrap().used_replica_idx, 0);
+        }
+        assert_eq!(backend.calls("z1"), z1_before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_saturation_timeout_and_oversized_interact_cleanly_with_replica_limits() {
+        let limits = DownloadLimits {
+            max_inflight_requests: 1,
+            max_inflight_bytes: 4096,
+            replica_timeout: Duration::from_millis(150),
+            download_timeout: Duration::from_millis(200),
+            hedge_budget_percent: 0,
+            ..DownloadLimits::default()
+        };
+        let (downloader, backend) = capped_downloader(&[("z0", 10), ("z1", 10)], limits, cap_one());
+        let ra = downloader.scheduler.replica_admission.as_ref().unwrap();
+        let z0 = ReplicaName::new("z0").unwrap();
+
+        // 1) Globally oversized fails immediately even while z0's replica slot is saturated.
+        let hold_z0 = ra.try_acquire(&z0, 512).unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            read_sized(&downloader, &["z0"], "big", 8192, Some(8192)).await,
+            Err(DownloadError::AdmissionExhausted {
+                requested_bytes: 8192,
+                limit_bytes: 4096
+            })
+        ));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        drop(hold_z0);
+
+        // 2) Brief global saturation queues on z0 without spilling to z1.
+        let held = downloader
+            .admission()
+            .try_acquire(Priority::Normal, 1024)
+            .unwrap();
+        let (out, ()) = tokio::join!(
+            read_sized(&downloader, &["z0", "z1"], "global-wait", 1024, Some(1024)),
+            async {
+                sleep(Duration::from_millis(20)).await;
+                drop(held);
+            }
+        );
+        assert_eq!((out.unwrap().used_replica_idx, backend.calls("z1")), (0, 0));
+
+        // 3) Global admission timeout does not fall back and releases z0's replica permit.
+        let _hold = downloader
+            .admission()
+            .try_acquire(Priority::Normal, 1024)
+            .unwrap();
+        let err = read_sized(&downloader, &["z0", "z1"], "timeout", 1024, Some(1024))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::AdmissionTimeout), "{err:?}");
+        assert_eq!(backend.calls("z1"), 0);
+        assert!(ra.try_acquire(&z0, 1024).is_some(), "replica permit leaked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_replica_timeout_falls_back_neutral_and_saturated_peers_tiebreak_by_queue() {
+        let (downloader, _) = capped_downloader(
+            &[("z0", 300), ("z1", 10)],
+            DownloadLimits {
+                replica_timeout: Duration::from_millis(200),
+                download_timeout: Duration::from_millis(350),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            cap_one(),
+        );
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let ra = Arc::clone(downloader.scheduler.replica_admission.as_ref().unwrap());
+
+        // Per-replica timeout on z0 falls back to z1 without penalizing z0's health.
+        let hold_z0 = ra.try_acquire(&z0, 4096).unwrap();
+        let hold_z1 = ra.try_acquire(&z1, 4096).unwrap();
+        let (res, ()) = tokio::join!(
+            read_sized(&downloader, &["z0", "z1"], "fallback", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(20)).await;
+                drop(hold_z1);
+            }
+        );
+        assert_eq!(res.unwrap().used_replica_idx, 1);
+        downloader.observe_replica_metrics(|r, m| {
+            if r.as_ref() == "z0" {
+                assert!(m.error_rate == 0.0 && !m.deprioritized);
+            }
+        });
+        drop(hold_z0);
+
+        // When both replicas are saturated with equal latency, shorter wait queue wins.
+        seed_latency(&downloader, "z0", 10);
+        seed_latency(&downloader, "z1", 10);
+        let hold_z0 = ra.try_acquire(&z0, 4096).unwrap();
+        let hold_z1 = ra.try_acquire(&z1, 4096).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let waiter = tokio::spawn({
+            let (ra, z0) = (Arc::clone(&ra), z0.clone());
+            async move { ra.acquire(&z0, 4096, deadline).await }
+        });
+        tokio::task::yield_now().await;
+        let (res, ()) = tokio::join!(
+            read_sized(&downloader, &["z0", "z1"], "tiebreak", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(10)).await;
+                drop((hold_z1, hold_z0));
+            }
+        );
+        assert_eq!(res.unwrap().used_replica_idx, 1);
+        let _ = waiter.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_probe_hedge_and_overloaded_fallback_respect_per_replica_headroom() {
+        let base_limits = DownloadLimits {
+            replica_timeout: Duration::from_millis(400),
+            download_timeout: Duration::from_secs(1),
+            hedge_budget_percent: 0,
+            ..DownloadLimits::default()
+        };
+
+        // 1) Recovery probe on [z0, z1, z2] with cap=1 uses pre-reserved z1, not z2.
+        let (dl, backend) =
+            capped_downloader(&[("z0", 5), ("z1", 10), ("z2", 20)], base_limits, cap_one());
+        seed_latency(&dl, "z1", 10);
+        seed_latency(&dl, "z2", 20);
+        backend.set_fail(Some("z0"));
+        assert!(
+            read_sized(&dl, &["z0"], "deprioritize", 4096, Some(4096))
+                .await
+                .is_err()
+        );
+        sleep(Duration::from_secs(60)).await;
+        let out = read_sized(&dl, &["z0", "z1", "z2"], "probe", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                out.primary_replica_idx,
+                out.used_replica_idx,
+                backend.calls("z2")
+            ),
+            (0, 1, 0)
+        );
+
+        // 2) Early hedge skips saturated z1 to z2, and suppresses same-replica hedge when all full.
+        let (dl, backend) = capped_downloader(
+            &[("z0", 200), ("z1", 5), ("z2", 5)],
+            DownloadLimits {
+                hedge_budget_percent: 100,
+                ..base_limits
+            },
+            cap_one(),
+        );
+        for (r, ms) in [("z0", 10), ("z1", 12), ("z2", 20)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(r).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let ra = dl.scheduler.replica_admission.as_ref().unwrap();
+        let _hold_z1 = ra
+            .try_acquire(&ReplicaName::new("z1").unwrap(), 4096)
+            .unwrap();
+        let out = read_sized(&dl, &["z0", "z1", "z2"], "hedge", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.hedged, out.used_replica_idx, backend.calls("z1")),
+            (true, 2, 0)
+        );
+
+        let _hold_z2 = ra
+            .try_acquire(&ReplicaName::new("z2").unwrap(), 4096)
+            .unwrap();
+        let z0_before = backend.calls("z0");
+        let out = read_sized(&dl, &["z0", "z1", "z2"], "no-hedge", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.hedged, out.used_replica_idx, backend.calls("z0")),
+            (false, 0, z0_before + 1)
+        );
+
+        // 3) all_overloaded fallback skips ReplicaFull z1 to z2.
+        let (dl, backend) =
+            capped_downloader(&[("z0", 5), ("z1", 5), ("z2", 5)], base_limits, cap_one());
+        let timeline = RequestTimeline::default();
+        for (r, ms) in [("z0", 10), ("z1", 12), ("z2", 20)] {
+            let name = ReplicaName::new(r).unwrap();
+            dl.scheduler.stats.seed_latency(&name, ms);
+            dl.scheduler
+                .stats
+                .begin(&name, None, &timeline, 4, Duration::from_secs(1))
+                .complete(Outcome::Overload);
+        }
+        backend.set_fail(Some("z0"));
+        let ra = dl.scheduler.replica_admission.as_ref().unwrap();
+        let _hold_z1 = ra
+            .try_acquire(&ReplicaName::new("z1").unwrap(), 4096)
+            .unwrap();
+        let out = read_sized(&dl, &["z0", "z1", "z2"], "overload", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!((out.used_replica_idx, backend.calls("z1")), (2, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_backup_keeps_global_slot_on_reroute_and_global_overload_sheds_fast() {
+        // 1) Even without ReplicaLimits, a recovery probe that reroutes mid-probe keeps its
+        // reserved global slot instead of rejoining a saturated global queue.
+        let (dl, backend) = capped_downloader(
+            &[("z0", 10), ("z1", 10), ("z2", 25)],
+            DownloadLimits {
+                max_inflight_bytes: 2 * 4096,
+                ..no_hedge_limits()
+            },
+            ReplicaLimits::default(),
+        );
+        assert!(dl.scheduler.replica_admission.is_none());
+        seed_latency(&dl, "z1", 10);
+        seed_latency(&dl, "z2", 25);
+        deprioritize_replica(&dl, &backend, "z0").await;
+        sleep(Duration::from_secs(60)).await;
+
+        let z1 = ReplicaName::new("z1").unwrap();
+        let start = tokio::time::Instant::now();
+        let probe_read = read_sized(&dl, &["z0", "z1", "z2"], "probe-reroute", 4096, Some(4096));
+        let blocker = async {
+            // Queue a global waiter behind the probe's two permits, then deprioritize z1
+            // while z0's probe is still in flight.
+            sleep(Duration::from_millis(2)).await;
+            let adm = Arc::clone(dl.admission());
+            let waiter = tokio::spawn(async move {
+                let _hold = adm
+                    .acquire(
+                        Priority::Normal,
+                        4096,
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                sleep(Duration::from_secs(1)).await;
+            });
+            tokio::task::yield_now().await;
+            let timeline = RequestTimeline::default();
+            dl.scheduler
+                .stats
+                .begin(&z1, None, &timeline, 4096, Duration::from_millis(50))
+                .complete(Outcome::Failure);
+            waiter.abort_handle()
+        };
+        let (out, waiter) = tokio::join!(probe_read, blocker);
+        let elapsed = start.elapsed();
+        let out = out.unwrap();
+        assert_eq!((out.primary_replica_idx, out.used_replica_idx), (0, 2));
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "fallback lost global backup slot and waited {elapsed:?}"
+        );
+        waiter.abort();
+
+        // 2) With ReplicaLimits enabled, global overload still sheds via the standing-queue
+        // limit (~100 ms) instead of holding a replica slot and stalling for download_timeout.
+        let (dl, _) = capped_downloader(
+            &[("z0", 10)],
+            DownloadLimits {
+                max_inflight_bytes: 4096,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        read_sized(&dl, &["z0"], "warm", 4096, Some(4096))
+            .await
+            .unwrap();
+        let z0 = ReplicaName::new("z0").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let _hold_global = dl.admission().try_acquire(Priority::Normal, 4096).unwrap();
+
+        let first = tokio::spawn({
+            let dl = dl.clone();
+            async move { read_sized(&dl, &["z0"], "q1", 4096, Some(4096)).await }
+        });
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            ra.headroom(&z0, 4096).has_headroom,
+            "globally queued read must not hold a replica slot"
+        );
+        let t2 = tokio::time::Instant::now();
+        let err = read_sized(&dl, &["z0"], "q2", 4096, Some(4096))
+            .await
+            .unwrap_err();
+        let shed_elapsed = t2.elapsed();
+        assert!(matches!(err, DownloadError::AdmissionTimeout), "{err:?}");
+        assert!(
+            shed_elapsed <= Duration::from_millis(150),
+            "expected standing-queue shed near 100 ms, got {shed_elapsed:?}"
+        );
+        first.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_replica_queue_escapes_to_free_peer_and_fast_primary_avoids_slow_spill() {
+        let base_limits = no_hedge_limits();
+
+        // 1) When all replicas are full and primary z0 stalls while z1 frees at 5 ms,
+        // non-final queue wait caps at allowance.max(MIN_WAIT) (~100 ms) and falls back to z1.
+        let (dl, _) = capped_downloader(&[("z0", 10), ("z1", 10)], base_limits, cap_one());
+        read_sized(&dl, &["z0"], "warm-z0", 4096, Some(4096))
+            .await
+            .unwrap();
+        read_sized(&dl, &["z1"], "warm-z1", 4096, Some(4096))
+            .await
+            .unwrap();
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let _stall_z0 = ra.try_acquire(&z0, 4096).unwrap();
+        let hold_z1 = ra.try_acquire(&z1, 4096).unwrap();
+        let start = tokio::time::Instant::now();
+        let (out, ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "escape", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(5)).await;
+                drop(hold_z1);
+            }
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(out.unwrap().used_replica_idx, 1);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "stalled queue waited {elapsed:?} instead of escaping promptly"
+        );
+
+        // 2) A 2-request burst on a fast 5 ms primary queues on z0 (~10 ms) instead of
+        // spilling to a feasible 2 s peer.
+        let (dl, backend) = capped_downloader(&[("z0", 5), ("z1", 2000)], base_limits, cap_one());
+        read_sized(&dl, &["z0"], "warm-fast", 4096, Some(4096))
+            .await
+            .unwrap();
+        read_sized(&dl, &["z1"], "warm-slow", 4096, Some(4096))
+            .await
+            .unwrap();
+        let z1_before = backend.calls("z1");
+        let start = tokio::time::Instant::now();
+        let (a, b) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "b1", 4096, Some(4096)),
+            read_sized(&dl, &["z0", "z1"], "b2", 4096, Some(4096)),
+        );
+        assert_eq!(
+            (a.unwrap().used_replica_idx, b.unwrap().used_replica_idx),
+            (0, 0)
+        );
+        assert_eq!(backend.calls("z1"), z1_before);
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "burst spilled to slow peer: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn high_concurrency_primary_retains_microbursts_and_spills_deep_queue() {
+        // High-concurrency local primary retains brief microbursts (10 ms / 8 = 1.25 ms wait <
+        // 12 ms * 1.5 = 18 ms peer) and spills once queue wait exceeds the locality margin.
+        let (dl, backend) = capped_downloader(
+            &[("z0", 10), ("z1", 12)],
+            no_hedge_limits(),
+            ReplicaLimits {
+                max_inflight_requests: Some(8),
+                ..ReplicaLimits::default()
+            },
+        );
+        read_sized(&dl, &["z0"], "warm-hc-z0", 4096, Some(4096))
+            .await
+            .unwrap();
+        read_sized(&dl, &["z1"], "warm-hc-z1", 4096, Some(4096))
+            .await
+            .unwrap();
+        let z0 = ReplicaName::new("z0").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let mut holds: Vec<_> = (0..8).map(|_| ra.try_acquire(&z0, 4096).unwrap()).collect();
+        let z1_before = backend.calls("z1");
+        let hold_to_drop = holds.pop().unwrap();
+        let (micro, ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "microburst", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(2)).await;
+                drop(hold_to_drop);
+            }
+        );
+        assert_eq!(
+            (micro.unwrap().used_replica_idx, backend.calls("z1")),
+            (0, z1_before)
+        );
+
+        // Re-fill the 8th slot and queue 7 waiters: wait = 10ms * 8 / 8 = 10ms -> 20ms > 18ms ->
+        // spills.
+        holds.push(ra.try_acquire(&z0, 4096).unwrap());
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let waiters: Vec<_> = (0..7)
+            .map(|_| {
+                let (ra, z0) = (Arc::clone(&ra), z0.clone());
+                tokio::spawn(async move { ra.acquire(&z0, 4096, wait_deadline).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let spilled = read_sized(&dl, &["z0", "z1"], "deep-queue", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(spilled.used_replica_idx, 1);
+        for w in waiters {
+            w.abort();
+        }
+        drop(holds);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bad_peer_does_not_fail_healthy_queue_and_probe_recovers_under_full_winner() {
+        // 1) Burst on healthy z0 (cap 2) with deprioritized/down z1 succeeds without spilling
+        // into z1 or cutting wait short.
+        let (dl, backend) = capped_downloader(
+            &[("z0", 50), ("z1", 50)],
+            no_hedge_limits(),
+            ReplicaLimits {
+                max_inflight_requests: Some(2),
+                ..ReplicaLimits::default()
+            },
+        );
+        deprioritize_replica(&dl, &backend, "z1").await;
+        let z1_before = backend.calls("z1");
+        let results = futures::future::join_all(
+            (0..12).map(|i| read_sized(&dl, &["z0", "z1"], format!("burst-{i}"), 4096, Some(4096))),
+        )
+        .await;
+        for res in results {
+            assert_eq!(res.unwrap().used_replica_idx, 0);
+        }
+        assert_eq!(backend.calls("z1"), z1_before);
+
+        // 2) Recovery probe runs on idle deprioritized z0 even when healthy winner z1 is full.
+        let (dl, backend) =
+            capped_downloader(&[("z0", 10), ("z1", 10)], no_hedge_limits(), cap_one());
+        seed_latency(&dl, "z1", 10);
+        deprioritize_replica(&dl, &backend, "z0").await;
+        backend.set_fail(None);
+        sleep(Duration::from_secs(60)).await;
+        let z1 = ReplicaName::new("z1").unwrap();
+        let _hold_z1 = dl
+            .scheduler
+            .replica_admission
+            .as_ref()
+            .unwrap()
+            .try_acquire(&z1, 4096)
+            .unwrap();
+        let out = read_sized(&dl, &["z0", "z1"], "probe-full-winner", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!((out.primary_replica_idx, out.used_replica_idx), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_rescue_on_saturated_replica_preserves_probe_backup_slot() {
+        let (dl, backend) = capped_downloader(
+            &[("z0", 5_000), ("z1", 200), ("z2", 300)],
+            DownloadLimits {
+                max_inflight_requests: 3,
+                replica_timeout: Duration::from_secs(1),
+                download_timeout: Duration::from_secs(1),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            cap_one(),
+        );
+        seed_latency(&dl, "z1", 200);
+        seed_latency(&dl, "z2", 300);
+        backend.set_fail(Some("z0"));
+        let z0 = ReplicaName::new("z0").unwrap();
+        dl.scheduler
+            .stats
+            .begin(
+                &z0,
+                None,
+                &RequestTimeline::default(),
+                4096,
+                Duration::from_millis(50),
+            )
+            .complete(Outcome::Failure);
+        backend.set_fail(None);
+        sleep(Duration::from_secs(60)).await;
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let _hold_z1 = ra
+            .try_acquire(&ReplicaName::new("z1").unwrap(), 4096)
+            .unwrap();
+        // Saturate the 3rd global slot with a queued unrelated waiter once probe+backup reserve 2.
+        let global = Arc::clone(dl.admission());
+        let hold_g = global.try_acquire(Priority::Normal, 4096).unwrap();
+        let dl_probe = dl.clone();
+        let probe_task = tokio::spawn(async move {
+            read_sized(
+                &dl_probe,
+                &["z0", "z1", "z2"],
+                "rescue-keep",
+                4096,
+                Some(4096),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        // Release the 1 global slot and queue a waiter behind the probe+backup's 2 global permits.
+        drop(hold_g);
+        let blocker = tokio::spawn({
+            let global = Arc::clone(&global);
+            async move {
+                let _p = global
+                    .acquire(
+                        Priority::Normal,
+                        4096,
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .await;
+                sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let out = probe_task
+            .await
+            .unwrap()
+            .expect("backup z2 completes using reserved slot");
+        assert_eq!((out.primary_replica_idx, out.used_replica_idx), (0, 2));
+        blocker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_replica_wait_caps_sustained_overload_while_absorbing_short_burst() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 50), ("z1", 50)],
+            no_hedge_limits(),
+            ReplicaLimits {
+                max_inflight_requests: Some(2),
+                ..ReplicaLimits::default()
+            },
+        );
+        seed_latency(&dl, "z0", 50);
+        seed_latency(&dl, "z1", 50);
+
+        // Short burst fitting inside the 1s final wait cap completes without shedding.
+        let mut burst = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let dl = dl.clone();
+            burst.spawn(async move {
+                read_sized(&dl, &["z0", "z1"], &format!("burst-{i}"), 4096, Some(4096)).await
+            });
+        }
+        while let Some(res) = burst.join_next().await {
+            res.unwrap().expect("short burst within 1s cap succeeds");
+        }
+
+        // Sustained backlog exceeding the 1s cap sheds excess reads near 1s rather than queueing
+        // up to the 10s download timeout.
+        let start = tokio::time::Instant::now();
+        let mut overload = tokio::task::JoinSet::new();
+        for i in 0..120 {
+            let dl = dl.clone();
+            overload.spawn(async move {
+                let res = read_sized(
+                    &dl,
+                    &["z0", "z1"],
+                    &format!("overload-{i}"),
+                    4096,
+                    Some(4096),
+                )
+                .await;
+                (res, start.elapsed())
+            });
+        }
+        let mut succeeded = 0usize;
+        let mut shed = 0usize;
+        let mut max_elapsed = Duration::ZERO;
+        while let Some(res) = overload.join_next().await {
+            let (out, elapsed) = res.unwrap();
+            max_elapsed = max_elapsed.max(elapsed);
+            match out {
+                Ok(_) => succeeded += 1,
+                Err(DownloadError::AdmissionTimeout) => shed += 1,
+                Err(other) => panic!("unexpected error under overload: {other:?}"),
+            }
+        }
+        assert!(
+            succeeded >= 40,
+            "expected useful throughput, got {succeeded}"
+        );
+        assert!(shed > 0, "expected excess backlog to shed near 1s");
+        assert!(
+            max_elapsed < Duration::from_millis(1_300),
+            "expected overload waits bounded near 1s cap, got {max_elapsed:?}"
+        );
+
+        // Single saturated replica sheds right at the 1s cap instead of requeueing for 2s.
+        let (dl1, backend1) = capped_downloader(&[("local", 3_000)], no_hedge_limits(), cap_one());
+        seed_latency(&dl1, "local", 10);
+        let mut active = Box::pin(read_sized(&dl1, &["local"], "active", 4, Some(4)));
+        assert!(futures::poll!(active.as_mut()).is_pending());
+        let start = tokio::time::Instant::now();
+        let err = read_sized(&dl1, &["local"], "queued", 4, Some(4))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::AdmissionTimeout), "{err:?}");
+        assert_eq!(backend1.calls("local"), 1);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_retry_outranks_requeue_on_saturated_replica() {
+        #[derive(Debug, Default)]
+        struct TransientPeer {
+            peer_calls: AtomicUsize,
+        }
+        impl Backend for TransientPeer {
+            type Config = ();
+            type Replica = ();
+            type Request = ();
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+                Some(())
+            }
+            fn prepare_request(
+                &self,
+                _: super::PrepareRequest<'_, Self>,
+            ) -> Result<(), &'static str> {
+                Ok(())
+            }
+            async fn read(
+                &self,
+                request: super::ReadRequest<'_, Self>,
+            ) -> Result<super::ObjectPiece, DownloadError> {
+                if request.replica_name.as_ref() == "local" {
+                    if &**request.object == "target" {
+                        return Err(DownloadError::NoSuchKey);
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                } else {
+                    sleep(Duration::from_millis(5)).await;
+                    request.received_headers(4);
+                    sleep(Duration::from_millis(5)).await;
+                    if self.peer_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(DownloadError::BodyStreaming("transient".to_owned()));
+                    }
+                }
+                Ok(super::ObjectPiece {
+                    mtime: 1,
+                    object_size: 4,
+                    data: Bytes::from_static(b"data"),
+                })
+            }
+        }
+        let dl = Downloader::new(
+            TransientPeer::default(),
+            DownloadLimits {
+                replica_timeout: Duration::from_millis(250),
+                download_timeout: Duration::from_secs(5),
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            Arc::default(),
+        )
+        .unwrap()
+        .with_replica_limits(cap_one())
+        .unwrap();
+        for (r, t) in [("local", 5), ("peer", 15)] {
+            dl.scheduler
+                .stats
+                .seed(&ReplicaName::new(r).unwrap(), Sample::from_millis(t, 4, 1));
+        }
+        let local = replica_list(&["local"]);
+        let both = replica_list(&["local", "peer"]);
+        let (bg1, bg2, res) = tokio::join!(
+            biased;
+            dl.download(&local, ObjectKey::new("bg-1").unwrap(), &(0..4), Some(4), &()),
+            dl.download(&local, ObjectKey::new("bg-2").unwrap(), &(0..4), Some(4), &()),
+            dl.download(&both, ObjectKey::new("target").unwrap(), &(0..4), Some(4), &()),
+        );
+        bg1.unwrap();
+        bg2.unwrap();
+        assert_eq!(res.expect("peer body retry succeeds").used_replica_idx, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn escape_fallback_preserves_hedging_and_rescues_back_to_primary() {
+        // 1) After primary z0 exits via local ReplicaTimeout, fallback z1 keeps early hedging and
+        // can hedge straight back to z0 once z0 frees up instead of hanging for replica_timeout.
+        let (dl_h, _) = capped_downloader(
+            &[("z0", 10), ("z1", 6_000)],
+            DownloadLimits {
+                replica_timeout: Duration::from_secs(5),
+                download_timeout: Duration::from_secs(10),
+                hedge_budget_percent: 100,
+                ..DownloadLimits::default()
+            },
+            cap_one(),
+        );
+        for (r, ms) in [("z0", 10), ("z1", 20)] {
+            dl_h.scheduler.stats.seed(
+                &ReplicaName::new(r).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let z0 = ReplicaName::new("z0").unwrap();
+        let hold_z0 = dl_h
+            .scheduler
+            .replica_admission
+            .as_ref()
+            .unwrap()
+            .try_acquire(&z0, 4096)
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let (out, ()) = tokio::join!(
+            read_sized(&dl_h, &["z0", "z1"], "hedge-back", 4096, Some(4096)),
+            async {
+                // Free z0 just after the 100ms escape wait while z1 is hung.
+                sleep(Duration::from_millis(110)).await;
+                drop(hold_z0);
+            }
+        );
+        let elapsed = start.elapsed();
+        let out = out.expect("hedges back to freed z0");
+        assert_eq!((out.hedged, out.used_replica_idx), (true, 0));
+        let hedge = out.hedge.expect("early hedge won");
+        assert_eq!(
+            (out.primary_replica_idx, hedge.same_replica, hedge.won),
+            (1, false, true)
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected prompt hedge back to freed primary, got {elapsed:?}"
+        );
+
+        // 2) Even with hedging disabled and both fallbacks hung, deadline rescue recovers via z0.
+        let (dl_r, _) = capped_downloader(
+            &[("z0", 10), ("z1", 20_000), ("z2", 20_000)],
+            no_hedge_limits(),
+            cap_one(),
+        );
+        for (r, ms) in [("z0", 10), ("z1", 20), ("z2", 20)] {
+            dl_r.scheduler.stats.seed(
+                &ReplicaName::new(r).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let hold_z0 = dl_r
+            .scheduler
+            .replica_admission
+            .as_ref()
+            .unwrap()
+            .try_acquire(&z0, 4096)
+            .unwrap();
+        let (out, ()) = tokio::join!(
+            read_sized(&dl_r, &["z0", "z1", "z2"], "rescue-back", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(150)).await;
+                drop(hold_z0);
+            }
+        );
+        assert_eq!(
+            out.expect("rescues via freed primary z0").used_replica_idx,
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_wait_allows_freed_escaped_replica_bounds_deprioritized_and_preserves_short_queue()
+     {
+        // 1) z0 frees after escape while z1 stays saturated: immediate fallback recovers via z0.
+        let (dl, _) = capped_downloader(&[("z0", 10), ("z1", 10)], no_hedge_limits(), cap_one());
+        for (name, ms) in [("z0", 10), ("z1", 10)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let hold_z0 = ra
+            .try_acquire(&ReplicaName::new("z0").unwrap(), 4096)
+            .unwrap();
+        let _hold_z1 = ra
+            .try_acquire(&ReplicaName::new("z1").unwrap(), 4096)
+            .unwrap();
+        let (out, ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "freed-z0", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(150)).await;
+                drop(hold_z0);
+            }
+        );
+        assert_eq!(out.expect("recovers via freed z0").used_replica_idx, 0);
+
+        // 2) Two full deprioritized peers do not multiply the 1s final wait cap.
+        let (dl, backend) = capped_downloader(
+            &[("z0", 10), ("z1", 10), ("z2", 10)],
+            no_hedge_limits(),
+            cap_one(),
+        );
+        for name in ["z1", "z2"] {
+            deprioritize_replica(&dl, &backend, name).await;
+        }
+        backend.set_fail(None);
+        dl.scheduler.stats.seed(
+            &ReplicaName::new("z0").unwrap(),
+            Sample::from_millis(10, 4096, 0),
+        );
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let _holds = ["z0", "z1", "z2"]
+            .map(|r| ra.try_acquire(&ReplicaName::new(r).unwrap(), 4096).unwrap());
+        let start = tokio::time::Instant::now();
+        let err = read_sized(&dl, &["z0", "z1", "z2"], "dep-full", 4096, Some(4096))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::AdmissionTimeout), "{err:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1_300),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // 3) Unqueued predicted-wait rejection on deep peer z1 does not burn z0's final wait cap.
+        let (dl, _) = capped_downloader(&[("z0", 50), ("z1", 400)], no_hedge_limits(), cap_one());
+        for (name, ms) in [("z0", 50), ("z1", 400)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let mut bg = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let dl = dl.clone();
+            bg.spawn(async move {
+                let _ = read_sized(&dl, &["z1"], format!("z1-{i}"), 4096, Some(4096)).await;
+            });
+        }
+        sleep(Duration::from_millis(700)).await;
+        for i in 0..8 {
+            let dl = dl.clone();
+            bg.spawn(async move {
+                let _ = read_sized(&dl, &["z0"], format!("z0-{i}"), 4096, Some(4096)).await;
+            });
+        }
+        sleep(Duration::from_millis(155)).await;
+        let out = read_sized(&dl, &["z0", "z1"], "short-q", 4096, Some(4096))
+            .await
+            .expect("z0 drains within 1s after z1 unqueued rejection");
+        assert_eq!(out.used_replica_idx, 0);
+        bg.abort_all();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_full_body_retry_still_falls_back_to_escaped_primary() {
+        use crate::object_store::admission::try_acquire_copy;
+
+        let (dl, script) = scripted_downloader([("peer", 5, 5, true), ("local", 5, 5, false)]);
+        let dl = dl
+            .with_test_limits(DownloadLimits {
+                max_inflight_requests: 2,
+                high_priority_reserve_percent: 0,
+                ..no_hedge_limits()
+            })
+            .unwrap()
+            .with_replica_limits(cap_one())
+            .unwrap();
+        for (r, ms) in [("local", 5), ("peer", 15)] {
+            seed(&dl, r, Sample::from_millis(ms, 4, 1));
+        }
+        let local = ReplicaName::new("local").unwrap();
+        let hold = try_acquire_copy(
+            dl.admission(),
+            Priority::Normal,
+            dl.scheduler.replica_admission.as_deref(),
+            &local,
+            4,
+        )
+        .into_permit()
+        .unwrap();
+        let start = tokio::time::Instant::now();
+        let config = S3RequestConfig::default();
+        let (out, (), ()) = tokio::join!(
+            fetch_with_config(&dl, &["local", "peer"], &config),
+            async {
+                sleep(Duration::from_millis(105)).await;
+                assert_eq!(script.requests.load(Ordering::SeqCst), 1);
+                let permit = dl
+                    .admission()
+                    .acquire(
+                        Priority::Normal,
+                        4,
+                        start + Duration::from_secs(1),
+                        Some(MIN_WAIT),
+                    )
+                    .await
+                    .unwrap();
+                sleep(Duration::from_millis(30)).await;
+                drop(permit);
+            },
+            async {
+                sleep(Duration::from_millis(115)).await;
+                drop(hold);
+            }
+        );
+        assert_eq!(out.expect("falls back to local").used_replica_idx, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_untried_replica_prevents_false_miss_after_final_wait() {
+        for (download_timeout, local_ms) in [
+            (Duration::from_secs(10), 10),
+            (Duration::from_millis(1200), 140),
+        ] {
+            let (dl, script) =
+                scripted_downloader([("peer", 60, 0, false), ("local", local_ms, 0, false)]);
+            script.service_errors.lock().extend([(0, 404), (1, 404)]);
+            let dl = dl
+                .with_test_limits(DownloadLimits {
+                    download_timeout,
+                    ..no_hedge_limits()
+                })
+                .unwrap()
+                .with_replica_limits(cap_one())
+                .unwrap();
+            for name in ["local", "peer", "other"] {
+                seed_latency(&dl, name, 10);
+            }
+            for name in ["peer", "other"] {
+                record_outcome(&dl, name, Outcome::Failure);
+            }
+            let ra = dl.scheduler.replica_admission.as_ref().unwrap();
+            let local = ra
+                .try_acquire(&ReplicaName::new("local").unwrap(), 4)
+                .unwrap();
+            let _other = ra
+                .try_acquire(&ReplicaName::new("other").unwrap(), 4)
+                .unwrap();
+            let config = S3RequestConfig::default();
+            let (out, ()) = tokio::join!(
+                fetch_with_config(&dl, &["local", "peer", "other"], &config),
+                async {
+                    sleep(Duration::from_millis(1020)).await;
+                    drop(local);
+                }
+            );
+            assert!(
+                matches!(out, Err(DownloadError::AdmissionTimeout)),
+                "download_timeout={download_timeout:?}: {out:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requeued_final_wait_still_allows_hedge_to_newly_freed_replica() {
+        let (dl, backend) = capped_downloader(
+            &[("z0", 10), ("z1", 6000)],
+            DownloadLimits {
+                hedge_budget_percent: 100,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        for (name, ms) in [("z0", 10), ("z1", 20)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let hold_z0 = ra
+            .try_acquire(&ReplicaName::new("z0").unwrap(), 4096)
+            .unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let hold_z1 = ra.try_acquire(&z1, 4096).unwrap();
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut waiters: Vec<_> = (0..6)
+            .map(|_| Box::pin(ra.acquire(&z1, 4096, wait_deadline)))
+            .collect();
+        for w in &mut waiters {
+            assert!(futures::poll!(w.as_mut()).is_pending());
+        }
+        // Establish a 400 ms departure interval so z1 initially rejects even a final wait.
+        drop(waiters.pop());
+        sleep(Duration::from_millis(400)).await;
+        drop(waiters.pop());
+        let (out, (), ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "available", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(300)).await;
+                drop(waiters);
+                drop(hold_z1);
+            },
+            async {
+                sleep(Duration::from_millis(1110)).await;
+                assert_eq!(backend.calls("z1"), 1);
+                drop(hold_z0);
+            }
+        );
+        let out = out.expect("hedges back to freed z0 after requeued final timeout");
+        assert_eq!((out.hedged, out.used_replica_idx), (true, 0));
     }
 }

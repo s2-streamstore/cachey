@@ -9,12 +9,10 @@ use std::{
 
 use bytes::Bytes;
 use bytesize::ByteSize;
-use parking_lot::{Condvar, Mutex};
-use prometheus::{
-    HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
-    register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
-    register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
+use metrics::{
+    Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
+use parking_lot::{Condvar, Mutex};
 use tracing::info;
 
 mod disk;
@@ -40,10 +38,83 @@ const TARGET_SHARD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SHARDS: usize = 16;
 const FIXED_ENTRY_OVERHEAD: usize = 256;
 
-const DISK_IO_LATENCY_BUCKETS: [f64; 14] = [
+pub(crate) const DISK_IO_LATENCY_BUCKETS: [f64; 14] = [
     0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
     1.0,
 ];
+
+pub(crate) fn describe_metrics() {
+    describe_gauge!(
+        "cachey_memory_cache_bytes",
+        Unit::Bytes,
+        "Current weighted bytes stored in the in-memory cache by priority partition"
+    );
+    describe_gauge!(
+        "cachey_memory_cache_limit_bytes",
+        Unit::Bytes,
+        "Configured in-memory cache capacity in bytes by priority partition"
+    );
+    describe_gauge!(
+        "cachey_memory_cache_entries",
+        Unit::Count,
+        "Current entry count in the in-memory cache by priority partition"
+    );
+    describe_counter!(
+        "cachey_memory_cache_evictions_total",
+        Unit::Count,
+        "Entries evicted from the in-memory cache by priority partition"
+    );
+    describe_gauge!(
+        "cachey_disk_used_bytes",
+        Unit::Bytes,
+        "Bytes currently occupied on disk by active cache regions"
+    );
+    describe_gauge!(
+        "cachey_disk_capacity_bytes",
+        Unit::Bytes,
+        "Effective capacity of the disk cache in bytes"
+    );
+    describe_gauge!(
+        "cachey_disk_entries",
+        Unit::Count,
+        "Number of entries currently indexed in the disk cache"
+    );
+    describe_gauge!(
+        "cachey_disk_index_bytes",
+        Unit::Bytes,
+        "Estimated in-memory size of the disk cache index in bytes"
+    );
+    describe_counter!(
+        "cachey_disk_io_bytes_total",
+        Unit::Bytes,
+        "Total bytes read from or written to the disk cache"
+    );
+    describe_counter!(
+        "cachey_disk_io_ops_total",
+        Unit::Count,
+        "Total read and write I/O operations on the disk cache"
+    );
+    describe_histogram!(
+        "cachey_disk_io_duration_seconds",
+        Unit::Seconds,
+        "Duration of individual disk cache I/O operations"
+    );
+    describe_counter!(
+        "cachey_disk_writes_total",
+        Unit::Count,
+        "Disk cache write outcomes for evicted memory entries"
+    );
+    describe_counter!(
+        "cachey_disk_reads_total",
+        Unit::Count,
+        "Disk cache lookup outcomes"
+    );
+    describe_counter!(
+        "cachey_disk_reclaims_total",
+        Unit::Count,
+        "Disk cache regions reclaimed"
+    );
+}
 
 /// Storage tiers a backend may use within the cache.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -297,168 +368,25 @@ pub(crate) fn hash_key_128(key: &CacheKey) -> [u64; 2] {
     hash_key(key).1
 }
 
-struct DiskCollectors {
-    used_bytes: IntGauge,
-    capacity_bytes: IntGauge,
-    entries: IntGauge,
-    index_bytes: IntGauge,
-    io_bytes: IntCounterVec,
-    io_ops: IntCounterVec,
-    io_duration: HistogramVec,
-    writes: IntCounterVec,
-    reads: IntCounterVec,
-    reclaims: IntCounterVec,
-}
+struct DiskMetrics;
 
-impl DiskCollectors {
-    fn register(registry: &Registry) -> prometheus::Result<Self> {
-        let gauge = |name, help| register_int_gauge_with_registry!(Opts::new(name, help), registry);
-        let counter = |name, help, labels: &[&str]| {
-            register_int_counter_vec_with_registry!(Opts::new(name, help), labels, registry)
-        };
-        let io_duration = register_histogram_vec_with_registry!(
-            HistogramOpts::new(
-                "cachey_disk_io_duration_seconds",
-                "Duration of individual disk cache I/O operations"
-            )
-            .buckets(DISK_IO_LATENCY_BUCKETS.to_vec()),
-            &["op"],
-            registry
-        )?;
-        Ok(Self {
-            used_bytes: gauge(
-                "cachey_disk_used_bytes",
-                "Bytes currently occupied on disk by active cache regions",
-            )?,
-            capacity_bytes: gauge(
-                "cachey_disk_capacity_bytes",
-                "Effective capacity of the disk cache in bytes",
-            )?,
-            entries: gauge(
-                "cachey_disk_entries",
-                "Number of entries currently indexed in the disk cache",
-            )?,
-            index_bytes: gauge(
-                "cachey_disk_index_bytes",
-                "Estimated in-memory size of the disk cache index in bytes",
-            )?,
-            io_bytes: counter(
-                "cachey_disk_io_bytes_total",
-                "Total bytes read from or written to the disk cache",
-                &["op"],
-            )?,
-            io_ops: counter(
-                "cachey_disk_io_ops_total",
-                "Total read and write I/O operations on the disk cache",
-                &["op"],
-            )?,
-            io_duration,
-            writes: counter(
-                "cachey_disk_writes_total",
-                "Disk cache write outcomes for evicted memory entries",
-                &["outcome"],
-            )?,
-            reads: counter(
-                "cachey_disk_reads_total",
-                "Disk cache lookup outcomes",
-                &["outcome"],
-            )?,
-            reclaims: counter(
-                "cachey_disk_reclaims_total",
-                "Disk cache regions reclaimed",
-                &["reason"],
-            )?,
-        })
-    }
-}
-
-impl DiskMetricsObserver for DiskCollectors {
+impl DiskMetricsObserver for DiskMetrics {
     fn record_io(&self, op: &'static str, bytes: u64, duration: Duration) {
-        self.io_bytes.with_label_values(&[op]).inc_by(bytes);
-        self.io_ops.with_label_values(&[op]).inc();
-        self.io_duration
-            .with_label_values(&[op])
-            .observe(duration.as_secs_f64());
+        counter!("cachey_disk_io_bytes_total", "op" => op).increment(bytes);
+        counter!("cachey_disk_io_ops_total", "op" => op).increment(1);
+        histogram!("cachey_disk_io_duration_seconds", "op" => op).record(duration.as_secs_f64());
     }
 
     fn record_write(&self, outcome: DiskWriteOutcome) {
-        self.writes.with_label_values(&[outcome.as_label()]).inc();
+        counter!("cachey_disk_writes_total", "outcome" => outcome.as_label()).increment(1);
     }
 
     fn record_read(&self, outcome: DiskReadOutcome) {
-        self.reads.with_label_values(&[outcome.as_label()]).inc();
+        counter!("cachey_disk_reads_total", "outcome" => outcome.as_label()).increment(1);
     }
 
     fn record_reclaim(&self, reason: DiskReclaimReason) {
-        self.reclaims.with_label_values(&[reason.as_label()]).inc();
-    }
-}
-
-struct CacheMetrics {
-    registry: Registry,
-    memory_bytes: IntGaugeVec,
-    memory_limit_bytes: IntGaugeVec,
-    memory_entries: IntGaugeVec,
-    memory_evictions: IntCounterVec,
-    disk: Option<Arc<DiskCollectors>>,
-}
-
-impl CacheMetrics {
-    fn new(with_disk: bool) -> prometheus::Result<Self> {
-        let registry = Registry::new();
-        let memory_bytes = register_int_gauge_vec_with_registry!(
-            Opts::new(
-                "cachey_memory_cache_bytes",
-                "Current weighted bytes stored in the in-memory cache by priority partition"
-            ),
-            &["priority"],
-            &registry
-        )?;
-        let memory_limit_bytes = register_int_gauge_vec_with_registry!(
-            Opts::new(
-                "cachey_memory_cache_limit_bytes",
-                "Configured in-memory cache capacity in bytes by priority partition"
-            ),
-            &["priority"],
-            &registry
-        )?;
-        let memory_entries = register_int_gauge_vec_with_registry!(
-            Opts::new(
-                "cachey_memory_cache_entries",
-                "Current entry count in the in-memory cache by priority partition"
-            ),
-            &["priority"],
-            &registry
-        )?;
-        let memory_evictions = register_int_counter_vec_with_registry!(
-            Opts::new(
-                "cachey_memory_cache_evictions_total",
-                "Entries evicted from the in-memory cache by priority partition"
-            ),
-            &["priority"],
-            &registry
-        )?;
-        let disk = if with_disk {
-            Some(Arc::new(DiskCollectors::register(&registry)?))
-        } else {
-            None
-        };
-        Ok(Self {
-            registry,
-            memory_bytes,
-            memory_limit_bytes,
-            memory_entries,
-            memory_evictions,
-            disk,
-        })
-    }
-
-    fn record_evictions(&self, priority: Priority, count: u64) {
-        if count > 0 {
-            self.memory_evictions
-                .with_label_values(&[priority.as_label()])
-                .inc_by(count);
-        }
+        counter!("cachey_disk_reclaims_total", "reason" => reason.as_label()).increment(1);
     }
 }
 
@@ -491,12 +419,15 @@ fn dispatch_evictions<V: CacheEntry>(
     priority: Priority,
     evicted: Vec<Evicted<CacheKey, V>>,
     disk: Option<&DiskCache>,
-    metrics: &CacheMetrics,
 ) {
     if evicted.is_empty() {
         return;
     }
-    metrics.record_evictions(priority, evicted.len() as u64);
+    counter!(
+        "cachey_memory_cache_evictions_total",
+        "priority" => priority.as_label(),
+    )
+    .increment(evicted.len() as u64);
     let Some(disk) = disk else {
         return;
     };
@@ -593,7 +524,6 @@ pub(crate) struct Cache<V, E> {
     high: Option<Partition<V, E>>,
     disk: Option<Arc<DiskCache>>,
     ttl: Option<Ttl>,
-    metrics: Arc<CacheMetrics>,
 }
 
 impl<V, E> Cache<V, E>
@@ -629,21 +559,19 @@ where
         let normal_uses_disk = layout.normal == Some(CacheTier::MemoryAndDisk);
         let high_uses_disk = layout.high == Some(CacheTier::MemoryAndDisk);
         let any_uses_disk = normal_uses_disk || high_uses_disk;
-        let enable_disk = any_uses_disk && config.disk_cache.is_some();
-        let metrics = Arc::new(CacheMetrics::new(enable_disk)?);
 
-        let disk = match (&config.disk_cache, metrics.disk.as_ref()) {
-            (Some(disk_cfg), Some(observer)) => {
+        let disk = match (&config.disk_cache, any_uses_disk) {
+            (Some(disk_cfg), true) => {
                 let reserve_high_reads = normal_uses_disk && high_uses_disk;
                 Some(Arc::new(DiskCache::open(
                     disk_cfg,
                     config.memory_size.as_u64(),
                     reserve_high_reads,
                     ttl.clone(),
-                    Arc::clone(observer) as Arc<dyn DiskMetricsObserver>,
+                    Arc::new(DiskMetrics),
                 )?))
             }
-            (Some(disk_cfg), None) => {
+            (Some(disk_cfg), false) => {
                 info!(
                     path = ?disk_cfg.path,
                     "disk cache configured but all backends are memory-only; skipping disk initialization"
@@ -685,7 +613,6 @@ where
             high,
             disk,
             ttl,
-            metrics,
         })
     }
 
@@ -728,7 +655,6 @@ where
             .then(|| partition.disk.as_ref().map(Arc::clone))
             .flatten();
         let disk_for_evict = partition.disk.as_ref().map(Arc::clone);
-        let metrics = Arc::clone(&self.metrics);
         let disk_eligible = tier == CacheTier::MemoryAndDisk && partition.disk.is_some();
         let ttl = self.ttl.clone();
 
@@ -769,7 +695,7 @@ where
                             epoch: filled.epoch,
                         },
                     );
-                    dispatch_evictions(priority, evicted, disk_for_evict.as_deref(), &metrics);
+                    dispatch_evictions(priority, evicted, disk_for_evict.as_deref());
                 },
             )
             .await
@@ -779,49 +705,26 @@ where
         self.ttl.as_ref().map(|ttl| ttl.policy().min_usable_ttl())
     }
 
-    pub(crate) fn metrics_registry(&self) -> Registry {
-        self.metrics.registry.clone()
-    }
-
     pub(crate) fn observe_metrics(&self) {
         for priority in Priority::ALL {
-            let label = [priority.as_label()];
-            let _ = self.metrics.memory_evictions.with_label_values(&label);
+            let label = priority.as_label();
+            counter!("cachey_memory_cache_evictions_total", "priority" => label).increment(0);
             let (bytes, limit_bytes, entries) =
                 self.partition_opt(priority).map_or((0, 0, 0), |p| {
                     let s = p.memory.stats();
                     (s.bytes, s.limit_bytes, s.entries)
                 });
-            self.metrics
-                .memory_bytes
-                .with_label_values(&label)
-                .set(i64::try_from(bytes).unwrap_or(i64::MAX));
-            self.metrics
-                .memory_limit_bytes
-                .with_label_values(&label)
-                .set(i64::try_from(limit_bytes).unwrap_or(i64::MAX));
-            self.metrics
-                .memory_entries
-                .with_label_values(&label)
-                .set(i64::try_from(entries).unwrap_or(i64::MAX));
+            gauge!("cachey_memory_cache_bytes", "priority" => label).set(bytes as f64);
+            gauge!("cachey_memory_cache_limit_bytes", "priority" => label).set(limit_bytes as f64);
+            gauge!("cachey_memory_cache_entries", "priority" => label).set(entries as f64);
         }
 
-        if let (Some(disk_collectors), Some(disk)) =
-            (self.metrics.disk.as_ref(), self.disk.as_ref())
-        {
+        if let Some(disk) = self.disk.as_ref() {
             let stats = disk.stats();
-            disk_collectors
-                .used_bytes
-                .set(i64::try_from(stats.used_bytes).unwrap_or(i64::MAX));
-            disk_collectors
-                .capacity_bytes
-                .set(i64::try_from(stats.capacity_bytes).unwrap_or(i64::MAX));
-            disk_collectors
-                .entries
-                .set(i64::try_from(stats.entries).unwrap_or(i64::MAX));
-            disk_collectors
-                .index_bytes
-                .set(i64::try_from(stats.index_bytes).unwrap_or(i64::MAX));
+            gauge!("cachey_disk_used_bytes").set(stats.used_bytes as f64);
+            gauge!("cachey_disk_capacity_bytes").set(stats.capacity_bytes as f64);
+            gauge!("cachey_disk_entries").set(stats.entries as f64);
+            gauge!("cachey_disk_index_bytes").set(stats.index_bytes as f64);
         }
     }
 
@@ -849,7 +752,7 @@ where
                 epoch,
             },
         );
-        dispatch_evictions(priority, evicted, partition.disk.as_deref(), &self.metrics);
+        dispatch_evictions(priority, evicted, partition.disk.as_deref());
     }
 
     #[cfg(test)]
@@ -857,7 +760,7 @@ where
         for priority in Priority::ALL {
             if let Some(partition) = self.partition_opt(priority) {
                 let evicted = partition.memory.evict_all();
-                dispatch_evictions(priority, evicted, partition.disk.as_deref(), &self.metrics);
+                dispatch_evictions(priority, evicted, partition.disk.as_deref());
             }
         }
     }
@@ -1118,10 +1021,10 @@ mod tests {
             .unwrap();
         assert_eq!(*entry, val);
 
-        cache.observe_metrics();
-        let metrics = prometheus::TextEncoder::new()
-            .encode_to_string(&cache.metrics_registry().gather())
-            .unwrap();
+        let recorder = crate::metrics::builder().build_recorder().unwrap();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || cache.observe_metrics());
+        let metrics = handle.render();
 
         match tier {
             CacheTier::MemoryAndDisk => {

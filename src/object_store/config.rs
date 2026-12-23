@@ -77,11 +77,75 @@ impl DownloadPolicy {
     }
 }
 
+/// Optional per-replica download admission limits for a backend.
+///
+/// Caps concurrent active copies and reserved bytes (expected body bytes plus
+/// [`per_request_overhead_bytes`](Self::per_request_overhead_bytes)) to each individual replica,
+/// independently of [`DownloadLimits`] (which bounds process-wide download memory and concurrency
+/// across all backends).
+///
+/// When a request omits `C0-Object-Size`, Cachey admits paged reads at `PAGE_SIZE` (16 MiB). A
+/// backend configuring `max_inflight_bytes` below `PAGE_SIZE + per_request_overhead_bytes` must
+/// require a bounded `C0-Object-Size` in [`Backend::prepare_request`](super::Backend::prepare_request);
+/// otherwise unsized page reads fail immediately with
+/// [`DownloadError::AdmissionExhausted`](super::DownloadError::AdmissionExhausted).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaLimits {
+    /// Maximum concurrent active copies to any single replica (`None` = unlimited beyond global).
+    pub max_inflight_requests: Option<u32>,
+    /// Maximum bytes (expected body + overhead) reserved by active copies to any single replica
+    /// (`None` = unlimited beyond global).
+    pub max_inflight_bytes: Option<u64>,
+    /// Fixed per-copy byte overhead charged against [`max_inflight_bytes`](Self::max_inflight_bytes)
+    /// alongside expected body bytes (e.g., transport stream window and framing). Does not charge
+    /// global [`DownloadLimits::max_inflight_bytes`].
+    pub per_request_overhead_bytes: u64,
+}
+
+impl ReplicaLimits {
+    #[must_use]
+    pub(crate) const fn is_enabled(self) -> bool {
+        self.max_inflight_requests.is_some() || self.max_inflight_bytes.is_some()
+    }
+
+    #[must_use]
+    pub(crate) const fn charge_bytes(self, body_bytes: u64) -> u64 {
+        body_bytes.saturating_add(self.per_request_overhead_bytes)
+    }
+
+    pub(crate) fn validate(self) -> eyre::Result<()> {
+        if let Some(max_requests) = self.max_inflight_requests {
+            eyre::ensure!(
+                max_requests > 0,
+                "per-replica max_inflight_requests must be positive"
+            );
+        }
+        if let Some(max_bytes) = self.max_inflight_bytes {
+            eyre::ensure!(
+                max_bytes > 0 && i64::try_from(max_bytes).is_ok(),
+                "per-replica max_inflight_bytes must be positive and fit in a signed 64-bit integer"
+            );
+            eyre::ensure!(
+                max_bytes > self.per_request_overhead_bytes,
+                "per-replica max_inflight_bytes ({max_bytes}) must exceed per_request_overhead_bytes ({})",
+                self.per_request_overhead_bytes,
+            );
+        } else {
+            eyre::ensure!(
+                self.per_request_overhead_bytes == 0,
+                "per_request_overhead_bytes requires per-replica max_inflight_bytes"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DownloadPolicyOverrides {
     pub replica_timeout: Option<Duration>,
     pub download_timeout: Option<Duration>,
     pub hedge_budget_percent: Option<u8>,
+    pub replica_limits: Option<ReplicaLimits>,
 }
 
 impl DownloadPolicyOverrides {
