@@ -2,6 +2,7 @@ use std::{io::Write as _, ops::Deref};
 
 use http::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
 
 pub type PageId = u16;
@@ -209,11 +210,11 @@ impl AsRef<str> for ObjectKey {
 /// Nonempty list of replicas in client preference order. Only the first occurrence
 /// of each name is retained.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplicaList(Vec<ReplicaName>);
+pub struct ReplicaList(SmallVec<[ReplicaName; 3]>);
 
 impl ReplicaList {
     pub fn new(replicas: impl IntoIterator<Item = ReplicaName>) -> Result<Self, &'static str> {
-        let mut unique = Vec::new();
+        let mut unique = SmallVec::new();
         for replica in replicas {
             if !unique.contains(&replica) {
                 unique.push(replica);
@@ -224,11 +225,26 @@ impl ReplicaList {
         }
         Ok(Self(unique))
     }
+
+    /// Builds a deduplicated [`ReplicaList`] from a fallible iterator, returning `Ok(None)` if the
+    /// iterator is empty.
+    pub fn try_from_iter<E>(
+        replicas: impl IntoIterator<Item = Result<ReplicaName, E>>,
+    ) -> Result<Option<Self>, E> {
+        let mut unique = SmallVec::new();
+        for replica in replicas {
+            let replica = replica?;
+            if !unique.contains(&replica) {
+                unique.push(replica);
+            }
+        }
+        Ok((!unique.is_empty()).then_some(Self(unique)))
+    }
 }
 
 impl From<ReplicaName> for ReplicaList {
     fn from(replica: ReplicaName) -> Self {
-        Self(vec![replica])
+        Self(smallvec![replica])
     }
 }
 
@@ -372,6 +388,20 @@ mod tests {
             ["b", "a", "c"]
         );
         assert!(ReplicaList::new([]).is_err());
+
+        let spilled =
+            ReplicaList::try_from_iter(["r1", "r2", "r1", "r3", "r4"].map(ReplicaName::new))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            spilled.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            ["r1", "r2", "r3", "r4"]
+        );
+        assert_eq!(
+            ReplicaList::try_from_iter(std::iter::empty::<Result<ReplicaName, &str>>()),
+            Ok(None)
+        );
+        assert!(ReplicaList::try_from_iter(["ok", ""].map(ReplicaName::new)).is_err());
     }
 
     #[test]

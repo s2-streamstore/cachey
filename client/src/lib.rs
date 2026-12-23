@@ -252,23 +252,25 @@ impl Profile {
     ) -> Result<Self, ConfigError> {
         let kind = kind.into();
         ObjectKind::validate(kind.as_ref()).map_err(ConfigError::Invalid)?;
-        let parsed_replicas = replicas
-            .into_iter()
-            .map(|replica| ReplicaName::new(replica.as_ref()).map_err(ConfigError::Invalid))
-            .collect::<Result<Vec<_>, _>>()?;
-        let replicas = if parsed_replicas.is_empty() {
-            // Cachey uses `kind` as the default replica name when `C0-Replica` is omitted.
-            ReplicaName::validate(kind.as_ref()).map_err(ConfigError::Invalid)?;
-            SmallVec::new()
-        } else {
-            let unique = ReplicaList::new(parsed_replicas).map_err(ConfigError::Invalid)?;
-            if unique.len() > MAX_PROFILE_REPLICAS {
-                return Err(ConfigError::Invalid("too many distinct replicas"));
+        let replicas = match ReplicaList::try_from_iter(
+            replicas
+                .into_iter()
+                .map(|replica| ReplicaName::new(replica.as_ref()).map_err(ConfigError::Invalid)),
+        )? {
+            None => {
+                // Cachey uses `kind` as the default replica name when `C0-Replica` is omitted.
+                ReplicaName::validate(kind.as_ref()).map_err(ConfigError::Invalid)?;
+                SmallVec::new()
             }
-            unique
-                .iter()
-                .map(|name| Ok(HeaderValue::from_str(name.as_ref())?))
-                .collect::<Result<SmallVec<[HeaderValue; 3]>, ConfigError>>()?
+            Some(unique) => {
+                if unique.len() > MAX_PROFILE_REPLICAS {
+                    return Err(ConfigError::Invalid("too many distinct replicas"));
+                }
+                unique
+                    .iter()
+                    .map(|name| Ok(HeaderValue::from_str(name.as_ref())?))
+                    .collect::<Result<SmallVec<[HeaderValue; 3]>, ConfigError>>()?
+            }
         };
         let metrics = ProfileMetrics::new(kind.clone());
         Ok(Self {
