@@ -13,19 +13,12 @@ git_release_name = "{{ version }}"
 
 [[package]]
 name = "cachey-common"
-# Publish cachey-common 0.1.0 manually and configure Trusted Publishing before the next `cachey`
-# release (`server/Cargo.toml` depends on `cachey-common = "0.1.0"` and Docker release builds depend
-# on `cachey` publishing), then remove `release = false`.
-release = false
 git_release_latest = false
 git_tag_name = "cachey-common-v{{ version }}"
 git_release_name = "cachey-common v{{ version }}"
 
 [[package]]
 name = "cachey-client"
-# Publish cachey-client 0.1.0 manually (after cachey-common 0.1.0) and configure Trusted Publishing,
-# then remove `release = false`.
-release = false
 git_release_latest = false
 git_tag_name = "cachey-client-v{{ version }}"
 git_release_name = "cachey-client v{{ version }}"
