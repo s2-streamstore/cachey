@@ -360,25 +360,37 @@ async fn ready_connections_gauge_tracks_multiple_clients_and_resets_on_drop() {
         Bytes::from_static(b"abc"),
     )]))
     .await;
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let mut prom = metrics_exporter_prometheus::PrometheusBuilder::new();
+    for &(name, buckets) in cachey_client::HISTOGRAMS {
+        prom = prom
+            .set_buckets_for_metric(
+                metrics_exporter_prometheus::Matcher::Full(name.to_owned()),
+                buckets,
+            )
+            .unwrap();
+    }
+    let recorder = prom.build_recorder();
     let snapshot = recorder.handle();
     let cfg = ClientConfig {
         tls: TlsMode::InsecureSelfSigned,
         ..ClientConfig::default()
     };
-    let normal_profile = Profile::new("gauge-normal", ["r0"])
-        .unwrap()
-        .with_backend("mem")
-        .unwrap();
-    let high_profile = Profile::new("gauge-high", ["r0"])
-        .unwrap()
-        .with_backend("mem")
-        .unwrap()
-        .with_priority(Priority::High);
+    let (normal_profile, high_profile) = metrics::with_local_recorder(&recorder, || {
+        (
+            Profile::new("gauge-normal", ["r0"])
+                .unwrap()
+                .with_backend("mem")
+                .unwrap(),
+            Profile::new("gauge-high", ["r0"])
+                .unwrap()
+                .with_backend("mem")
+                .unwrap()
+                .with_priority(Priority::High),
+        )
+    });
     let clients: Vec<_> = (0..2)
         .map(|_| {
             metrics::with_local_recorder(&recorder, || {
-                cachey_client::describe();
                 CacheyClient::from_static(cfg.clone(), [endpoint.clone()]).unwrap()
             })
         })
@@ -401,6 +413,21 @@ async fn ready_connections_gauge_tracks_multiple_clients_and_resets_on_drop() {
             b"abc"
         );
     }
+    let rendered = snapshot.render();
+    assert!(
+        rendered.contains("# HELP cachey_client_fetch_success_latency_seconds "),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("# HELP cachey_client_pool_ready_connections "),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"cachey_client_fetch_success_latency_seconds_bucket{kind="gauge-normal",le="0.00025"}"#
+        ),
+        "{rendered}"
+    );
     let ready_gauge = |priority: &str| {
         let prefix = format!(r#"cachey_client_pool_ready_connections{{priority="{priority}"}}"#);
         snapshot
@@ -427,4 +454,50 @@ async fn ready_connections_gauge_tracks_multiple_clients_and_resets_on_drop() {
         Some(r#"cachey_client_pool_ready_connections{priority="high"} 0"#)
     );
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn service_new_does_not_claim_global_metrics_recorder_before_builder_install() {
+    let handle = axum_server::Handle::new();
+    let service = CacheyService::new(
+        ServiceConfig {
+            backends: vec![RegisteredBackend::new(
+                "mem",
+                MemoryBackend {
+                    objects: HashMap::new(),
+                },
+            )],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(32),
+                disk_cache: None,
+                ..CacheConfig::default()
+            },
+            download_limits: DownloadLimits::default(),
+            response_limits: ResponseLimits::default(),
+        },
+        handle,
+    )
+    .unwrap();
+    assert_eq!(service.metrics_text(), Bytes::new());
+
+    cachey::metrics::builder()
+        .with_histograms(cachey_client::HISTOGRAMS)
+        .with_histogram_buckets("custom_embedder_latency_seconds", [0.0005, 0.005, 0.05])
+        .install()
+        .unwrap();
+
+    metrics::histogram!("custom_embedder_latency_seconds").record(0.001);
+    metrics::histogram!("cachey_client_fetch_success_latency_seconds", "kind" => "k")
+        .record(0.0002);
+    let rendered = String::from_utf8(service.metrics_text().to_vec()).unwrap();
+    assert!(
+        rendered.contains(r#"custom_embedder_latency_seconds_bucket{le="0.005"} 1"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"cachey_client_fetch_success_latency_seconds_bucket{kind="k",le="0.00025"} 1"#
+        ),
+        "{rendered}"
+    );
 }

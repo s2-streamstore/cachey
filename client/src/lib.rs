@@ -53,7 +53,7 @@ use self::{
 };
 pub use self::{
     endpoints::{Endpoint, Endpoints, InvalidEndpoint},
-    metrics::describe,
+    metrics::{HISTOGRAMS, describe},
     pool::PoolConfig,
     transport::{TlsMode, TransportError},
 };
@@ -246,6 +246,10 @@ pub struct Profile {
 
 impl Profile {
     /// Creates a profile for `kind` and `replicas` at [`Priority::Normal`].
+    ///
+    /// When the `metrics` feature is enabled, install the global `metrics` recorder before
+    /// constructing `Profile` (which binds metric handles and registers descriptions via
+    /// [`describe`]).
     pub fn new(
         kind: impl Into<Cow<'static, str>>,
         replicas: impl IntoIterator<Item: AsRef<str>>,
@@ -663,7 +667,8 @@ impl CacheyClient {
     /// `/stats` and connection-maintenance task.
     ///
     /// When the `metrics` feature is enabled, install the global `metrics` recorder before
-    /// constructing `CacheyClient` or [`Profile`] (see [`describe`]).
+    /// constructing `CacheyClient` or [`Profile`] (both bind metric handles and register
+    /// descriptions automatically via [`describe`]).
     ///
     /// # Panics
     ///
@@ -720,6 +725,7 @@ impl CacheyClient {
         }
 
         let connector = build_connector(config.tls)?;
+        describe();
         let normal_clients = Arc::new(ClientPool::new(
             Priority::Normal,
             config.normal_pool,

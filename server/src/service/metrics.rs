@@ -11,7 +11,8 @@ use metrics::{
 
 use crate::{
     object_store::{
-        Hedge, Predictions, QUANTILES, REPORTED_SIZES, ReplicaAdmissionMetrics, ReplicaMetrics,
+        Hedge, Predictions, QUANTILES, REPORTED_SIZES, ReplicaAdmissionMetrics, ReplicaLimits,
+        ReplicaMetrics,
     },
     types::{ObjectKind, Priority, ReplicaName},
 };
@@ -104,9 +105,19 @@ fn describe_replica() {
         "Active copies currently reserved against per-replica admission"
     );
     describe_gauge!(
+        "cachey_replica_inflight_requests_limit",
+        Unit::Count,
+        "Configured per-replica limit on concurrent active copies"
+    );
+    describe_gauge!(
         "cachey_replica_inflight_bytes",
         Unit::Bytes,
-        "Bytes (body plus overhead) currently reserved against per-replica admission (0 when only a request cap is set)"
+        "Bytes (body plus overhead) currently reserved against per-replica admission"
+    );
+    describe_gauge!(
+        "cachey_replica_inflight_limit_bytes",
+        Unit::Bytes,
+        "Configured per-replica limit in bytes (body plus overhead) for active copies"
     );
     describe_gauge!(
         "cachey_replica_admission_waiting",
@@ -228,6 +239,23 @@ impl ReplicaCollectors {
         }
     }
 
+    pub(super) fn set_replica_admission_limits(&self, limits: ReplicaLimits) {
+        if let Some(max_requests) = limits.max_inflight_requests {
+            gauge!(
+                "cachey_replica_inflight_requests_limit",
+                "backend" => self.backend.clone(),
+            )
+            .set(f64::from(max_requests));
+        }
+        if let Some(max_bytes) = limits.max_inflight_bytes {
+            gauge!(
+                "cachey_replica_inflight_limit_bytes",
+                "backend" => self.backend.clone(),
+            )
+            .set(max_bytes as f64);
+        }
+    }
+
     pub(super) fn set_replica_admission(
         &self,
         replica: &ReplicaName,
@@ -240,12 +268,14 @@ impl ReplicaCollectors {
             "replica" => replica.clone(),
         )
         .set(f64::from(metrics.inflight_requests));
-        gauge!(
-            "cachey_replica_inflight_bytes",
-            "backend" => self.backend.clone(),
-            "replica" => replica.clone(),
-        )
-        .set(metrics.inflight_bytes as f64);
+        if let Some(inflight_bytes) = metrics.inflight_bytes {
+            gauge!(
+                "cachey_replica_inflight_bytes",
+                "backend" => self.backend.clone(),
+                "replica" => replica.clone(),
+            )
+            .set(inflight_bytes as f64);
+        }
         gauge!(
             "cachey_replica_admission_waiting",
             "backend" => self.backend.clone(),
