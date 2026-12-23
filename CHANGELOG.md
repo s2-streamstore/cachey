@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/s2-streamstore/cachey/compare/0.21.0...0.22.0) - 2026-12-23
+
+### Added
+
+- *(metrics)* [**breaking**] add replica limit gauges, export HISTOGRAMS, and polish recorder setup ([#283](https://github.com/s2-streamstore/cachey/pull/283))
+
 ## [0.21.0](https://github.com/s2-streamstore/cachey/compare/0.20.1...0.21.0) - 2026-12-23
 
 ### Added
