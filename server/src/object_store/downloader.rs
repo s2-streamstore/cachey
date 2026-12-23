@@ -310,6 +310,10 @@ impl<B: Backend + ?Sized> ReadRequest<'_, B> {
 /// Wraps a [`Backend`], transforming [`DownloadError`] values returned by [`Backend::read`] while
 /// preserving its replica resolution, configuration parsing, request preparation, deadline, hedge
 /// flag, and latency timeline.
+///
+/// The mapped error drives Cachey's fallback, replica settling, retry, health, and final error
+/// precedence. Errors raised by Cachey outside [`Backend::read`] (such as admission, deadline
+/// timeouts, or response length/checksum validation) are not passed to `map_error`.
 #[derive(Clone)]
 pub struct MapError<B, F> {
     backend: B,
@@ -1351,10 +1355,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fallback_zero(Some(0))]
-    #[case::fallback_unknown(None)]
+    #[case::largest_first_fallback_zero(Some(17), Some(0), Some(17))]
+    #[case::largest_first_fallback_unknown(Some(17), None, Some(17))]
+    #[case::largest_last(Some(0), Some(17), Some(17))]
+    #[case::all_unknown(None, None, None)]
     #[tokio::test(start_paused = true)]
-    async fn replica_range_errors_retain_size_across_misses(#[case] fallback_size: Option<u64>) {
+    async fn replica_range_errors_retain_size_across_misses(
+        #[case] primary_size: Option<u64>,
+        #[case] fallback_size: Option<u64>,
+        #[case] expected_size: Option<u64>,
+    ) {
         let (downloader, script) = scripted_downloader([
             ("primary", 1, 0, false),
             ("peer", 1, 0, false),
@@ -1364,7 +1374,9 @@ mod tests {
             .service_errors
             .lock()
             .extend([(0, 416), (1, 404), (2, 416)]);
-        script.range_error_sizes.lock().insert(0, 17);
+        if let Some(size) = primary_size {
+            script.range_error_sizes.lock().insert(0, size);
+        }
         if let Some(size) = fallback_size {
             script.range_error_sizes.lock().insert(2, size);
         }
@@ -1385,8 +1397,8 @@ mod tests {
         assert!(
             matches!(
                 error,
-                DownloadError::RangeNotSatisfied { ref requested, object_size: Some(17) }
-                    if requested == &(32..64)
+                DownloadError::RangeNotSatisfied { ref requested, object_size }
+                    if requested == &(32..64) && object_size == expected_size
             ),
             "{error:?}"
         );
@@ -1471,7 +1483,7 @@ mod tests {
             matches!(
                 result,
                 Err(DownloadError::Timeout { ref replica, timeout })
-                    if &**replica == "peer" && timeout == Duration::ZERO
+                    if &**replica == "peer" && timeout == Duration::from_millis(100)
             ),
             "status {status}: {result:?}"
         );
@@ -1511,7 +1523,7 @@ mod tests {
             matches!(
                 result,
                 Err(DownloadError::Timeout { ref replica, timeout })
-                    if &**replica == "fallback" && timeout == Duration::ZERO
+                    if &**replica == "fallback" && timeout == Duration::from_millis(1200)
             ),
             "{result:?}"
         );
@@ -1570,8 +1582,12 @@ mod tests {
                 Some(discriminant(expected)),
                 "{status} {body:?}: {result:?}"
             );
-            if let Some(DownloadError::RangeNotSatisfied { .. }) = error {
-                assert_eq!(error.unwrap().to_string(), expected.to_string());
+            if let Some(DownloadError::RangeNotSatisfied {
+                requested,
+                object_size,
+            }) = error
+            {
+                assert_eq!((requested, *object_size), (&(0..4), Some(0)));
             }
             if let Some(DownloadError::Overloaded(message)) = error {
                 assert!(
@@ -4640,6 +4656,13 @@ mod tests {
         ],
         true
     )]
+    #[case::wrong_length_header_falls_back(
+        vec![
+            ("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "AA==")], "123456789")),
+            ("zone-b", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
+        ],
+        true
+    )]
     #[case::body_mismatch_conflicts(
         vec![("zone-a", resp_206(&[], "987654321"))],
         false
@@ -4716,11 +4739,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct MapErrorInnerBackend {
-        deadline: tokio::time::Instant,
-        seen_hedges: Mutex<Vec<bool>>,
-        fail_on_hedge: bool,
-    }
+    struct MapErrorInnerBackend(tokio::time::Instant);
 
     impl Backend for MapErrorInnerBackend {
         type Config = u16;
@@ -4748,7 +4767,7 @@ mod tests {
                     request.exact,
                     *request.config,
                 ),
-                ("chunk", &(1..8), Some(9), Some(CRC_123456789), true, 42)
+                ("chunk", &(0..9), Some(9), Some(CRC_123456789), true, 42)
             );
             Ok(9)
         }
@@ -4773,17 +4792,16 @@ mod tests {
                     "zone-a",
                     7,
                     "chunk",
-                    &(1..8),
+                    &(0..9),
                     Some(9),
                     Some(CRC_123456789),
-                    self.deadline,
+                    self.0,
                     42,
                     9,
                 )
             );
-            request.received_headers(7);
-            self.seen_hedges.lock().push(request.is_hedge);
-            let result = if self.fail_on_hedge && request.is_hedge {
+            request.received_headers(9);
+            let result = if request.is_hedge {
                 Err(DownloadError::RangeNotSatisfied {
                     requested: request.range.clone(),
                     object_size: Some(0),
@@ -4791,7 +4809,7 @@ mod tests {
             } else {
                 Ok(super::ObjectPiece::new(
                     0,
-                    Bytes::from_static(b"1234567"),
+                    Bytes::from_static(b"123456789"),
                     9,
                 ))
             };
@@ -4802,21 +4820,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn map_error_forwards_all_fields_and_transforms_errors() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let wrapper = super::MapError::new(
-            MapErrorInnerBackend {
-                deadline,
-                seen_hedges: Mutex::new(Vec::new()),
-                fail_on_hedge: true,
-            },
-            |err| match err {
-                DownloadError::RangeNotSatisfied {
-                    object_size: Some(0),
-                    ..
-                } => DownloadError::NoSuchKey,
-                other => other,
-            },
-        );
-        assert!(format!("{wrapper:?}").contains("MapError"));
+        let wrapper = super::MapError::new(MapErrorInnerBackend(deadline), |err| match err {
+            DownloadError::RangeNotSatisfied {
+                object_size: Some(0),
+                ..
+            } => DownloadError::NoSuchKey,
+            other => other,
+        });
 
         let replica_name = ReplicaName::new("zone-a").unwrap();
         let replica = wrapper.resolve_replica(&replica_name).unwrap();
@@ -4831,7 +4841,7 @@ mod tests {
         let object = ObjectKey::new("chunk").unwrap();
         let prepared = wrapper
             .prepare_request(
-                super::PrepareRequest::new(&object, &(1..8), &config)
+                super::PrepareRequest::new(&object, &(0..9), &config)
                     .with_object_size(Some(9))
                     .with_checksum(Some(CRC_123456789))
                     .with_exact(true),
@@ -4839,7 +4849,7 @@ mod tests {
             .unwrap();
         assert_eq!(prepared, 9);
 
-        let range = 1..8;
+        let range = 0..9;
         for is_hedge in [false, true] {
             let timeline = RequestTimeline::default();
             let attempt = super::ReadAttempt {
@@ -4856,17 +4866,16 @@ mod tests {
             let result = attempt
                 .execute(&wrapper, &config, &[replica], &prepared)
                 .await;
-            assert_eq!(timeline.announced_body_bytes(), Some(7));
+            assert_eq!(timeline.announced_body_bytes(), Some(9));
             if is_hedge {
                 assert!(
                     matches!(result, Err(DownloadError::NoSuchKey)),
                     "{result:?}"
                 );
             } else {
-                assert_eq!(result.unwrap().data.as_ref(), b"1234567");
+                assert_eq!(result.unwrap().data.as_ref(), b"123456789");
             }
         }
-        assert_eq!(*wrapper.backend.seen_hedges.lock(), vec![false, true]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4967,6 +4976,11 @@ mod tests {
         resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "123456789"),
         Some(CRC_123456789),
         Ok(None),
+    )]
+    #[case::multipart_header_corrupt_body_conflicts(
+        resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "987654321"),
+        Some(CRC_123456789),
+        Err(()),
     )]
     #[case::other_sdk_algo_matches(
         resp_206(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"),

@@ -183,7 +183,7 @@ pub(super) async fn read_response(
             max_object_size: MAX_OBJECT_SIZE,
         });
     }
-    let sdk_verified_checksum = match target.checksum {
+    let header_checksum = match target.checksum {
         Some(checksum) => validate_checksum_headers(target, object_size, checksum, &output)?,
         None => None,
     };
@@ -197,7 +197,9 @@ pub(super) async fn read_response(
         DownloadError::InvalidResponse("Response range exceeds addressable memory".to_owned())
     })?;
     // `GetObject` enables `ChecksumMode::Enabled`, so aws-sdk-s3 validates the streamed body
-    // against any valid `x-amz-checksum-crc64nvme` header and fails `try_next` on mismatch.
+    // against `x-amz-checksum-crc64nvme` and fails `try_next` on mismatch. This assumes S3 emits
+    // a canonical header value and `crc64nvme` stays top-priority in `aws-sdk-s3` (pinned by
+    // `s3_crc64nvme_fallback_and_conflict`).
     let mut body = output.body;
     let mut data = BytesMut::with_capacity(capacity);
     while let Some(chunk) = body
@@ -218,8 +220,7 @@ pub(super) async fn read_response(
             data.len()
         )));
     }
-    Ok(ObjectPiece::new(mtime, data.freeze(), object_size)
-        .with_verified_checksum(sdk_verified_checksum))
+    Ok(ObjectPiece::new(mtime, data.freeze(), object_size).with_verified_checksum(header_checksum))
 }
 
 pub(super) fn map_get_object_error(
@@ -240,13 +241,16 @@ pub(super) fn map_get_object_error(
     }
     let raw_response = error.raw_response();
     let status = raw_response.map(|response| response.status().as_u16());
-    let object_size = raw_response
-        .and_then(|response| response.headers().get("content-range"))
-        .and_then(ContentRange::parse)
-        .and_then(|content_range| match content_range {
-            ContentRange::Unsatisfied(range) => Some(range.complete_length),
-            ContentRange::Bytes(_) | ContentRange::UnboundBytes(_) => None,
-        });
+    let content_range_header =
+        raw_response.and_then(|response| response.headers().get("content-range"));
+    let has_content_range = content_range_header.is_some();
+    let object_size =
+        content_range_header
+            .and_then(ContentRange::parse)
+            .and_then(|content_range| match content_range {
+                ContentRange::Unsatisfied(range) => Some(range.complete_length),
+                ContentRange::Bytes(_) | ContentRange::UnboundBytes(_) => None,
+            });
     match error.into_service_error() {
         GetObjectError::InvalidObjectState(invalid_object_state) => {
             DownloadError::InvalidObjectState(invalid_object_state.message.unwrap_or_default())
@@ -264,10 +268,15 @@ pub(super) fn map_get_object_error(
             if service_error.code() == Some("InvalidRange")
                 || (status == Some(416) && service_error.code().is_none()) =>
         {
-            // Any non-empty object satisfies a range starting at byte 0 with 206, so a 416
-            // for `0..end` proves the object is 0 bytes even when S3 omits `Content-Range`.
-            let object_size = object_size
-                .or_else(|| (req_range.start == 0 && !req_range.is_empty()).then_some(0));
+            // Any non-empty object satisfies a range starting at byte 0 with 206, so an HTTP 416
+            // for `0..end` proves the object is 0 bytes when S3 omits `Content-Range`.
+            let object_size = object_size.or_else(|| {
+                (status == Some(416)
+                    && !has_content_range
+                    && req_range.start == 0
+                    && !req_range.is_empty())
+                .then_some(0)
+            });
             DownloadError::RangeNotSatisfied {
                 requested: req_range.clone(),
                 object_size,
@@ -311,24 +320,34 @@ mod tests {
     use crate::types::ReplicaName;
 
     #[rstest]
-    #[case::zero_start_with_code(Some("InvalidRange"), None, 0..16_777_216, Some(0))]
-    #[case::zero_start_bare_416(None, None, 0..16_777_216, Some(0))]
-    #[case::zero_start_malformed_header(
+    #[case::zero_start_with_code(416, Some("InvalidRange"), None, 0..16_777_216, Some(0))]
+    #[case::zero_start_bare_416(416, None, None, 0..16_777_216, Some(0))]
+    #[case::zero_start_non_416_status_not_inferred(
+        503,
         Some("InvalidRange"),
-        Some("not-a-valid-content-range"),
+        None,
         0..16_777_216,
-        Some(0)
+        None
     )]
-    #[case::empty_range_not_inferred(Some("InvalidRange"), None, 0..0, None)]
-    #[case::content_range_header(Some("InvalidRange"), Some("bytes */512"), 1024..2048, Some(512))]
-    #[case::nonzero_offset_without_header(Some("InvalidRange"), None, 1024..2048, None)]
+    #[case::zero_start_unparsed_header_not_overridden(
+        416,
+        Some("InvalidRange"),
+        Some("Bytes */100"),
+        0..16_777_216,
+        None
+    )]
+    #[case::empty_range_not_inferred(416, Some("InvalidRange"), None, 0..0, None)]
+    #[case::content_range_header(416, Some("InvalidRange"), Some("bytes */512"), 1024..2048, Some(512))]
+    #[case::nonzero_offset_without_header(416, Some("InvalidRange"), None, 1024..2048, None)]
     #[case::nonzero_offset_malformed_header(
+        416,
         Some("InvalidRange"),
         Some("not-a-valid-content-range"),
         1024..2048,
         None
     )]
     fn invalid_range_object_size_extraction(
+        #[case] status: u16,
         #[case] code: Option<&str>,
         #[case] content_range: Option<&'static str>,
         #[case] range: Range<u64>,
@@ -338,7 +357,7 @@ mod tests {
         if let Some(code) = code {
             meta = meta.code(code);
         }
-        let mut response = HttpResponse::new(416.try_into().unwrap(), SdkBody::empty());
+        let mut response = HttpResponse::new(status.try_into().unwrap(), SdkBody::empty());
         if let Some(content_range) = content_range {
             response
                 .headers_mut()

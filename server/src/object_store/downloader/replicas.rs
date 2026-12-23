@@ -175,7 +175,12 @@ impl ReplicaStates {
         replica.error = Some((self.failure_sequence, error));
     }
 
-    fn into_error(self, replicas: &[ReplicaName], retry_budget_exhausted: bool) -> DownloadError {
+    fn into_error(
+        self,
+        replicas: &[ReplicaName],
+        retry_budget_exhausted: bool,
+        elapsed: Duration,
+    ) -> DownloadError {
         let first_unsettled = self.replicas.iter().position(|replica| !replica.settled());
         let mut last_error = self
             .replicas
@@ -198,7 +203,7 @@ impl ReplicaStates {
                 Some(index),
             ) => DownloadError::Timeout {
                 replica: replicas[index].clone(),
-                timeout: Duration::ZERO,
+                timeout: elapsed,
             },
             (Some(error), _) => error,
             (None, _) => DownloadError::Unknown("No replica could complete the read".to_owned()),
@@ -433,9 +438,12 @@ impl Followups<'_> {
         self.states.record(index, error);
     }
 
-    fn into_error(self) -> DownloadError {
-        self.states
-            .into_error(self.request.download.replicas, self.retry_budget_exhausted)
+    fn into_error(self, elapsed: Duration) -> DownloadError {
+        self.states.into_error(
+            self.request.download.replicas,
+            self.retry_budget_exhausted,
+            elapsed,
+        )
     }
 
     /// A later copy needs the time its replica would allow before a timeout counts as a
@@ -919,7 +927,7 @@ impl DownloadScheduler {
                 active.push((copy.index, Box::pin(request.attempt(copy))));
             }
         }
-        Err(followups.into_error())
+        Err(followups.into_error(start.elapsed()))
     }
 
     /// The primary copy, and admission reserved for a backup while it probes recovery.
@@ -1128,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn priority_orders_conclusive_below_transient_and_backend_errors() {
+    fn replica_error_priority_order() {
         let tiers = [
             vec![DownloadError::NoSuchKey],
             vec![DownloadError::RangeNotSatisfied {
@@ -1176,8 +1184,9 @@ mod tests {
                 states.record(*index, spec.clone().into_error());
             }
 
-            let normal = states.clone().into_error(&replicas, false);
-            let budget = states.into_error(&replicas, true);
+            let elapsed = Duration::from_millis(123);
+            let normal = states.clone().into_error(&replicas, false, elapsed);
+            let budget = states.into_error(&replicas, true, elapsed);
 
             let effective: [Option<(usize, &ErrorSpec)>; 3] = std::array::from_fn(|replica| {
                 let mut replica_events = events
@@ -1224,7 +1233,7 @@ mod tests {
                         matches!(
                             normal,
                             DownloadError::Timeout { ref replica, timeout }
-                                if replica == &replicas[idx] && timeout.is_zero()
+                                if replica == &replicas[idx] && timeout == elapsed
                         ),
                         "{normal:?}"
                     );
