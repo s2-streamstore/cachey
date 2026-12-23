@@ -195,6 +195,4 @@ cargo remove -p <package> <crate>
 cargo generate-lockfile
 ```
 
-All dependency versions live in `[workspace.dependencies]` in the root `Cargo.toml`. After adding a new crate or bumping a requirement with `cargo add`, move the resolved version requirement into `[workspace.dependencies]` and inherit it with `{ workspace = true }` in the member manifest (keeping crate-specific `features` and `optional` in the member manifest).
-
 Use `--locked` with normal build, check, test, run, document, fetch, and metadata commands. The pull request dependency gate verifies each proposed lockfile change before Rust build jobs start.
