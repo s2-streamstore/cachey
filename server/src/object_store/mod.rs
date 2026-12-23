@@ -20,7 +20,7 @@ pub(crate) use admission::ReplicaAdmissionMetrics;
 pub use config::{DownloadLimits, ReplicaLimits, S3RequestConfig};
 pub(crate) use config::{DownloadPolicy, DownloadPolicyOverrides};
 pub use downloader::{
-    Backend, DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase, ObjectPiece,
+    Backend, DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase, MapError, ObjectPiece,
     PrepareRequest, ReadRequest,
 };
 pub(crate) use downloader::{

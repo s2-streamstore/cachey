@@ -198,26 +198,6 @@ impl<'a, B: Backend + ?Sized> PrepareRequest<'a, B> {
         self.exact = exact;
         self
     }
-
-    /// Rebind this preparation request to an inner [`Backend`], forwarding all caller metadata
-    /// while substituting the inner backend's configuration.
-    #[must_use]
-    pub const fn rebind<'b, Inner: Backend + ?Sized>(
-        &self,
-        config: &'b Inner::Config,
-    ) -> PrepareRequest<'b, Inner>
-    where
-        'a: 'b,
-    {
-        PrepareRequest {
-            object: self.object,
-            byterange: self.byterange,
-            object_size: self.object_size,
-            checksum: self.checksum,
-            exact: self.exact,
-            config,
-        }
-    }
 }
 
 /// A storage client that reads immutable objects from the replica Cachey selects for each attempt.
@@ -318,45 +298,87 @@ impl<'a> ReadAttempt<'a> {
     }
 }
 
-impl<'a, B: Backend + ?Sized> ReadRequest<'a, B> {
+impl<B: Backend + ?Sized> ReadRequest<'_, B> {
     /// Streaming backends report the validated response length before reading the body
     /// so Cachey can time a body hedge. Omit this for buffered reads so their full latency
     /// trains the first-byte and request models only.
     pub fn received_headers(&self, body_bytes: u64) {
         self.timeline.receive_headers(body_bytes);
     }
+}
 
-    /// Rebind this attempt to an inner [`Backend`], preserving Cachey's deadline, hedge flag,
-    /// and latency timeline while substituting the inner backend's replica, config, and prepared
-    /// state.
-    ///
-    /// Because the shared timeline records [`Self::received_headers`] once per attempt, the inner
-    /// backend must announce the same payload length that the outer wrapper returns. If a wrapper
-    /// transforms [`ObjectPiece::data`], build a new [`ObjectPiece`] or clear/recompute
-    /// [`ObjectPiece::verified_checksum`].
+/// Wraps a [`Backend`], transforming [`DownloadError`] values returned by [`Backend::read`] while
+/// preserving its replica resolution, configuration parsing, request preparation, deadline, hedge
+/// flag, and latency timeline.
+#[derive(Clone)]
+pub struct MapError<B, F> {
+    backend: B,
+    map_error: F,
+}
+
+impl<B, F> MapError<B, F> {
     #[must_use]
-    pub const fn rebind<'b, Inner: Backend + ?Sized>(
+    pub const fn new(backend: B, map_error: F) -> Self {
+        Self { backend, map_error }
+    }
+}
+
+impl<B: std::fmt::Debug, F> std::fmt::Debug for MapError<B, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MapError")
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B, F> Backend for MapError<B, F>
+where
+    B: Backend,
+    F: Fn(DownloadError) -> DownloadError + Send + Sync + 'static,
+{
+    type Config = B::Config;
+    type Replica = B::Replica;
+    type Request = B::Request;
+
+    fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+        self.backend.resolve_replica(name)
+    }
+
+    fn parse_config(&self, value: &str) -> Result<Self::Config, &'static str> {
+        self.backend.parse_config(value)
+    }
+
+    fn prepare_request(
         &self,
-        replica: &'b Inner::Replica,
-        config: &'b Inner::Config,
-        prepared: &'b Inner::Request,
-    ) -> ReadRequest<'b, Inner>
-    where
-        'a: 'b,
-    {
-        ReadRequest {
-            replica_name: self.replica_name,
-            replica,
-            object: self.object,
-            range: self.range,
-            object_size: self.object_size,
-            checksum: self.checksum,
-            deadline: self.deadline,
-            config,
-            prepared,
-            is_hedge: self.is_hedge,
-            timeline: self.timeline,
-        }
+        request: PrepareRequest<'_, Self>,
+    ) -> Result<Self::Request, &'static str> {
+        self.backend.prepare_request(PrepareRequest {
+            object: request.object,
+            byterange: request.byterange,
+            object_size: request.object_size,
+            checksum: request.checksum,
+            exact: request.exact,
+            config: request.config,
+        })
+    }
+
+    async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+        self.backend
+            .read(ReadRequest {
+                replica_name: request.replica_name,
+                replica: request.replica,
+                object: request.object,
+                range: request.range,
+                object_size: request.object_size,
+                checksum: request.checksum,
+                deadline: request.deadline,
+                config: request.config,
+                prepared: request.prepared,
+                is_hedge: request.is_hedge,
+                timeline: request.timeline,
+            })
+            .await
+            .map_err(&self.map_error)
     }
 }
 
@@ -409,8 +431,7 @@ pub struct ObjectPiece {
     /// Whole-object checksum already verified over `data` by the backend.
     ///
     /// Set this only when the backend has actually verified `data` against the checksum (not
-    /// merely observed an unverified header). Wrappers that transform `data` must build a new
-    /// [`ObjectPiece`] or clear/recompute this field. When present with the same algorithm as
+    /// merely observed an unverified header). When present with the same algorithm as
     /// `C0-Checksum`, Cachey skips re-hashing `data` while still validating size/range metadata
     /// and rejecting mismatches with [`DownloadError::Conflict`].
     pub verified_checksum: Option<Checksum>,
@@ -4670,56 +4691,21 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Clone)]
-    struct ZeroByteAsMissingS3(aws_sdk_s3::Client);
-
-    impl Backend for ZeroByteAsMissingS3 {
-        type Config = S3RequestConfig;
-        type Replica = ();
-        type Request = ();
-
-        fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
-            self.0.resolve_replica(name)
-        }
-
-        fn parse_config(&self, value: &str) -> Result<Self::Config, &'static str> {
-            self.0.parse_config(value)
-        }
-
-        fn prepare_request(
-            &self,
-            request: super::PrepareRequest<'_, Self>,
-        ) -> Result<Self::Request, &'static str> {
-            self.0.prepare_request(request.rebind(request.config))
-        }
-
-        async fn read(
-            &self,
-            request: super::ReadRequest<'_, Self>,
-        ) -> Result<super::ObjectPiece, DownloadError> {
-            match self
-                .0
-                .read(request.rebind(request.replica, request.config, request.prepared))
-                .await
-            {
-                Err(DownloadError::RangeNotSatisfied {
-                    object_size: Some(0),
-                    ..
-                }) => Err(DownloadError::NoSuchKey),
-                other => other,
-            }
-        }
-    }
-
     fn zero_byte_as_missing_downloader(
         responses: Vec<(&'static str, HttpResponse)>,
-    ) -> Downloader<ZeroByteAsMissingS3> {
+    ) -> Downloader<impl Backend<Config = S3RequestConfig, Request = ()>> {
         let client = s3_client_with_connector(QueuedConnector {
             responses: Mutex::new(responses.into()),
             ranges_seen: Arc::new(Mutex::new(Vec::new())),
         });
         Downloader::new(
-            ZeroByteAsMissingS3(client),
+            super::MapError::new(client, |err| match err {
+                DownloadError::RangeNotSatisfied {
+                    object_size: Some(0),
+                    ..
+                } => DownloadError::NoSuchKey,
+                other => other,
+            }),
             DownloadLimits {
                 hedge_budget_percent: 0,
                 ..DownloadLimits::default()
@@ -4730,18 +4716,23 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct RebindInnerBackend {
+    struct MapErrorInnerBackend {
         deadline: tokio::time::Instant,
         seen_hedges: Mutex<Vec<bool>>,
+        fail_on_hedge: bool,
     }
 
-    impl Backend for RebindInnerBackend {
+    impl Backend for MapErrorInnerBackend {
         type Config = u16;
         type Replica = u32;
         type Request = u8;
 
-        fn resolve_replica(&self, _: &ReplicaName) -> Option<u32> {
-            Some(7)
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<u32> {
+            (&**name == "zone-a").then_some(7)
+        }
+
+        fn parse_config(&self, value: &str) -> Result<u16, &'static str> {
+            value.parse().map_err(|_| "bad config")
         }
 
         fn prepare_request(
@@ -4792,65 +4783,62 @@ mod tests {
             );
             request.received_headers(7);
             self.seen_hedges.lock().push(request.is_hedge);
-            std::future::ready(Ok(super::ObjectPiece::new(
-                0,
-                Bytes::from_static(b"1234567"),
-                9,
-            )))
-        }
-    }
-
-    #[derive(Debug)]
-    struct RebindOuterBackend(RebindInnerBackend);
-
-    impl Backend for RebindOuterBackend {
-        type Config = ();
-        type Replica = ();
-        type Request = ();
-
-        fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
-            Some(())
-        }
-
-        fn prepare_request(
-            &self,
-            request: super::PrepareRequest<'_, Self>,
-        ) -> Result<(), &'static str> {
-            let inner_config = 42u16;
-            self.0
-                .prepare_request(request.rebind(&inner_config))
-                .map(|_| ())
-        }
-
-        async fn read(
-            &self,
-            request: super::ReadRequest<'_, Self>,
-        ) -> Result<super::ObjectPiece, DownloadError> {
-            let (inner_replica, inner_config, inner_prepared) = (7u32, 42u16, 9u8);
-            self.0
-                .read(request.rebind(&inner_replica, &inner_config, &inner_prepared))
-                .await
+            let result = if self.fail_on_hedge && request.is_hedge {
+                Err(DownloadError::RangeNotSatisfied {
+                    requested: request.range.clone(),
+                    object_size: Some(0),
+                })
+            } else {
+                Ok(super::ObjectPiece::new(
+                    0,
+                    Bytes::from_static(b"1234567"),
+                    9,
+                ))
+            };
+            std::future::ready(result)
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rebind_forwards_all_request_fields() {
+    async fn map_error_forwards_all_fields_and_transforms_errors() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let wrapper = RebindOuterBackend(RebindInnerBackend {
-            deadline,
-            seen_hedges: Mutex::new(Vec::new()),
-        });
+        let wrapper = super::MapError::new(
+            MapErrorInnerBackend {
+                deadline,
+                seen_hedges: Mutex::new(Vec::new()),
+                fail_on_hedge: true,
+            },
+            |err| match err {
+                DownloadError::RangeNotSatisfied {
+                    object_size: Some(0),
+                    ..
+                } => DownloadError::NoSuchKey,
+                other => other,
+            },
+        );
+        assert!(format!("{wrapper:?}").contains("MapError"));
+
+        let replica_name = ReplicaName::new("zone-a").unwrap();
+        let replica = wrapper.resolve_replica(&replica_name).unwrap();
+        assert_eq!(replica, 7);
+        assert_eq!(
+            wrapper.resolve_replica(&ReplicaName::new("other").unwrap()),
+            None
+        );
+
+        let config = wrapper.parse_config("42").unwrap();
+        assert_eq!(config, 42);
         let object = ObjectKey::new("chunk").unwrap();
-        wrapper
+        let prepared = wrapper
             .prepare_request(
-                super::PrepareRequest::<RebindOuterBackend>::new(&object, &(1..8), &())
+                super::PrepareRequest::new(&object, &(1..8), &config)
                     .with_object_size(Some(9))
                     .with_checksum(Some(CRC_123456789))
                     .with_exact(true),
             )
             .unwrap();
+        assert_eq!(prepared, 9);
 
-        let replica_name = ReplicaName::new("zone-a").unwrap();
         let range = 1..8;
         for is_hedge in [false, true] {
             let timeline = RequestTimeline::default();
@@ -4865,14 +4853,24 @@ mod tests {
                 is_hedge,
                 timeline: &timeline,
             };
-            attempt.execute(&wrapper, &(), &[()], &()).await.unwrap();
+            let result = attempt
+                .execute(&wrapper, &config, &[replica], &prepared)
+                .await;
             assert_eq!(timeline.announced_body_bytes(), Some(7));
+            if is_hedge {
+                assert!(
+                    matches!(result, Err(DownloadError::NoSuchKey)),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.unwrap().data.as_ref(), b"1234567");
+            }
         }
-        assert_eq!(*wrapper.0.seen_hedges.lock(), vec![false, true]);
+        assert_eq!(*wrapper.backend.seen_hedges.lock(), vec![false, true]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rebind_s3_wrapper_trains_body_model_and_keeps_health_neutral() {
+    async fn map_error_s3_wrapper_trains_body_model_and_keeps_health_neutral() {
         let replicas =
             ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
                 .unwrap();
@@ -4899,7 +4897,7 @@ mod tests {
         assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.piece.data.as_ref(), payload.as_slice());
 
-        // Second read after refit interval verifies ReadRequest::rebind trained the body model.
+        // Second read after refit interval verifies MapError preserved the streaming body model.
         advance(Duration::from_secs(1)).await;
         let zone_b_only = ReplicaList::from(ReplicaName::new("zone-b").unwrap());
         downloader
@@ -4926,7 +4924,7 @@ mod tests {
         DownloadError::RangeNotSatisfied { requested: 200..300, object_size: None },
     )]
     #[tokio::test(start_paused = true)]
-    async fn rebind_maps_only_zero_byte_plugs_to_no_such_key(
+    async fn map_error_maps_only_zero_byte_plugs_to_no_such_key(
         #[case] range: Range<u64>,
         #[case] content_range: Option<&str>,
         #[case] expected: DownloadError,
