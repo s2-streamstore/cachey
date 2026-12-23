@@ -46,28 +46,28 @@ impl std::fmt::Display for ReplicaName {
     }
 }
 
-fn validate_replica_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() {
-        return Err("Replica name cannot be empty");
-    }
-    if name.len() > ReplicaName::MAX_LEN {
-        return Err("Replica name too long");
-    }
-    if !name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-        return Err("Replica name must contain only printable ASCII characters");
-    }
-    if name.contains(';') {
-        return Err("Replica name cannot contain semicolons");
-    }
-    Ok(())
-}
-
 impl ReplicaName {
     pub const MAX_LEN: usize = 64;
 
+    pub fn validate(name: &str) -> Result<(), &'static str> {
+        if name.is_empty() {
+            return Err("Replica name cannot be empty");
+        }
+        if name.len() > Self::MAX_LEN {
+            return Err("Replica name too long");
+        }
+        if !name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            return Err("Replica name must contain only printable ASCII characters");
+        }
+        if name.contains(';') {
+            return Err("Replica name cannot contain semicolons");
+        }
+        Ok(())
+    }
+
     pub fn new(name: impl AsRef<str>) -> Result<Self, &'static str> {
         let name = name.as_ref();
-        validate_replica_name(name)?;
+        Self::validate(name)?;
         Ok(Self(SmolStr::new(name)))
     }
 }
@@ -95,25 +95,25 @@ impl std::fmt::Display for ObjectKind {
     }
 }
 
-fn validate_object_kind(key: &str) -> Result<(), &'static str> {
-    if key.is_empty() {
-        return Err("Object kind cannot be empty");
-    }
-    if key.len() > ObjectKind::MAX_LEN {
-        return Err("Object kind too long");
-    }
-    if key.chars().any(char::is_control) {
-        return Err("Object kind cannot contain control characters");
-    }
-    Ok(())
-}
-
 impl ObjectKind {
     pub const MAX_LEN: usize = ReplicaName::MAX_LEN;
 
+    pub fn validate(key: &str) -> Result<(), &'static str> {
+        if key.is_empty() {
+            return Err("Object kind cannot be empty");
+        }
+        if key.len() > Self::MAX_LEN {
+            return Err("Object kind too long");
+        }
+        if key.chars().any(char::is_control) {
+            return Err("Object kind cannot contain control characters");
+        }
+        Ok(())
+    }
+
     pub fn new(key: impl AsRef<str>) -> Result<Self, &'static str> {
         let key = key.as_ref();
-        validate_object_kind(key)?;
+        Self::validate(key)?;
         Ok(Self(SmolStr::new(key)))
     }
 }
@@ -124,7 +124,7 @@ impl<'de> Deserialize<'de> for ObjectKind {
         D: Deserializer<'de>,
     {
         let s = SmolStr::deserialize(deserializer)?;
-        validate_object_kind(&s).map_err(D::Error::custom)?;
+        Self::validate(&s).map_err(D::Error::custom)?;
         Ok(Self(s))
     }
 }
@@ -147,7 +147,7 @@ impl TryFrom<ObjectKind> for ReplicaName {
     type Error = &'static str;
 
     fn try_from(kind: ObjectKind) -> Result<Self, Self::Error> {
-        validate_replica_name(&kind.0)?;
+        Self::validate(&kind.0)?;
         Ok(Self(kind.0))
     }
 }
@@ -161,22 +161,22 @@ impl std::fmt::Display for ObjectKey {
     }
 }
 
-fn validate_object_key(key: &str) -> Result<(), &'static str> {
-    if key.is_empty() {
-        return Err("Object key cannot be empty");
-    }
-    if key.len() > ObjectKey::MAX_LEN {
-        return Err("Object key too long");
-    }
-    Ok(())
-}
-
 impl ObjectKey {
     pub const MAX_LEN: usize = 1024;
 
+    pub fn validate(key: &str) -> Result<(), &'static str> {
+        if key.is_empty() {
+            return Err("Object key cannot be empty");
+        }
+        if key.len() > Self::MAX_LEN {
+            return Err("Object key too long");
+        }
+        Ok(())
+    }
+
     pub fn new(key: impl AsRef<str>) -> Result<Self, &'static str> {
         let key = key.as_ref();
-        validate_object_key(key)?;
+        Self::validate(key)?;
         Ok(Self(SmolStr::new(key)))
     }
 }
@@ -187,7 +187,7 @@ impl<'de> Deserialize<'de> for ObjectKey {
         D: Deserializer<'de>,
     {
         let s = SmolStr::deserialize(deserializer)?;
-        validate_object_key(&s).map_err(D::Error::custom)?;
+        Self::validate(&s).map_err(D::Error::custom)?;
         Ok(Self(s))
     }
 }

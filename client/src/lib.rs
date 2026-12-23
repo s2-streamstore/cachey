@@ -251,14 +251,14 @@ impl Profile {
         replicas: impl IntoIterator<Item: AsRef<str>>,
     ) -> Result<Self, ConfigError> {
         let kind = kind.into();
-        ObjectKind::new(kind.as_ref()).map_err(ConfigError::Invalid)?;
+        ObjectKind::validate(kind.as_ref()).map_err(ConfigError::Invalid)?;
         let parsed_replicas = replicas
             .into_iter()
             .map(|replica| ReplicaName::new(replica.as_ref()).map_err(ConfigError::Invalid))
             .collect::<Result<Vec<_>, _>>()?;
         let replicas = if parsed_replicas.is_empty() {
             // Cachey uses `kind` as the default replica name when `C0-Replica` is omitted.
-            ReplicaName::new(kind.as_ref()).map_err(ConfigError::Invalid)?;
+            ReplicaName::validate(kind.as_ref()).map_err(ConfigError::Invalid)?;
             SmallVec::new()
         } else {
             let unique = ReplicaList::new(parsed_replicas).map_err(ConfigError::Invalid)?;
@@ -926,7 +926,7 @@ impl CacheyClient {
         let Some(orig_endpoint) = self.throughputs.select_endpoint(
             &endpoints,
             profile.kind(),
-            object.as_ref(),
+            object.as_str(),
             None,
             profile.priority,
         ) else {
@@ -950,7 +950,7 @@ impl CacheyClient {
                 match self.throughputs.select_endpoint(
                     &endpoints,
                     profile.kind(),
-                    object.as_ref(),
+                    object.as_str(),
                     Some(&orig_endpoint),
                     profile.priority,
                 ) {
@@ -1013,18 +1013,18 @@ impl<T> Copy for FetchTarget<'_, T> {}
 fn build_object_and_path<K: fmt::Display + ?Sized>(
     kind: &str,
     key: &K,
-) -> Result<(ObjectKey, PathAndQuery), ClientError> {
+) -> Result<(SmolStrBuilder, PathAndQuery), ClientError> {
     use std::fmt::Write as _;
 
-    let mut raw = SmolStrBuilder::new();
-    if write!(&mut raw, "{key}").is_err() {
+    let mut object = SmolStrBuilder::new();
+    if write!(&mut object, "{key}").is_err() {
         return Err(ClientError::InvalidRequest(
             "failed to format object key".to_owned(),
         ));
     }
-    let object =
-        ObjectKey::new(raw.as_str()).map_err(|err| ClientError::InvalidRequest(err.to_owned()))?;
-    let path = PathAndQuery::from_maybe_shared(Bytes::from(fetch_path(kind, &object)))
+    ObjectKey::validate(object.as_str())
+        .map_err(|err| ClientError::InvalidRequest(err.to_owned()))?;
+    let path = PathAndQuery::from_maybe_shared(Bytes::from(fetch_path(kind, object.as_str())))
         .map_err(|err| ClientError::Transport(TransportError::InvalidUri(err)))?;
     Ok((object, path))
 }
