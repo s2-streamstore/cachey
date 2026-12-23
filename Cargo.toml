@@ -10,7 +10,7 @@ license = "MIT"
 repository = "https://github.com/s2-streamstore/cachey"
 
 [workspace.dependencies]
-cachey-common = { version = "0.1.0", path = "common" }
+cachey-common = { version = "0.2.0", path = "common" }
 
 aegis = "0.9.22"
 aligned-vec = "0.6"
