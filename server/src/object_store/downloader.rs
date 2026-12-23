@@ -1133,7 +1133,10 @@ mod tests {
         scripted_downloader(responses).0
     }
 
-    fn s3_client_with_connector(connector: impl HttpConnector + 'static) -> aws_sdk_s3::Client {
+    fn s3_client_with_connector(
+        connector: impl HttpConnector + 'static,
+        max_attempts: u32,
+    ) -> aws_sdk_s3::Client {
         let connector = SharedHttpConnector::new(connector);
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
@@ -1141,7 +1144,11 @@ mod tests {
             .region(Region::new("us-east-1"))
             .endpoint_url("http://s3.test")
             .force_path_style(true)
-            .retry_config(RetryConfig::standard().with_max_attempts(1))
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(max_attempts)
+                    .with_initial_backoff(Duration::from_millis(1)),
+            )
             .retry_partition(crate::object_store::isolated_retry_partition())
             .http_client(http_client_fn(move |_, _| connector.clone()))
             .build();
@@ -1150,7 +1157,7 @@ mod tests {
 
     fn downloader_with_connector(connector: impl HttpConnector + 'static) -> S3Downloader {
         Downloader::new(
-            s3_client_with_connector(connector),
+            s3_client_with_connector(connector, 1),
             DownloadLimits::default(),
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
@@ -4474,23 +4481,23 @@ mod tests {
                 checksum,
             },
             output,
+            None,
             |_| {},
         )
         .await
     }
 
     #[rstest]
-    #[case::no_header(Some(9), Some(CRC_123456789), None, None)]
-    #[case::matching_header(Some(9), Some(CRC_123456789), Some(B64_123456789), Some(CRC_123456789))]
-    #[case::multipart_header(Some(9), Some(CRC_123456789), Some("rosUhgp5mIg=-2"), None)]
-    #[case::undecodable_header(Some(9), Some(CRC_123456789), Some("not-base64"), None)]
-    #[case::unverified_size_mismatch(Some(8), None, Some(B64_123456789), None)]
+    #[case::no_header(Some(9), Some(CRC_123456789), None)]
+    #[case::matching_header(Some(9), Some(CRC_123456789), Some(B64_123456789))]
+    #[case::multipart_header(Some(9), Some(CRC_123456789), Some("rosUhgp5mIg=-2"))]
+    #[case::undecodable_header(Some(9), Some(CRC_123456789), Some("not-base64"))]
+    #[case::unverified_size_mismatch(Some(8), None, Some(B64_123456789))]
     #[tokio::test]
     async fn read_response_accepts_checksum_headers_and_preserves_unverified_size(
         #[case] expected_size: Option<u64>,
         #[case] checksum: Option<Checksum>,
         #[case] header_crc: Option<&str>,
-        #[case] expected_verified: Option<Checksum>,
     ) {
         let output = GetObjectOutput::builder()
             .content_range("bytes 0-8/9")
@@ -4506,7 +4513,7 @@ mod tests {
                 piece.object_size,
                 piece.verified_checksum,
             ),
-            (&b"123456789"[..], 9, expected_verified)
+            (&b"123456789"[..], 9, None)
         );
     }
 
@@ -4717,10 +4724,13 @@ mod tests {
     fn zero_byte_as_missing_downloader(
         responses: Vec<(&'static str, HttpResponse)>,
     ) -> Downloader<impl Backend<Config = S3RequestConfig, Request = ()>> {
-        let client = s3_client_with_connector(QueuedConnector {
-            responses: Mutex::new(responses.into()),
-            ranges_seen: Arc::new(Mutex::new(Vec::new())),
-        });
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(responses.into()),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
         Downloader::new(
             super::MapError::new(client, |err| match err {
                 DownloadError::RangeNotSatisfied {
@@ -4963,50 +4973,88 @@ mod tests {
 
     #[rstest]
     #[case::sdk_crc64nvme(
-        resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"),
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::sdk_retry_after_503(
+        vec![
+            ("zone-a", s3_error_resp(503, "SlowDown", None)),
+            ("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
+        ],
+        2,
         Some(CRC_123456789),
         Ok(Some(CRC_123456789)),
     )]
     #[case::missing_header_hashes_in_fetch_piece(
-        resp_206(&[], "123456789"),
+        vec![("zone-a", resp_206(&[], "123456789"))],
+        1,
         Some(CRC_123456789),
         Ok(None),
     )]
     #[case::multipart_header_hashes_in_fetch_piece(
-        resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "123456789"),
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "123456789"))],
+        1,
         Some(CRC_123456789),
         Ok(None),
     )]
     #[case::multipart_header_corrupt_body_conflicts(
-        resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "987654321"),
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "987654321"))],
+        1,
+        Some(CRC_123456789),
+        Err(()),
+    )]
+    #[case::whitespace_header_falls_back_to_local_hash(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", " rosUhgp5mIg=")], "123456789"))],
+        1,
+        Some(CRC_123456789),
+        Ok(None),
+    )]
+    #[case::whitespace_header_corrupt_body_conflicts(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", " rosUhgp5mIg=")], "987654321"))],
+        1,
         Some(CRC_123456789),
         Err(()),
     )]
     #[case::other_sdk_algo_matches(
-        resp_206(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"),
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"))],
+        1,
         Some(CRC_123456789),
         Ok(None),
     )]
     #[case::other_sdk_algo_conflicts(
-        resp_206(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"),
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"))],
+        1,
         Some(CRC_123456789),
         Err(()),
     )]
     #[case::unchecksummed_leaves_verified_checksum_none(
-        resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"),
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
         None,
         Ok(None),
     )]
     #[tokio::test(start_paused = true)]
     async fn s3_checksum_verification_modes(
-        #[case] response: HttpResponse,
+        #[case] responses: Vec<(&'static str, HttpResponse)>,
+        #[case] max_attempts: u32,
         #[case] checksum: Option<Checksum>,
         #[case] expected: Result<Option<Checksum>, ()>,
     ) {
-        let downloader = downloader_with_connector(QueuedConnector {
-            responses: Mutex::new(VecDeque::from([("zone-a", response)])),
-            ranges_seen: Arc::new(Mutex::new(Vec::new())),
-        });
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(responses.into()),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            max_attempts,
+        );
+        let downloader = Downloader::new(
+            client,
+            DownloadLimits::default(),
+            Arc::new(Mutex::new(SlidingThroughput::default())),
+        )
+        .unwrap();
         let result = download_with_checksum(&downloader, &["zone-a"], Some(9), checksum).await;
         match expected {
             Ok(expected_verified) => {
