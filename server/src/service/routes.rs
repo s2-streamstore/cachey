@@ -235,7 +235,7 @@ where
 #[derive(Debug)]
 pub struct BackendHeaders {
     backend: Option<HeaderValue>,
-    replicas: Vec<ReplicaName>,
+    replicas: Option<ReplicaList>,
     config: Option<HeaderValue>,
 }
 
@@ -265,14 +265,14 @@ where
         } else {
             &C0_BUCKET_HEADER
         };
-        let mut replicas = Vec::new();
-        for value in parts.headers.get_all(replica_header) {
-            let name = value
-                .to_str()
-                .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid replica header encoding"))?;
-            let replica = ReplicaName::new(name).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-            replicas.push(replica);
-        }
+        let replicas = ReplicaList::try_from_iter(
+            parts.headers.get_all(replica_header).iter().map(|value| {
+                let name = value
+                    .to_str()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid replica header encoding"))?;
+                ReplicaName::new(name).map_err(|msg| (StatusCode::BAD_REQUEST, msg))
+            }),
+        )?;
         Ok(Self {
             backend,
             replicas,
@@ -356,14 +356,12 @@ pub async fn fetch(
 ) -> Response {
     let start = Instant::now();
 
-    let replicas = if replicas.is_empty() {
-        ReplicaName::try_from(kind.clone()).map(ReplicaList::from)
-    } else {
-        ReplicaList::new(replicas)
-    };
     let replicas = match replicas {
-        Ok(replicas) => replicas,
-        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        Some(replicas) => replicas,
+        None => match ReplicaName::try_from(kind.clone()) {
+            Ok(replica) => ReplicaList::from(replica),
+            Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        },
     };
 
     debug!(%kind, ?object, ?replicas, ?byterange, "processing");
@@ -638,7 +636,7 @@ mod tests {
     use crate::{
         object_store::DownloadError,
         service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, validate_checksum_request},
-        types::{Checksum, ObjectKind, ReplicaList, ReplicaName},
+        types::{Checksum, ObjectKind, ReplicaName},
     };
 
     #[tokio::test]
@@ -651,16 +649,13 @@ mod tests {
                 .body(())
                 .unwrap();
             let (mut parts, ()) = request.into_parts();
-            let names = super::BackendHeaders::from_request_parts(&mut parts, &())
+            let replicas = super::BackendHeaders::from_request_parts(&mut parts, &())
                 .await
                 .unwrap()
-                .replicas;
+                .replicas
+                .unwrap();
             assert_eq!(
-                ReplicaList::new(names)
-                    .unwrap()
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .collect::<Vec<&str>>(),
+                replicas.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
                 ["b", "a"]
             );
         }

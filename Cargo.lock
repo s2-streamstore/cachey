@@ -1096,6 +1096,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "testcontainers",
  "thiserror",
@@ -1114,7 +1115,6 @@ version = "0.1.1"
 dependencies = [
  "bytes",
  "cachey-common",
- "compact_str",
  "dashmap",
  "h2",
  "http",
@@ -1133,6 +1133,7 @@ dependencies = [
  "rustls-pki-types",
  "serde_json",
  "smallvec",
+ "smol_str",
  "socket2",
  "thiserror",
  "tokio",
@@ -1146,11 +1147,12 @@ dependencies = [
 name = "cachey-common"
 version = "0.1.0"
 dependencies = [
- "compact_str",
  "http",
  "proptest",
  "serde",
  "serde_json",
+ "smallvec",
+ "smol_str",
 ]
 
 [[package]]
@@ -1193,15 +1195,6 @@ dependencies = [
  "io-extras",
  "io-lifetimes 3.0.2",
  "rustix",
-]
-
-[[package]]
-name = "castaway"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
-dependencies = [
- "rustversion",
 ]
 
 [[package]]
@@ -1331,20 +1324,6 @@ name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
-
-[[package]]
-name = "compact_str"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
-dependencies = [
- "castaway",
- "cfg-if",
- "itoa",
- "serde",
- "static_assertions",
- "zmij",
-]
 
 [[package]]
 name = "const-oid"
@@ -4174,6 +4153,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
+name = "smol_str"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
+dependencies = [
+ "borsh",
+ "serde_core",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4200,12 +4189,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "str_stack"

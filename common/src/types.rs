@@ -1,8 +1,9 @@
-use std::{io::Write as _, ops::Deref};
+use std::{convert::Infallible, io::Write as _, ops::Deref};
 
-use compact_str::CompactString;
 use http::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use smallvec::{SmallVec, smallvec};
+use smol_str::SmolStr;
 
 pub type PageId = u16;
 
@@ -38,7 +39,7 @@ impl Priority {
 
 /// Name of a copy within a storage backend, such as an S3 bucket.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ReplicaName(CompactString);
+pub struct ReplicaName(SmolStr);
 
 impl std::fmt::Display for ReplicaName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,8 +50,9 @@ impl std::fmt::Display for ReplicaName {
 impl ReplicaName {
     pub const MAX_LEN: usize = 64;
 
-    pub fn new(name: impl Into<CompactString>) -> Result<Self, &'static str> {
-        let name = name.into();
+    /// Validates that `name` is non-empty, at most [`Self::MAX_LEN`] bytes, printable ASCII, and
+    /// contains no semicolons.
+    pub fn validate(name: &str) -> Result<(), &'static str> {
         if name.is_empty() {
             return Err("Replica name cannot be empty");
         }
@@ -63,7 +65,13 @@ impl ReplicaName {
         if name.contains(';') {
             return Err("Replica name cannot contain semicolons");
         }
-        Ok(Self(name))
+        Ok(())
+    }
+
+    pub fn new(name: impl AsRef<str>) -> Result<Self, &'static str> {
+        let name = name.as_ref();
+        Self::validate(name)?;
+        Ok(Self(SmolStr::new(name)))
     }
 }
 
@@ -82,7 +90,7 @@ impl AsRef<str> for ReplicaName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct ObjectKind(CompactString);
+pub struct ObjectKind(SmolStr);
 
 impl std::fmt::Display for ObjectKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -93,18 +101,25 @@ impl std::fmt::Display for ObjectKind {
 impl ObjectKind {
     pub const MAX_LEN: usize = ReplicaName::MAX_LEN;
 
-    pub fn new(key: impl Into<CompactString>) -> Result<Self, &'static str> {
-        let key = key.into();
-        if key.is_empty() {
+    /// Validates that `kind` is non-empty, at most [`Self::MAX_LEN`] bytes, and contains no
+    /// control characters.
+    pub fn validate(kind: &str) -> Result<(), &'static str> {
+        if kind.is_empty() {
             return Err("Object kind cannot be empty");
         }
-        if key.len() > Self::MAX_LEN {
+        if kind.len() > Self::MAX_LEN {
             return Err("Object kind too long");
         }
-        if key.chars().any(char::is_control) {
+        if kind.chars().any(char::is_control) {
             return Err("Object kind cannot contain control characters");
         }
-        Ok(Self(key))
+        Ok(())
+    }
+
+    pub fn new(kind: impl AsRef<str>) -> Result<Self, &'static str> {
+        let kind = kind.as_ref();
+        Self::validate(kind)?;
+        Ok(Self(SmolStr::new(kind)))
     }
 }
 
@@ -113,8 +128,9 @@ impl<'de> Deserialize<'de> for ObjectKind {
     where
         D: Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        Self::new(s).map_err(D::Error::custom)
+        let s = SmolStr::deserialize(deserializer)?;
+        Self::validate(&s).map_err(D::Error::custom)?;
+        Ok(Self(s))
     }
 }
 
@@ -136,12 +152,13 @@ impl TryFrom<ObjectKind> for ReplicaName {
     type Error = &'static str;
 
     fn try_from(kind: ObjectKind) -> Result<Self, Self::Error> {
-        Self::new(kind.0)
+        Self::validate(&kind.0)?;
+        Ok(Self(kind.0))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct ObjectKey(CompactString);
+pub struct ObjectKey(SmolStr);
 
 impl std::fmt::Display for ObjectKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -152,15 +169,21 @@ impl std::fmt::Display for ObjectKey {
 impl ObjectKey {
     pub const MAX_LEN: usize = 1024;
 
-    pub fn new(key: impl Into<CompactString>) -> Result<Self, &'static str> {
-        let key = key.into();
+    /// Validates that `key` is non-empty and at most [`Self::MAX_LEN`] bytes.
+    pub fn validate(key: &str) -> Result<(), &'static str> {
         if key.is_empty() {
             return Err("Object key cannot be empty");
         }
         if key.len() > Self::MAX_LEN {
             return Err("Object key too long");
         }
-        Ok(Self(key))
+        Ok(())
+    }
+
+    pub fn new(key: impl AsRef<str>) -> Result<Self, &'static str> {
+        let key = key.as_ref();
+        Self::validate(key)?;
+        Ok(Self(SmolStr::new(key)))
     }
 }
 
@@ -169,8 +192,9 @@ impl<'de> Deserialize<'de> for ObjectKey {
     where
         D: Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        Self::new(s).map_err(D::Error::custom)
+        let s = SmolStr::deserialize(deserializer)?;
+        Self::validate(&s).map_err(D::Error::custom)?;
+        Ok(Self(s))
     }
 }
 
@@ -191,26 +215,33 @@ impl AsRef<str> for ObjectKey {
 /// Nonempty list of replicas in client preference order. Only the first occurrence
 /// of each name is retained.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplicaList(Vec<ReplicaName>);
+pub struct ReplicaList(SmallVec<[ReplicaName; 3]>);
 
 impl ReplicaList {
     pub fn new(replicas: impl IntoIterator<Item = ReplicaName>) -> Result<Self, &'static str> {
-        let mut unique = Vec::new();
+        let Ok(list) = Self::try_from_iter(replicas.into_iter().map(Ok::<_, Infallible>));
+        list.ok_or("At least one replica is required")
+    }
+
+    /// Builds a deduplicated [`ReplicaList`] from a fallible iterator, returning `Ok(None)` if the
+    /// iterator is empty.
+    pub fn try_from_iter<E>(
+        replicas: impl IntoIterator<Item = Result<ReplicaName, E>>,
+    ) -> Result<Option<Self>, E> {
+        let mut unique = SmallVec::new();
         for replica in replicas {
+            let replica = replica?;
             if !unique.contains(&replica) {
                 unique.push(replica);
             }
         }
-        if unique.is_empty() {
-            return Err("At least one replica is required");
-        }
-        Ok(Self(unique))
+        Ok((!unique.is_empty()).then_some(Self(unique)))
     }
 }
 
 impl From<ReplicaName> for ReplicaList {
     fn from(replica: ReplicaName) -> Self {
-        Self(vec![replica])
+        Self(smallvec![replica])
     }
 }
 
@@ -354,6 +385,49 @@ mod tests {
             ["b", "a", "c"]
         );
         assert!(ReplicaList::new([]).is_err());
+    }
+
+    #[test]
+    fn replica_list_try_from_iter_handles_empty_dedup_spill_and_errors() {
+        let spilled =
+            ReplicaList::try_from_iter(["r1", "r2", "r1", "r3", "r4"].map(ReplicaName::new))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            spilled.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            ["r1", "r2", "r3", "r4"]
+        );
+        assert_eq!(
+            ReplicaList::try_from_iter(std::iter::empty::<Result<ReplicaName, &str>>()),
+            Ok(None)
+        );
+        assert!(ReplicaList::try_from_iter(["ok", ""].map(ReplicaName::new)).is_err());
+    }
+
+    #[test]
+    fn string_newtypes_roundtrip_across_inline_heap_boundary() {
+        for len in [23, 24] {
+            let value = "a".repeat(len);
+            let replica = ReplicaName::new(&value).unwrap();
+            assert_eq!(replica.as_ref(), value);
+            assert_eq!(replica.clone(), replica);
+
+            let kind = ObjectKind::new(&value).unwrap();
+            assert_eq!(kind.as_ref(), value);
+            assert_eq!(kind.clone(), kind);
+            let kind_json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ObjectKind>(&kind_json).unwrap(),
+                kind
+            );
+            assert_eq!(ReplicaName::try_from(kind).unwrap(), replica);
+
+            let key = ObjectKey::new(&value).unwrap();
+            assert_eq!(key.as_ref(), value);
+            assert_eq!(key.clone(), key);
+            let key_json = serde_json::to_string(&key).unwrap();
+            assert_eq!(serde_json::from_str::<ObjectKey>(&key_json).unwrap(), key);
+        }
     }
 
     #[test]

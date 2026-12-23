@@ -32,7 +32,6 @@ use cachey_common::{
         range_header_value, validate_checksum_request,
     },
 };
-use compact_str::CompactString;
 use dashmap::DashMap;
 use http::{
     HeaderMap, HeaderValue, Method, StatusCode, Version,
@@ -42,6 +41,7 @@ use http::{
 use http_body::Body as _;
 use rand::RngExt as _;
 use smallvec::SmallVec;
+use smol_str::SmolStrBuilder;
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -251,24 +251,26 @@ impl Profile {
         replicas: impl IntoIterator<Item: AsRef<str>>,
     ) -> Result<Self, ConfigError> {
         let kind = kind.into();
-        ObjectKind::new(kind.as_ref()).map_err(ConfigError::Invalid)?;
-        let parsed_replicas = replicas
-            .into_iter()
-            .map(|replica| ReplicaName::new(replica.as_ref()).map_err(ConfigError::Invalid))
-            .collect::<Result<Vec<_>, _>>()?;
-        let replicas = if parsed_replicas.is_empty() {
-            // Cachey uses `kind` as the default replica name when `C0-Replica` is omitted.
-            ReplicaName::new(kind.as_ref()).map_err(ConfigError::Invalid)?;
-            SmallVec::new()
-        } else {
-            let unique = ReplicaList::new(parsed_replicas).map_err(ConfigError::Invalid)?;
-            if unique.len() > MAX_PROFILE_REPLICAS {
-                return Err(ConfigError::Invalid("too many distinct replicas"));
+        ObjectKind::validate(kind.as_ref()).map_err(ConfigError::Invalid)?;
+        let replicas = match ReplicaList::try_from_iter(
+            replicas
+                .into_iter()
+                .map(|replica| ReplicaName::new(replica.as_ref()).map_err(ConfigError::Invalid)),
+        )? {
+            None => {
+                // Cachey uses `kind` as the default replica name when `C0-Replica` is omitted.
+                ReplicaName::validate(kind.as_ref()).map_err(ConfigError::Invalid)?;
+                SmallVec::new()
             }
-            unique
-                .iter()
-                .map(|name| Ok(HeaderValue::from_str(name.as_ref())?))
-                .collect::<Result<SmallVec<[HeaderValue; 3]>, ConfigError>>()?
+            Some(unique) => {
+                if unique.len() > MAX_PROFILE_REPLICAS {
+                    return Err(ConfigError::Invalid("too many distinct replicas"));
+                }
+                unique
+                    .iter()
+                    .map(|name| Ok(HeaderValue::from_str(name.as_ref())?))
+                    .collect::<Result<SmallVec<[HeaderValue; 3]>, ConfigError>>()?
+            }
         };
         let metrics = ProfileMetrics::new(kind.clone());
         Ok(Self {
@@ -926,7 +928,7 @@ impl CacheyClient {
         let Some(orig_endpoint) = self.throughputs.select_endpoint(
             &endpoints,
             profile.kind(),
-            object.as_ref(),
+            object.as_str(),
             None,
             profile.priority,
         ) else {
@@ -950,7 +952,7 @@ impl CacheyClient {
                 match self.throughputs.select_endpoint(
                     &endpoints,
                     profile.kind(),
-                    object.as_ref(),
+                    object.as_str(),
                     Some(&orig_endpoint),
                     profile.priority,
                 ) {
@@ -1013,17 +1015,18 @@ impl<T> Copy for FetchTarget<'_, T> {}
 fn build_object_and_path<K: fmt::Display + ?Sized>(
     kind: &str,
     key: &K,
-) -> Result<(ObjectKey, PathAndQuery), ClientError> {
+) -> Result<(SmolStrBuilder, PathAndQuery), ClientError> {
     use std::fmt::Write as _;
 
-    let mut raw = CompactString::default();
-    if write!(&mut raw, "{key}").is_err() {
+    let mut object = SmolStrBuilder::new();
+    if write!(&mut object, "{key}").is_err() {
         return Err(ClientError::InvalidRequest(
             "failed to format object key".to_owned(),
         ));
     }
-    let object = ObjectKey::new(raw).map_err(|err| ClientError::InvalidRequest(err.to_owned()))?;
-    let path = PathAndQuery::from_maybe_shared(Bytes::from(fetch_path(kind, &object)))
+    ObjectKey::validate(object.as_str())
+        .map_err(|err| ClientError::InvalidRequest(err.to_owned()))?;
+    let path = PathAndQuery::from_maybe_shared(Bytes::from(fetch_path(kind, object.as_str())))
         .map_err(|err| ClientError::Transport(TransportError::InvalidUri(err)))?;
     Ok((object, path))
 }
@@ -1592,6 +1595,32 @@ mod tests {
             unsized_req.headers()["c0-checksum"],
             "crc64nvme:deadbeefcafebabe"
         );
+    }
+
+    #[test]
+    fn build_object_and_path_handles_multi_fragment_display_across_inline_boundary() {
+        struct MultiFragmentKey<'a>(&'a [&'a str]);
+
+        impl std::fmt::Display for MultiFragmentKey<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                for fragment in self.0 {
+                    f.write_str(fragment)?;
+                }
+                Ok(())
+            }
+        }
+
+        let inline_key = MultiFragmentKey(&["tenant/", "01234567/", "0123456"]);
+        assert_eq!(inline_key.to_string().len(), 23);
+        let (object, path) = build_object_and_path("chunks", &inline_key).unwrap();
+        assert_eq!(object.as_str(), "tenant/01234567/0123456");
+        assert_eq!(path.as_str(), "/fetch/chunks/tenant/01234567/0123456");
+
+        let spilled_key = MultiFragmentKey(&["tenant/", "01234567/", "01234567"]);
+        assert_eq!(spilled_key.to_string().len(), 24);
+        let (object, path) = build_object_and_path("chunks", &spilled_key).unwrap();
+        assert_eq!(object.as_str(), "tenant/01234567/01234567");
+        assert_eq!(path.as_str(), "/fetch/chunks/tenant/01234567/01234567");
     }
 
     proptest! {
