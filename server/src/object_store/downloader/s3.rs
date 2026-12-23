@@ -66,10 +66,9 @@ impl ObserveResponseChecksum for Crc64NvmeObserver {
                         .map_or(ValidationState::Inactive, ValidationState::Matched);
                 }
             }
-            ChecksumEventKind::Mismatched(_)
-            | ChecksumEventKind::Errored
-            | ChecksumEventKind::Dropped
-            | _ => {
+            // Any non-match ending (mismatched, errored, dropped, or future variants) clears
+            // active validation for that attempt without disturbing a completed `Matched`.
+            _ => {
                 if matches!(*state, ValidationState::Validating(attempt) if attempt == event.attempt())
                 {
                     *state = ValidationState::Inactive;
@@ -328,15 +327,15 @@ pub(super) fn map_get_object_error(
     let raw_response = error.raw_response();
     let status = raw_response.map(|response| response.status().as_u16());
     let content_range_header =
-        raw_response.and_then(|response| response.headers().get("content-range"));
+        raw_response.and_then(|response| response.headers().try_get("content-range"));
     let has_content_range = content_range_header.is_some();
-    let object_size =
-        content_range_header
-            .and_then(ContentRange::parse)
-            .and_then(|content_range| match content_range {
-                ContentRange::Unsatisfied(range) => Some(range.complete_length),
-                ContentRange::Bytes(_) | ContentRange::UnboundBytes(_) => None,
-            });
+    let object_size = content_range_header
+        .and_then(Result::ok)
+        .and_then(ContentRange::parse)
+        .and_then(|content_range| match content_range {
+            ContentRange::Unsatisfied(range) => Some(range.complete_length),
+            ContentRange::Bytes(_) | ContentRange::UnboundBytes(_) => None,
+        });
     match error.into_service_error() {
         GetObjectError::InvalidObjectState(invalid_object_state) => {
             DownloadError::InvalidObjectState(invalid_object_state.message.unwrap_or_default())
@@ -428,24 +427,30 @@ mod tests {
     #[case::zero_start_unparsed_header_not_overridden(
         416,
         Some("InvalidRange"),
-        Some("Bytes */100"),
+        Some(b"Bytes */100" as &[u8]),
+        0..16_777_216,
+        None
+    )]
+    #[case::zero_start_non_utf8_header_not_overridden(
+        416,
+        Some("InvalidRange"),
+        Some(b"bytes */\xff" as &[u8]),
         0..16_777_216,
         None
     )]
     #[case::empty_range_not_inferred(416, Some("InvalidRange"), None, 0..0, None)]
-    #[case::content_range_header(416, Some("InvalidRange"), Some("bytes */512"), 1024..2048, Some(512))]
-    #[case::nonzero_offset_without_header(416, Some("InvalidRange"), None, 1024..2048, None)]
-    #[case::nonzero_offset_malformed_header(
+    #[case::content_range_header(
         416,
         Some("InvalidRange"),
-        Some("not-a-valid-content-range"),
+        Some(b"bytes */512" as &[u8]),
         1024..2048,
-        None
+        Some(512)
     )]
+    #[case::nonzero_offset_without_header(416, Some("InvalidRange"), None, 1024..2048, None)]
     fn invalid_range_object_size_extraction(
         #[case] status: u16,
         #[case] code: Option<&str>,
-        #[case] content_range: Option<&'static str>,
+        #[case] content_range: Option<&'static [u8]>,
         #[case] range: Range<u64>,
         #[case] expected_size: Option<u64>,
     ) {
@@ -453,12 +458,14 @@ mod tests {
         if let Some(code) = code {
             meta = meta.code(code);
         }
-        let mut response = HttpResponse::new(status.try_into().unwrap(), SdkBody::empty());
+        let mut builder = http::Response::builder().status(status);
         if let Some(content_range) = content_range {
-            response
-                .headers_mut()
-                .insert("content-range", content_range);
+            builder = builder.header(
+                "content-range",
+                http::HeaderValue::from_bytes(content_range).unwrap(),
+            );
         }
+        let response = HttpResponse::try_from(builder.body(SdkBody::empty()).unwrap()).unwrap();
         let mapped = map_get_object_error(
             &ReplicaName::new("zone-a").unwrap(),
             &range,
@@ -485,7 +492,7 @@ mod tests {
         let observer = Crc64NvmeObserver::default();
         let send = |attempt, kind| observer.on_event(&ChecksumEvent::new(attempt, kind));
 
-        // Stale drop from attempt 1 must not clear active validation on attempt 2.
+        // Stale drop or match from attempt 1 must not affect active validation on attempt 2.
         send(
             1,
             ChecksumEventKind::Validating(Validating::new("crc64nvme")),
@@ -495,6 +502,7 @@ mod tests {
             ChecksumEventKind::Validating(Validating::new("crc64nvme")),
         );
         send(1, ChecksumEventKind::Dropped);
+        send(1, ChecksumEventKind::Matched(Match::new(B64_CRC64)));
         assert_eq!(observer.matched(), None);
 
         // Matched is terminal for the attempt; a subsequent Dropped must not clear it.
@@ -516,12 +524,14 @@ mod tests {
                 5,
                 ChecksumEventKind::NotValidated(NotValidated::new(ChecksumSkip::NoChecksum)),
             ),
+            (6, ChecksumEventKind::Dropped),
         ] {
             send(
                 attempt,
                 ChecksumEventKind::Validating(Validating::new("crc64nvme")),
             );
             send(attempt, ending);
+            send(attempt, ChecksumEventKind::Matched(Match::new(B64_CRC64)));
             assert_eq!(observer.matched(), None);
         }
     }

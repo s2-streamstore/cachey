@@ -66,7 +66,8 @@ pub enum DownloadError {
     #[error("Replica {replica} download timed out after {timeout:?}")]
     Timeout {
         replica: ReplicaName,
-        /// Duration before timeout, excluding admission.
+        /// Duration before timeout, excluding admission for a timed-out copy, or total elapsed
+        /// download time when the download deadline expired before an untried replica could start.
         timeout: Duration,
     },
     /// An observed conflict ends the read immediately, cancelling all outstanding copies.
@@ -320,7 +321,7 @@ pub struct MapError<B, F> {
     map_error: F,
 }
 
-impl<B, F> MapError<B, F> {
+impl<B, F: Fn(DownloadError) -> DownloadError> MapError<B, F> {
     #[must_use]
     pub const fn new(backend: B, map_error: F) -> Self {
         Self { backend, map_error }
@@ -4600,18 +4601,18 @@ mod tests {
         response
     }
 
-    async fn download_with_checksum<B: Backend<Request = ()>>(
+    async fn download_with_checksum_config<B: Backend<Request = ()>>(
         downloader: &Downloader<B>,
         replicas: &[&str],
         object_size: Option<u64>,
         checksum: Option<Checksum>,
+        config: &B::Config,
     ) -> Result<super::DownloadOutput, DownloadError> {
         let replicas =
             ReplicaList::new(replicas.iter().map(|name| ReplicaName::new(*name).unwrap())).unwrap();
-        let config = B::Config::default();
         let read = super::DirectRead {
             backend: downloader.backend.as_ref(),
-            config: &config,
+            config,
             replicas: super::resolve_replicas(downloader.backend.as_ref(), &replicas).unwrap(),
             prepared: &(),
         };
@@ -4630,6 +4631,22 @@ mod tests {
                 &read,
             )
             .await
+    }
+
+    async fn download_with_checksum<B: Backend<Request = ()>>(
+        downloader: &Downloader<B>,
+        replicas: &[&str],
+        object_size: Option<u64>,
+        checksum: Option<Checksum>,
+    ) -> Result<super::DownloadOutput, DownloadError> {
+        download_with_checksum_config(
+            downloader,
+            replicas,
+            object_size,
+            checksum,
+            &B::Config::default(),
+        )
+        .await
     }
 
     #[rstest]
@@ -4830,12 +4847,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn map_error_forwards_all_fields_and_transforms_errors() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let wrapper = super::MapError::new(MapErrorInnerBackend(deadline), |err| match err {
-            DownloadError::RangeNotSatisfied {
-                object_size: Some(0),
-                ..
-            } => DownloadError::NoSuchKey,
-            other => other,
+        let wrapper = super::MapError::new(MapErrorInnerBackend(deadline), |err| {
+            // Calling a method on `err` ensures `MapError::new` infers the closure parameter type.
+            if err.repeats_within_replica()
+                && matches!(
+                    err,
+                    DownloadError::RangeNotSatisfied {
+                        object_size: Some(0),
+                        ..
+                    }
+                )
+            {
+                DownloadError::NoSuchKey
+            } else {
+                err
+            }
         });
 
         let replica_name = ReplicaName::new("zone-a").unwrap();
@@ -4889,7 +4915,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn map_error_s3_wrapper_trains_body_model_and_keeps_health_neutral() {
+    async fn map_error_s3_wrapper_trains_body_model_and_applies_mapped_health() {
         let replicas =
             ReplicaList::new(["zone-a", "zone-b"].map(|name| ReplicaName::new(name).unwrap()))
                 .unwrap();
@@ -4898,11 +4924,31 @@ mod tests {
 
         let payload = vec![b'x'; 4096];
         let resp_4k = || resp_206_body(payload.len(), &[], SdkBody::from(payload.clone()));
-        let downloader = zero_byte_as_missing_downloader(vec![
-            ("zone-a", s3_error_resp(416, "InvalidRange", None)),
-            ("zone-b", resp_4k()),
-            ("zone-b", resp_4k()),
-        ]);
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(VecDeque::from([
+                    ("zone-a", s3_error_resp(503, "SlowDown", None)),
+                    ("zone-b", resp_4k()),
+                    ("zone-b", resp_4k()),
+                ])),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
+        // Mapping a health-affecting `Overloaded` error to `NoSuchKey` proves replica health
+        // tracks the mapped error rather than the inner backend's error.
+        let downloader = Downloader::new(
+            super::MapError::new(client, |err| match err {
+                DownloadError::Overloaded(_) => DownloadError::NoSuchKey,
+                other => other,
+            }),
+            DownloadLimits {
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            Arc::new(Mutex::new(SlidingThroughput::default())),
+        )
+        .unwrap();
         let output = downloader
             .download(
                 &replicas,
@@ -4912,7 +4958,7 @@ mod tests {
                 &config,
             )
             .await
-            .expect("should fall back from 0-byte plug to zone-b");
+            .expect("should fall back from mapped error to zone-b");
         assert_eq!(output.used_replica_idx, 1);
         assert_eq!(output.piece.data.as_ref(), payload.as_slice());
 
@@ -4975,6 +5021,14 @@ mod tests {
     #[case::sdk_crc64nvme(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
         1,
+        S3RequestConfig::default(),
+        Some(CRC_123456789),
+        Ok(Some(CRC_123456789)),
+    )]
+    #[case::sdk_crc64nvme_with_config_override(
+        vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
+        1,
+        S3RequestConfig { max_attempts: Some(1), ..S3RequestConfig::default() },
         Some(CRC_123456789),
         Ok(Some(CRC_123456789)),
     )]
@@ -4984,54 +5038,63 @@ mod tests {
             ("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789")),
         ],
         2,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Ok(Some(CRC_123456789)),
     )]
     #[case::missing_header_hashes_in_fetch_piece(
         vec![("zone-a", resp_206(&[], "123456789"))],
         1,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Ok(None),
     )]
     #[case::multipart_header_hashes_in_fetch_piece(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "123456789"))],
         1,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Ok(None),
     )]
     #[case::multipart_header_corrupt_body_conflicts(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", "rosUhgp5mIg=-2")], "987654321"))],
         1,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Err(()),
     )]
     #[case::whitespace_header_falls_back_to_local_hash(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", " rosUhgp5mIg=")], "123456789"))],
         1,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Ok(None),
     )]
     #[case::whitespace_header_corrupt_body_conflicts(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", " rosUhgp5mIg=")], "987654321"))],
         1,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Err(()),
     )]
     #[case::other_sdk_algo_matches(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc32", "y/Q5Jg==")], "123456789"))],
         1,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Ok(None),
     )]
     #[case::other_sdk_algo_conflicts(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc32", "AV8CAQ==")], "987654321"))],
         1,
+        S3RequestConfig::default(),
         Some(CRC_123456789),
         Err(()),
     )]
     #[case::unchecksummed_leaves_verified_checksum_none(
         vec![("zone-a", resp_206(&[("x-amz-checksum-crc64nvme", B64_123456789)], "123456789"))],
         1,
+        S3RequestConfig::default(),
         None,
         Ok(None),
     )]
@@ -5039,6 +5102,7 @@ mod tests {
     async fn s3_checksum_verification_modes(
         #[case] responses: Vec<(&'static str, HttpResponse)>,
         #[case] max_attempts: u32,
+        #[case] req_config: S3RequestConfig,
         #[case] checksum: Option<Checksum>,
         #[case] expected: Result<Option<Checksum>, ()>,
     ) {
@@ -5055,7 +5119,9 @@ mod tests {
             Arc::new(Mutex::new(SlidingThroughput::default())),
         )
         .unwrap();
-        let result = download_with_checksum(&downloader, &["zone-a"], Some(9), checksum).await;
+        let result =
+            download_with_checksum_config(&downloader, &["zone-a"], Some(9), checksum, &req_config)
+                .await;
         match expected {
             Ok(expected_verified) => {
                 assert_eq!(result.unwrap().piece.verified_checksum, expected_verified);
