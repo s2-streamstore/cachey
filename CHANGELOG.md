@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0](https://github.com/s2-streamstore/cachey/compare/0.19.0...0.20.0) - 2026-12-23
+
+### Added
+
+- [**breaking**] add backend prepare_request, per-replica admission, and metrics facade ([#271](https://github.com/s2-streamstore/cachey/pull/271))
+
 ## [0.19.0](https://github.com/s2-streamstore/cachey/compare/0.18.0...0.19.0) - 2026-12-22
 
 ### Added
