@@ -11,6 +11,9 @@ use super::{DownloadError, DownloadLimits, ReplicaLimits};
 use crate::types::{Priority, ReplicaName};
 
 const INTERVAL_ALPHA: f64 = 0.1;
+/// Minimum elapsed span before flushing a grant-pace window. Coalesces synchronized multi-slot
+/// releases without imposing a floor on the resulting per-grant interval.
+const PACE_WINDOW: Duration = Duration::from_millis(1);
 /// A queue younger than this is absorbing a burst rather than standing.
 const BURST_WINDOW: Duration = Duration::from_millis(100);
 /// The shortest a copy may wait in a standing queue, so short reads are not shed.
@@ -43,6 +46,20 @@ enum WaitGrant {
     RetryGlobal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaceSampling {
+    /// Record grant-interval pace when freeing capacity held by an active permit.
+    Sample,
+    /// Hand off capacity without sampling pace (unconsumed waiter grants).
+    Skip,
+}
+
+impl PaceSampling {
+    fn at(self) -> Option<Instant> {
+        (self == Self::Sample).then(Instant::now)
+    }
+}
+
 #[derive(Debug)]
 struct WaiterEntry {
     id: u64,
@@ -53,60 +70,84 @@ struct WaiterEntry {
     paired_global: Option<(Priority, u64)>,
 }
 
-/// Copies waiting for admission, which depart when admitted, expired, or cancelled.
+/// Copies waiting for admission, whose wait is predicted from actual permit grants.
 #[derive(Debug, Default)]
 struct Queue {
     waiting: u32,
+    pending_grants: u32,
     /// When the queue last became non-empty.
     formed_at: Option<Instant>,
-    /// Moving average of the time between departures since the queue last emptied.
-    interval: Duration,
-    last_departure: Option<Instant>,
+    /// Start of the active pace-measurement window.
+    window_start: Option<Instant>,
+    /// Timestamp of the most recent sampled grant.
+    last_grant: Option<Instant>,
+    avg_elapsed_secs: f64,
+    avg_grants: f64,
 }
 
 impl Queue {
-    /// Each copy ahead, and then this one, takes an interval to depart, counting from the
-    /// last departure.
-    fn predicted_wait(&self, now: Instant) -> Duration {
-        self.last_departure.map_or(Duration::ZERO, |last| {
-            self.interval
-                .saturating_mul(self.waiting + 1)
-                .saturating_sub(now.saturating_duration_since(last))
-        })
-    }
-
-    fn observed_predicted_wait(&self, now: Instant) -> Option<Duration> {
-        let last = self.last_departure?;
-        if self.interval.is_zero() {
+    fn interval(&self) -> Option<Duration> {
+        if self.avg_grants <= 0.0 {
             return None;
         }
+        Duration::try_from_secs_f64(self.avg_elapsed_secs / self.avg_grants)
+            .ok()
+            .filter(|interval| !interval.is_zero())
+    }
+
+    /// Each copy ahead, and then this one, takes an interval to be granted, counting from the
+    /// last sampled grant. Once elapsed time exceeds one interval without another grant, the
+    /// remaining `waiting` intervals still lie ahead and wait is at least the ongoing stall
+    /// `elapsed`.
+    fn predicted_wait(&self, now: Instant) -> Option<Duration> {
+        let last = self.last_grant?;
+        let interval = self.interval()?;
         let elapsed = now.saturating_duration_since(last);
-        let wait = if elapsed <= self.interval {
-            self.interval
+        let wait = if elapsed <= interval {
+            interval
                 .saturating_mul(self.waiting + 1)
                 .saturating_sub(elapsed)
         } else {
-            self.interval.saturating_mul(self.waiting).max(elapsed)
+            interval.saturating_mul(self.waiting).max(elapsed)
         };
         Some(wait)
     }
 
-    fn depart(&mut self, now: Instant) {
+    fn leave(&mut self) {
         self.waiting -= 1;
         if self.waiting == 0 {
             *self = Self::default();
-        } else if let Some(last) = self.last_departure.replace(now) {
-            let interval = now.saturating_duration_since(last);
-            self.interval = if self.interval.is_zero() {
-                interval
-            } else {
-                self.interval.mul_f64(1.0 - INTERVAL_ALPHA) + interval.mul_f64(INTERVAL_ALPHA)
-            };
         }
+    }
+
+    fn record_grants(&mut self, sample_at: Option<Instant>, granted: u32) {
+        let Some(now) = sample_at.filter(|_| self.waiting > 0 && granted > 0) else {
+            return;
+        };
+        self.last_grant = Some(now);
+        let Some(start) = self.window_start else {
+            self.window_start = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < PACE_WINDOW {
+            self.pending_grants = self.pending_grants.saturating_add(granted);
+            return;
+        }
+        let count = self.pending_grants.saturating_add(granted);
+        self.window_start = Some(now);
+        self.pending_grants = 0;
+        // Smooth elapsed time and grant count separately with the same alpha (zero-init bias
+        // cancels in the ratio) so mixed batch sizes preserve true grants/sec; `PACE_WINDOW`
+        // coalesces sub-millisecond bursts while averaging dampens wider waves.
+        self.avg_elapsed_secs =
+            self.avg_elapsed_secs * (1.0 - INTERVAL_ALPHA) + elapsed.as_secs_f64() * INTERVAL_ALPHA;
+        self.avg_grants =
+            self.avg_grants * (1.0 - INTERVAL_ALPHA) + f64::from(count) * INTERVAL_ALPHA;
     }
 }
 
-/// FIFO waiter queue paired with departure-interval wait prediction.
+/// FIFO waiter queue paired with grant-interval wait prediction.
 #[derive(Debug, Default)]
 struct WaiterQueue {
     next_waiter_id: u64,
@@ -127,9 +168,9 @@ impl WaiterQueue {
         self.waiters.front()
     }
 
-    fn pop_front(&mut self, now: Instant) -> Option<WaiterEntry> {
+    fn pop_front(&mut self) -> Option<WaiterEntry> {
         let waiter = self.waiters.pop_front()?;
-        self.queue.depart(now);
+        self.queue.leave();
         Some(waiter)
     }
 
@@ -156,10 +197,10 @@ impl WaiterQueue {
         (id, rx)
     }
 
-    fn remove(&mut self, id: u64, now: Instant) -> bool {
+    fn remove(&mut self, id: u64) -> bool {
         if let Some(position) = self.waiters.iter().position(|entry| entry.id == id) {
             self.waiters.remove(position);
-            self.queue.depart(now);
+            self.queue.leave();
             return true;
         }
         false
@@ -215,7 +256,10 @@ impl Drop for WaitGuard<'_> {
         }
         self.rx.close();
         match self.rx.try_recv() {
-            Ok(WaitGrant::Single) => self.admission.release(self.priority, self.bytes),
+            Ok(WaitGrant::Single) => {
+                self.admission
+                    .release(self.priority, self.bytes, PaceSampling::Skip);
+            }
             Ok(WaitGrant::Both) => {
                 let global = self
                     .admission
@@ -225,29 +269,33 @@ impl Drop for WaitGuard<'_> {
                 let (g_prio, g_bytes) = self
                     .paired_global
                     .expect("paired grant requires paired global reservation");
-                release_paired(global, g_prio, g_bytes, self.admission, self.bytes);
+                release_paired(
+                    global,
+                    g_prio,
+                    g_bytes,
+                    self.admission,
+                    self.bytes,
+                    PaceSampling::Skip,
+                );
             }
             Ok(WaitGrant::RetryGlobal) => {}
             Err(_) => {
-                let now = Instant::now();
                 if let Some(global) = &self.admission.paired_global {
                     let mut g = global.state.lock();
                     let mut r = self.admission.state.lock();
-                    if r.queues[self.priority.index()].remove(self.id, now) && r.has_waiters() {
+                    if r.queues[self.priority.index()].remove(self.id) && r.has_waiters() {
                         grant_replica_waiters(
                             &mut g,
                             global.caps,
                             &mut r,
                             self.admission.caps,
-                            now,
+                            None,
                         );
                     }
                 } else {
                     let mut state = self.admission.state.lock();
-                    if state.queues[self.priority.index()].remove(self.id, now)
-                        && state.has_waiters()
-                    {
-                        state.grant_waiters(self.admission.caps, now);
+                    if state.queues[self.priority.index()].remove(self.id) && state.has_waiters() {
+                        state.grant_waiters(self.admission.caps, None);
                     }
                 }
             }
@@ -349,7 +397,7 @@ impl BudgetState {
             latest_start
         };
         if now
-            .checked_add(waiters.queue.predicted_wait(now))
+            .checked_add(waiters.queue.predicted_wait(now).unwrap_or_default())
             .is_none_or(|eta| eta >= latest_start)
         {
             return Err(DownloadError::AdmissionTimeout);
@@ -366,25 +414,28 @@ impl BudgetState {
 
     /// Directly hands freed capacity to waiters in strict FIFO order per priority (`High` ahead of
     /// `Normal`), so smaller arrivals and `try_acquire` callers cannot starve a large head waiter.
-    fn grant_waiters(&mut self, caps: DownloadCaps, now: Instant) {
+    fn grant_waiters(&mut self, caps: DownloadCaps, sample_at: Option<Instant>) {
         for priority in [Priority::High, Priority::Normal] {
             if priority == Priority::Normal && !self.queues[Priority::High.index()].is_empty() {
                 break;
             }
             let idx = priority.index();
+            let mut granted = 0;
             while let Some(front) = self.queues[idx].front() {
                 if self.free_requests(priority, caps) == 0
                     || front.bytes > self.free_bytes(priority, caps)
                 {
                     break;
                 }
-                let Some(waiter) = self.queues[idx].pop_front(now) else {
+                let Some(waiter) = self.queues[idx].pop_front() else {
                     break;
                 };
                 if waiter.tx.send(WaitGrant::Single).is_ok() {
                     self.reserve(priority, waiter.bytes);
+                    granted += 1;
                 }
             }
+            self.queues[idx].queue.record_grants(sample_at, granted);
         }
     }
 }
@@ -398,22 +449,24 @@ fn grant_replica_waiters(
     global_caps: DownloadCaps,
     replica: &mut BudgetState,
     replica_caps: DownloadCaps,
-    now: Instant,
+    sample_at: Option<Instant>,
 ) {
     let r_idx = Priority::High.index();
+    let mut granted = 0;
     while let Some(front) = replica.queues[r_idx].front() {
         if replica.free_requests(Priority::High, replica_caps) == 0
             || front.bytes > replica.free_bytes(Priority::High, replica_caps)
         {
             break;
         }
-        let Some(waiter) = replica.queues[r_idx].pop_front(now) else {
+        let Some(waiter) = replica.queues[r_idx].pop_front() else {
             break;
         };
         match waiter.paired_global {
             None => {
                 if waiter.tx.send(WaitGrant::Single).is_ok() {
                     replica.reserve(Priority::High, waiter.bytes);
+                    granted += 1;
                 }
             }
             Some((priority, g_bytes)) => {
@@ -426,6 +479,7 @@ fn grant_replica_waiters(
                     if waiter.tx.send(WaitGrant::Both).is_ok() {
                         global.reserve(priority, g_bytes);
                         replica.reserve(Priority::High, waiter.bytes);
+                        granted += 1;
                     }
                 } else {
                     let _ = waiter.tx.send(WaitGrant::RetryGlobal);
@@ -433,6 +487,9 @@ fn grant_replica_waiters(
             }
         }
     }
+    replica.queues[r_idx]
+        .queue
+        .record_grants(sample_at, granted);
 }
 
 fn release_paired(
@@ -441,19 +498,19 @@ fn release_paired(
     global_bytes: u64,
     replica: &DownloadAdmission,
     replica_bytes: u64,
+    sampling: PaceSampling,
 ) {
-    let now = Instant::now();
     let mut g = global.state.lock();
     g.release(priority, global_bytes);
     {
         let mut r = replica.state.lock();
         r.release(Priority::High, replica_bytes);
         if r.has_waiters() {
-            grant_replica_waiters(&mut g, global.caps, &mut r, replica.caps, now);
+            grant_replica_waiters(&mut g, global.caps, &mut r, replica.caps, sampling.at());
         }
     }
     if g.has_waiters() {
-        g.grant_waiters(global.caps, now);
+        g.grant_waiters(global.caps, sampling.at());
     }
 }
 
@@ -473,7 +530,7 @@ impl DownloadPermit {
 impl Drop for DownloadPermit {
     fn drop(&mut self) {
         if let Some(admission) = self.admission.take() {
-            admission.release(self.priority, self.bytes);
+            admission.release(self.priority, self.bytes, PaceSampling::Sample);
         }
     }
 }
@@ -529,7 +586,7 @@ impl DownloadAdmission {
             predicted_wait: if has_headroom {
                 None
             } else {
-                queue.queue.observed_predicted_wait(Instant::now())
+                queue.queue.predicted_wait(Instant::now())
             },
         }
     }
@@ -557,20 +614,19 @@ impl DownloadAdmission {
         }
     }
 
-    fn release(&self, priority: Priority, bytes: u64) {
-        let now = Instant::now();
+    fn release(&self, priority: Priority, bytes: u64, sampling: PaceSampling) {
         if let Some(global) = &self.paired_global {
             let mut g = global.state.lock();
             let mut r = self.state.lock();
             r.release(priority, bytes);
             if r.has_waiters() {
-                grant_replica_waiters(&mut g, global.caps, &mut r, self.caps, now);
+                grant_replica_waiters(&mut g, global.caps, &mut r, self.caps, sampling.at());
             }
         } else {
             let mut state = self.state.lock();
             state.release(priority, bytes);
             if state.has_waiters() {
-                state.grant_waiters(self.caps, now);
+                state.grant_waiters(self.caps, sampling.at());
             }
         }
     }
@@ -828,7 +884,7 @@ impl CopyPermit {
             (admission, bytes)
         });
         if let Some((old_replica, old_bytes)) = old {
-            old_replica.release(Priority::High, old_bytes);
+            old_replica.release(Priority::High, old_bytes, PaceSampling::Sample);
         }
     }
 }
@@ -842,9 +898,11 @@ impl Drop for CopyPermit {
                 self.global_bytes,
                 &replica,
                 replica_bytes,
+                PaceSampling::Sample,
             );
         } else {
-            self.global.release(self.priority, self.global_bytes);
+            self.global
+                .release(self.priority, self.global_bytes, PaceSampling::Sample);
         }
     }
 }
@@ -951,7 +1009,7 @@ fn step_acquire_copy(
         g.release(g_prio, g_bytes);
         drop(r);
         if g.has_waiters() {
-            g.grant_waiters(global.caps, queued_at);
+            g.grant_waiters(global.caps, None);
         }
         drop(g);
         let (id, rx, deadline) = enqueued.map_err(map_replica_err)?;
@@ -1179,7 +1237,7 @@ mod tests {
             held.unwrap();
         }
 
-        // Once the queue empties, its departures no longer predict waits.
+        // Once the queue empties, its grants no longer predict waits.
         let start = Instant::now();
         let late = start + Duration::from_secs(1);
         let (first, second, third) = tokio::join!(
@@ -1338,26 +1396,32 @@ mod tests {
             admission.try_acquire(Priority::High, 25).unwrap(),
         );
         let late = Instant::now() + Duration::from_secs(5);
+        let mut seed_first = Box::pin(admission.acquire(Priority::Normal, 25, late, UNHURRIED));
+        let mut seed_second = Box::pin(admission.acquire(Priority::Normal, 25, late, UNHURRIED));
         let mut normal_waiter = Box::pin(admission.acquire(Priority::Normal, 25, late, UNHURRIED));
+        assert!(futures::poll!(seed_first.as_mut()).is_pending());
+        assert!(futures::poll!(seed_second.as_mut()).is_pending());
         assert!(futures::poll!(normal_waiter.as_mut()).is_pending());
 
-        // Standing Normal queue + 200 ms departure EWMA -> predicted_wait >= 400 ms.
-        let (r1, r2) = tokio::join!(
-            admission.acquire(
+        // Standing Normal queue + 200 ms grant EWMA -> predicted_wait == 400 ms.
+        sleep(BURST_WINDOW).await;
+        drop(n2);
+        let seeded = seed_first.await.expect("first normal waiter granted");
+        sleep(Duration::from_millis(200)).await;
+        drop(seeded);
+        let n2 = seed_second.await.expect("second normal waiter granted");
+
+        let shed_start = Instant::now();
+        let shed = admission
+            .acquire(
                 Priority::Normal,
                 25,
-                Instant::now() + Duration::from_millis(100),
-                UNHURRIED
-            ),
-            admission.acquire(
-                Priority::Normal,
-                25,
-                Instant::now() + Duration::from_millis(300),
-                UNHURRIED
-            ),
-        );
-        assert!(matches!(r1, Err(DownloadError::AdmissionTimeout)));
-        assert!(matches!(r2, Err(DownloadError::AdmissionTimeout)));
+                Instant::now() + Duration::from_millis(250),
+                UNHURRIED,
+            )
+            .await;
+        assert!(matches!(shed, Err(DownloadError::AdmissionTimeout)));
+        assert_eq!(shed_start.elapsed(), Duration::ZERO);
 
         // High queues past MIN_WAIT without being shed by Normal's predicted_wait or standing
         // queue.
@@ -1603,8 +1667,8 @@ mod tests {
             assert!(futures::poll!(waiter.as_mut()).is_pending());
         }
 
-        // First departure sets `last_departure`; second departure 10 ms later sets `interval =
-        // 10ms` with `waiting == 2` (`w3` and `w4` still queued).
+        // First grant sets `last_grant`; second grant 10 ms later sets `interval = 10ms`
+        // with `waiting == 2` (`w3` and `w4` still queued).
         drop(p0);
         let p1 = w1.await.unwrap();
         sleep(Duration::from_millis(10)).await;
@@ -1733,5 +1797,633 @@ mod tests {
         drop(pc);
         let pd = w_d.await.expect("D acquires paired permits after C");
         drop((pd, hold_s));
+    }
+
+    async fn pin_pending<F: Future>(fut: F) -> std::pin::Pin<Box<F>> {
+        let mut pinned = Box::pin(fut);
+        assert!(futures::poll!(pinned.as_mut()).is_pending());
+        pinned
+    }
+
+    async fn pin_pending_n<F: Future>(
+        count: usize,
+        mut make: impl FnMut(usize) -> F,
+    ) -> Vec<std::pin::Pin<Box<F>>> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push(pin_pending(make(i)).await);
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clustered_timeouts_and_cancellations_do_not_collapse_predicted_wait() {
+        use super::{AcquireError, acquire_copy};
+
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 64,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(1),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(&global)),
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let late = Instant::now() + Duration::from_secs(10);
+
+        let p0 = ra.try_acquire(&r0, 1).unwrap();
+        let w1 = pin_pending(ra.acquire(&r0, 1, late)).await;
+        let w2 = pin_pending(ra.acquire(&r0, 1, late)).await;
+
+        drop(p0);
+        let p1 = w1.await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let cluster_deadline = Instant::now() + Duration::from_millis(50);
+        let timeouts = pin_pending_n(30, |_| ra.acquire(&r0, 1, cluster_deadline)).await;
+        let cancels = pin_pending_n(10, |_| ra.acquire(&r0, 1, late)).await;
+        let keep = pin_pending_n(2, |_| ra.acquire(&r0, 1, late)).await;
+        drop(p1);
+        let p2 = w2.await.unwrap();
+
+        sleep(Duration::from_millis(50)).await;
+        for w in timeouts {
+            assert!(matches!(w.await, Err(DownloadError::AdmissionTimeout)));
+        }
+        drop(cancels);
+
+        // 100 ms pace with 2 waiters left and 50 ms elapsed -> 100 ms * 3 - 50 ms = 250 ms.
+        let headroom = ra.headroom(&r0, 1);
+        assert_eq!(headroom.waiting, 2);
+        assert_eq!(headroom.predicted_wait, Some(Duration::from_millis(250)));
+
+        let shed_at = Instant::now();
+        let err = acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            1,
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(200),
+            true,
+        )
+        .await
+        .err()
+        .expect("tight deadline should shed immediately");
+        assert!(matches!(
+            err,
+            AcquireError::ReplicaTimeout { queued: false }
+        ));
+        assert_eq!(shed_at.elapsed(), Duration::ZERO);
+
+        drop(keep);
+        assert_eq!(ra.headroom(&r0, 1).predicted_wait, None);
+        drop(p2);
+    }
+
+    #[rstest]
+    #[case::single(false)]
+    #[case::paired_both(true)]
+    #[tokio::test(start_paused = true)]
+    async fn dropping_unconsumed_grant_does_not_poison_first_sample(#[case] paired: bool) {
+        use super::{acquire_copy, try_acquire_copy};
+
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: if paired { 8 } else { 1 },
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = paired.then(|| {
+            ReplicaAdmission::new(
+                ReplicaLimits {
+                    max_inflight_requests: Some(1),
+                    ..ReplicaLimits::default()
+                },
+                Some(std::sync::Arc::clone(&global)),
+            )
+        });
+        let r0 = ReplicaName::new("r0").unwrap();
+        let late = Instant::now() + Duration::from_secs(10);
+        let allowance = Duration::from_secs(5);
+        let acquire = || {
+            acquire_copy(
+                &global,
+                Priority::Normal,
+                ra.as_deref(),
+                &r0,
+                1,
+                late,
+                allowance,
+                false,
+            )
+        };
+        let predicted = || match &ra {
+            Some(ra) => ra.headroom(&r0, 1).predicted_wait,
+            None => global.headroom(Priority::Normal, 1).predicted_wait,
+        };
+
+        let p0 = try_acquire_copy(&global, Priority::Normal, ra.as_deref(), &r0, 1)
+            .into_permit()
+            .unwrap();
+        let w1 = pin_pending(acquire()).await;
+        let w2 = pin_pending(acquire()).await;
+        let w3 = pin_pending(acquire()).await;
+        let w4 = pin_pending(acquire()).await;
+
+        let first_grant = Instant::now();
+        drop(p0);
+        tokio::time::advance(Duration::from_micros(10)).await;
+        // Dropping `w1` before polling transfers `WaitGrant::Single` / `WaitGrant::Both` to `w2`
+        // without sampling a microsecond interval.
+        drop(w1);
+        assert_eq!(predicted(), None);
+
+        let p2 = w2.await.unwrap();
+        tokio::time::advance(Duration::from_millis(100).saturating_sub(first_grant.elapsed()))
+            .await;
+        drop(p2);
+        let p3 = w3.await.unwrap();
+        assert_eq!(predicted(), Some(Duration::from_millis(200)));
+        drop((p3, w4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observed_and_shed_predicted_wait_grow_on_stall_despite_ongoing_timeouts() {
+        use super::{AcquireError, acquire_copy};
+
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 64,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(1),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(&global)),
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let late = Instant::now() + Duration::from_secs(10);
+
+        let p0 = ra.try_acquire(&r0, 1).unwrap();
+        let w1 = pin_pending(ra.acquire(&r0, 1, late)).await;
+        let w2 = pin_pending(ra.acquire(&r0, 1, late)).await;
+
+        drop(p0);
+        let p1 = w1.await.unwrap();
+        sleep(Duration::from_millis(10)).await;
+        let base = Instant::now();
+        let periodic = pin_pending_n(5, |i| {
+            ra.acquire(&r0, 1, base + Duration::from_millis((i as u64 + 1) * 30))
+        })
+        .await;
+        let keep = pin_pending_n(2, |_| ra.acquire(&r0, 1, late)).await;
+        drop(p1);
+        let p2 = w2.await.unwrap();
+
+        for (waiter, expected_ms) in periodic.into_iter().zip([60, 60, 90, 120, 150]) {
+            sleep(Duration::from_millis(30)).await;
+            assert!(matches!(waiter.await, Err(DownloadError::AdmissionTimeout)));
+            assert_eq!(
+                ra.headroom(&r0, 1).predicted_wait,
+                Some(Duration::from_millis(expected_ms))
+            );
+        }
+
+        // At a 150 ms stall, a copy with 100 ms patience sheds immediately instead of queueing.
+        let shed_at = Instant::now();
+        let err = acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            1,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(100),
+            true,
+        )
+        .await
+        .err()
+        .expect("stalled queue should shed tight patience immediately");
+        assert!(matches!(
+            err,
+            AcquireError::ReplicaTimeout { queued: false }
+        ));
+        assert_eq!(shed_at.elapsed(), Duration::ZERO);
+
+        drop((p2, keep));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_grants_and_closed_receivers_preserve_wait_pace() {
+        use super::{BudgetState, DownloadCaps};
+
+        // First-sample batch: 4 waiters granted after 100 ms -> 25 ms sample, 1 left -> 50 ms.
+        let admission = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: 100,
+            max_inflight_requests: 10,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let late = Instant::now() + Duration::from_secs(10);
+        let p_small = admission.try_acquire(Priority::Normal, 20).unwrap();
+        let p_large = admission.try_acquire(Priority::Normal, 80).unwrap();
+        let mut waiters = pin_pending_n(6, |_| {
+            admission.acquire(Priority::Normal, 20, late, UNHURRIED)
+        })
+        .await;
+        drop(p_small);
+        let w1 = waiters.remove(0).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        drop(p_large);
+        let granted: Vec<_> = futures::future::join_all(waiters.drain(..4))
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            admission.headroom(Priority::Normal, 20).predicted_wait,
+            Some(Duration::from_millis(50))
+        );
+        drop((w1, granted, waiters));
+
+        let caps = DownloadCaps {
+            max_bytes: 100,
+            normal_max_bytes: 100,
+            max_requests: 10,
+            normal_max_requests: 10,
+        };
+        let t0 = Instant::now();
+        let setup = |count| {
+            let mut state = BudgetState::default();
+            assert!(state.try_reserve(Priority::Normal, 20, caps));
+            assert!(state.try_reserve(Priority::Normal, 80, caps));
+            let rxs: Vec<_> = (0..count)
+                .map(|_| {
+                    state.queues[Priority::Normal.index()]
+                        .enqueue(20, t0, false, None)
+                        .1
+                })
+                .collect();
+            (state, rxs)
+        };
+
+        // Mixed batch sizes: 1 grant after 100 ms + 4 grants after 100 ms -> ~38.8 ms/grant.
+        let (mut state, _rxs) = setup(7);
+        for (ms, freed) in [(0, 20), (100, 20), (200, 80)] {
+            state.release(Priority::Normal, freed);
+            state.grant_waiters(caps, Some(t0 + Duration::from_millis(ms)));
+        }
+        let mixed_wait = state.queues[Priority::Normal.index()]
+            .queue
+            .predicted_wait(t0 + Duration::from_millis(200))
+            .expect("pace established");
+        assert!(
+            (Duration::from_millis(77)..=Duration::from_millis(78)).contains(&mixed_wait),
+            "expected ~77.6 ms wait for 1 remaining waiter, got {mixed_wait:?}"
+        );
+
+        // Closed receivers skipped inside `grant_waiters` do not sample zero intervals.
+        let (mut state, mut rxs) = setup(7);
+        for ms in [0, 100] {
+            state.release(Priority::Normal, 20);
+            state.grant_waiters(caps, Some(t0 + Duration::from_millis(ms)));
+            assert!(rxs.remove(0).try_recv().is_ok());
+        }
+        drop(rxs.drain(..3).collect::<Vec<_>>());
+        state.release(Priority::Normal, 20);
+        state.grant_waiters(caps, Some(t0 + Duration::from_millis(200)));
+        assert!(rxs.remove(0).try_recv().is_ok());
+        assert_eq!(
+            state.queues[Priority::Normal.index()]
+                .queue
+                .predicted_wait(t0 + Duration::from_millis(200)),
+            Some(Duration::from_millis(200))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternating_batches_synchronized_waves_and_sub_millisecond_pace_stay_accurate() {
+        use super::{BudgetState, DownloadCaps, Queue};
+
+        // Steady-state alternating 1-grant and 9-grant batches every 100 ms (true pace: 20 ms).
+        let t0 = Instant::now();
+        let caps = DownloadCaps {
+            max_bytes: 90,
+            normal_max_bytes: 90,
+            max_requests: 16,
+            normal_max_requests: 16,
+        };
+        let mut mixed = BudgetState::default();
+        assert!(mixed.try_reserve(Priority::Normal, 90, caps));
+        let mut mixed_rxs = Vec::new();
+        for _ in 0..20 {
+            mixed_rxs.push(
+                mixed.queues[Priority::Normal.index()]
+                    .enqueue(90, t0, false, None)
+                    .1,
+            );
+            for _ in 0..9 {
+                mixed_rxs.push(
+                    mixed.queues[Priority::Normal.index()]
+                        .enqueue(10, t0, false, None)
+                        .1,
+                );
+            }
+        }
+        for _ in 0..2 {
+            mixed_rxs.push(
+                mixed.queues[Priority::Normal.index()]
+                    .enqueue(90, t0, false, None)
+                    .1,
+            );
+        }
+        let mut now = t0;
+        mixed.release(Priority::Normal, 90);
+        mixed.grant_waiters(caps, Some(now));
+        for _ in 0..20 {
+            now += Duration::from_millis(100);
+            mixed.release(Priority::Normal, 90);
+            mixed.grant_waiters(caps, Some(now));
+            now += Duration::from_millis(100);
+            for _ in 0..9 {
+                mixed.release(Priority::Normal, 10);
+            }
+            mixed.grant_waiters(caps, Some(now));
+        }
+        let wait_per_grant = mixed.queues[Priority::Normal.index()]
+            .queue
+            .interval()
+            .expect("steady-state interval");
+        assert!(
+            (Duration::from_millis(18)..=Duration::from_millis(22)).contains(&wait_per_grant),
+            "expected ~20 ms per grant across alternating 1/9 batches, got {wait_per_grant:?}"
+        );
+
+        // 64 slots releasing 1 us apart every 100 ms (true pace: 1.5625 ms, 127 waiting -> 200 ms).
+        let mut queue = Queue {
+            waiting: 400,
+            ..Queue::default()
+        };
+        let mut now = t0;
+        for wave in 0..4u64 {
+            let wave_start = t0 + Duration::from_millis(wave * 100);
+            for slot in 0..64u64 {
+                now = wave_start + Duration::from_micros(slot);
+                queue.leave();
+                queue.record_grants(Some(now), 1);
+            }
+        }
+        queue.waiting = 127;
+        let predicted = queue.predicted_wait(now).expect("pace established");
+        assert!(
+            (Duration::from_millis(195)..=Duration::from_millis(205)).contains(&predicted),
+            "expected ~200 ms wait for 127 waiters behind 64-slot 100 ms waves, got {predicted:?}"
+        );
+
+        // Legitimate sub-millisecond pace (50 us/grant) is measured accurately with no floor.
+        let mut fast = Queue {
+            waiting: 100,
+            ..Queue::default()
+        };
+        for i in 0..=40u64 {
+            fast.leave();
+            fast.record_grants(Some(t0 + Duration::from_micros(i * 50)), 1);
+        }
+        assert_eq!(fast.interval(), Some(Duration::from_micros(50)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_global_bounces_preserve_replica_wait_pace() {
+        use super::{acquire_copy, try_acquire_copy};
+
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 4,
+            max_inflight_bytes: 400,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(10),
+                max_inflight_bytes: Some(100),
+                per_request_overhead_bytes: 0,
+            },
+            Some(std::sync::Arc::clone(&global)),
+        );
+        let rep_r = ReplicaName::new("r").unwrap();
+        let late = Instant::now() + Duration::from_secs(10);
+        let allowance = Duration::from_secs(5);
+        let make = |bytes| {
+            acquire_copy(
+                &global,
+                Priority::Normal,
+                Some(&ra),
+                &rep_r,
+                bytes,
+                late,
+                allowance,
+                false,
+            )
+        };
+
+        let p_unpaired = ra.try_acquire(&rep_r, 50).unwrap();
+        let p_paired = try_acquire_copy(&global, Priority::Normal, Some(&ra), &rep_r, 50)
+            .into_permit()
+            .unwrap();
+        let w1 = pin_pending(make(50)).await;
+        let w2 = pin_pending(make(50)).await;
+        let smalls = pin_pending_n(4, |_| make(10)).await;
+        let big = pin_pending(make(60)).await;
+
+        drop(p_paired);
+        let p1 = w1.await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        drop(p1);
+        let p2 = w2.await.unwrap();
+
+        // Saturate global so freeing 50 B on `rep_r` bounces all 4 small waiters via
+        // `RetryGlobal` while `big` (60 B) stays queued.
+        let global_fills: Vec<_> = (0..3)
+            .map(|_| global.try_acquire(Priority::Normal, 10).unwrap())
+            .collect();
+        sleep(Duration::from_millis(20)).await;
+        drop(p_unpaired);
+        let headroom = ra.headroom(&rep_r, 60);
+        assert_eq!(headroom.waiting, 1);
+        assert_eq!(headroom.predicted_wait, Some(Duration::from_millis(180)));
+        drop((p2, global_fills, smalls, big));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_global_bounce_on_full_replica_preserves_global_wait_pace() {
+        use super::acquire_copy;
+
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 1,
+            max_inflight_bytes: 100,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(1),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(&global)),
+        );
+        let rep_r = ReplicaName::new("r").unwrap();
+        let late = Instant::now() + Duration::from_secs(10);
+        let hold_g = global.try_acquire(Priority::Normal, 10).unwrap();
+        let hold_r = ra.try_acquire(&rep_r, 10).unwrap();
+        let g1 = pin_pending(global.acquire(Priority::Normal, 10, late, UNHURRIED)).await;
+        let g2 = pin_pending(global.acquire(Priority::Normal, 10, late, UNHURRIED)).await;
+        let mut bouncer = pin_pending(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &rep_r,
+            10,
+            late,
+            Duration::from_secs(5),
+            false,
+        ))
+        .await;
+        let g_tail1 = pin_pending(global.acquire(Priority::Normal, 10, late, UNHURRIED)).await;
+        let g_tail2 = pin_pending(global.acquire(Priority::Normal, 10, late, UNHURRIED)).await;
+
+        drop(hold_g);
+        let pg1 = g1.await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        drop(pg1);
+        let pg2 = g2.await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        drop(pg2);
+
+        // `bouncer` wakes with the global permit, finds `rep_r` full, and bounces it to `g_tail1`.
+        tokio::time::advance(Duration::from_micros(10)).await;
+        assert!(futures::poll!(bouncer.as_mut()).is_pending());
+        let pt1 = g_tail1.await.unwrap();
+        assert_eq!(
+            global.headroom(Priority::Normal, 10).predicted_wait,
+            Some(Duration::from_millis(200).saturating_sub(Duration::from_micros(10)))
+        );
+        drop((pt1, hold_r, bouncer, g_tail2));
+    }
+
+    #[rstest]
+    #[case::global_only(None)]
+    #[case::paired(Some(8))]
+    #[tokio::test(start_paused = true)]
+    async fn finished_copies_pace_the_global_queue(#[case] replica_cap: Option<u32>) {
+        use super::acquire_copy;
+
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 1,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = replica_cap.map(|cap| {
+            ReplicaAdmission::new(
+                ReplicaLimits {
+                    max_inflight_requests: Some(cap),
+                    ..ReplicaLimits::default()
+                },
+                Some(std::sync::Arc::clone(&global)),
+            )
+        });
+        let r0 = ReplicaName::new("r0").unwrap();
+        let late = Instant::now() + Duration::from_secs(10);
+        let allowance = Duration::from_secs(5);
+        let copy = || {
+            acquire_copy(
+                &global,
+                Priority::Normal,
+                ra.as_deref(),
+                &r0,
+                1,
+                late,
+                allowance,
+                false,
+            )
+        };
+        let held = copy().await.unwrap();
+        let w1 = pin_pending(copy()).await;
+        let w2 = pin_pending(copy()).await;
+        let w3 = pin_pending(copy()).await;
+        drop(held);
+        let p1 = w1.await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        drop(p1);
+        let p2 = w2.await.unwrap();
+        assert_eq!(
+            global.headroom(Priority::Normal, 1).predicted_wait,
+            Some(Duration::from_millis(200))
+        );
+        drop((p2, w3));
+    }
+
+    #[rstest]
+    #[case::global_only(false)]
+    #[case::paired(true)]
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_head_unblocking_small_waiters_preserves_wait_pace(#[case] paired: bool) {
+        use super::acquire_copy;
+
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: if paired { 1024 } else { 100 },
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = paired.then(|| {
+            ReplicaAdmission::new(
+                ReplicaLimits {
+                    max_inflight_bytes: Some(100),
+                    ..ReplicaLimits::default()
+                },
+                Some(std::sync::Arc::clone(&global)),
+            )
+        });
+        let r0 = ReplicaName::new("r0").unwrap();
+        let late = Instant::now() + Duration::from_secs(10);
+        let allowance = Duration::from_secs(5);
+        let copy = |bytes| {
+            acquire_copy(
+                &global,
+                Priority::Normal,
+                ra.as_deref(),
+                &r0,
+                bytes,
+                late,
+                allowance,
+                false,
+            )
+        };
+        let released = copy(40).await.unwrap();
+        let held = copy(40).await.unwrap();
+        let w1 = pin_pending(copy(40)).await;
+        let w2 = pin_pending(copy(40)).await;
+        let large = pin_pending(copy(40)).await;
+        let small = pin_pending_n(10, |_| copy(2)).await;
+        let tail = pin_pending_n(2, |_| copy(40)).await;
+        drop(released);
+        let p1 = w1.await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        drop(p1);
+        let p2 = w2.await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        drop(large);
+        let headroom = match &ra {
+            Some(ra) => ra.headroom(&r0, 40),
+            None => global.headroom(Priority::Normal, 40),
+        };
+        assert_eq!(headroom.waiting, 2);
+        assert_eq!(headroom.predicted_wait, Some(Duration::from_millis(250)));
+        drop((p2, held, small, tail));
     }
 }

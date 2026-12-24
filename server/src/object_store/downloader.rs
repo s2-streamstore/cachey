@@ -6481,10 +6481,12 @@ mod tests {
         for w in &mut waiters {
             assert!(futures::poll!(w.as_mut()).is_pending());
         }
-        // Establish a 400 ms departure interval so z1 initially rejects even a final wait.
-        drop(waiters.pop());
+        // Establish a 400 ms grant interval so z1 initially rejects even a final wait.
+        drop(hold_z1);
+        let hold_z1 = waiters.remove(0).await.unwrap();
         sleep(Duration::from_millis(400)).await;
-        drop(waiters.pop());
+        drop(hold_z1);
+        let hold_z1 = waiters.remove(0).await.unwrap();
         let (out, (), ()) = tokio::join!(
             read_sized(&dl, &["z0", "z1"], "available", 4096, Some(4096)),
             async {
