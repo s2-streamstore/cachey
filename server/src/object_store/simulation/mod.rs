@@ -749,8 +749,8 @@ async fn simulation_rescue_preserves_availability_and_work_under_overload() {
 #[tokio::test(start_paused = true)]
 async fn simulation_replica_limits_spill_under_stalls_and_blips() {
     for (name, max_p99_us) in [
-        ("s3_standard_replica_limits_stuck_75pct", 120_000),
-        ("s3_standard_replica_limits_blips", 140_000),
+        ("s3_standard_replica_limits_stuck_75pct", 105_000),
+        ("s3_standard_replica_limits_blips", 120_000),
     ] {
         let report = simulate(scenario_named(name), 7, false, false).await;
         assert_eq!(report.completed, report.arrivals, "{name}: {report:?}");
@@ -766,18 +766,28 @@ async fn simulation_replica_limits_spill_under_stalls_and_blips() {
             report.success_latency.p99_us
         );
     }
+
+    let mut stuck_16 = scenario_named("s3_standard_replica_limits_stuck_75pct");
+    stuck_16.replica_max_requests = Some(16);
+    stuck_16.interval_ms = 3;
+    let report = simulate(stuck_16, 7, false, false).await;
+    assert_eq!(report.completed, report.arrivals);
+    assert!(
+        report.success_latency.p99_us <= 90_000,
+        "16-slot stuck replica p99={}us",
+        report.success_latency.p99_us
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn simulation_admission_handles_blips_stuck_slots_and_mixed_sizes() {
-    let blip = simulate(
-        scenario_named("s3_standard_admission_blip_load78"),
-        7,
-        false,
-        false,
-    )
-    .await;
-    assert!(blip.completed >= 2300, "blip: {blip:?}");
+    let mut repeated_blip = scenario_named("s3_standard_admission_blip_load78");
+    let mut second = repeated_blip.faults[0].clone();
+    second.start_ms = 5000;
+    second.end_ms = 5300;
+    repeated_blip.faults.push(second);
+    let blip = simulate(repeated_blip, 7, false, false).await;
+    assert!(blip.completed >= 2300, "repeated blip: {blip:?}");
 
     let stuck = simulate(
         scenario_named("s3_standard_admission_stuck_75pct"),
@@ -799,14 +809,17 @@ async fn simulation_admission_handles_blips_stuck_slots_and_mixed_sizes() {
         "stuck late_admission_timeouts={late_admission_timeouts}"
     );
 
-    let mixed = simulate(
-        scenario_named("s3_standard_admission_mixed_32mib"),
-        7,
-        false,
-        false,
-    )
-    .await;
-    assert!(mixed.completed >= 350, "mixed: {mixed:?}");
+    let mixed_scenario = scenario_named("s3_standard_admission_mixed_32mib");
+    let mut mixed_completed = 0;
+    for seed in [7, 42, 2026] {
+        mixed_completed += simulate(mixed_scenario.clone(), seed, false, false)
+            .await
+            .completed;
+    }
+    assert!(
+        mixed_completed >= 980,
+        "mixed_32mib completed={mixed_completed}"
+    );
 }
 
 #[test]

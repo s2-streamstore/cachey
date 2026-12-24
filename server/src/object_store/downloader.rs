@@ -520,6 +520,14 @@ impl ReplicaOperation<'_> {
         )
     }
 
+    fn hold_cap(&self) -> Duration {
+        self.model.hold_cap(
+            self.bytes,
+            self.timeline.announced_body_bytes(),
+            self.unmeasured,
+        )
+    }
+
     async fn acquire_admission(&self) -> Result<CopyPermit, AcquireError> {
         let deadline = self.deadline.download();
         let allowance = self
@@ -548,7 +556,7 @@ impl ReplicaOperation<'_> {
             Some(permit) => permit,
             None => self.acquire_admission().await?,
         };
-        admission.set_allowance(self.timeout_allowance());
+        admission.set_allowance(self.hold_cap());
         let now = Instant::now();
         let replica_deadline = self
             .deadline
@@ -584,7 +592,7 @@ impl ReplicaOperation<'_> {
                 () = self.timeline.headers_received(), if !announced => {
                     announced = true;
                     let allowance = self.timeout_allowance();
-                    admission.set_allowance(allowance);
+                    admission.set_allowance(self.hold_cap());
                     observation.expect(allowance);
                 }
             }
@@ -6107,7 +6115,7 @@ mod tests {
         // Single saturated replica sheds right at the 1s cap instead of requeueing for 2s.
         let (dl1, backend1) = capped_downloader(&[("local", 3_000)], no_hedge_limits(), cap_one());
         seed_latency(&dl1, "local", 10);
-        let mut active = Box::pin(read_sized(&dl1, &["local"], "active", 4, Some(4)));
+        let mut active = std::pin::pin!(read_sized(&dl1, &["local"], "active", 4, Some(4)));
         assert!(futures::poll!(active.as_mut()).is_pending());
         let start = tokio::time::Instant::now();
         let err = read_sized(&dl1, &["local"], "queued", 4, Some(4))
@@ -6553,8 +6561,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::six_of_eight_slots_stuck(8, 6, 8, 160, 301)]
+    #[case::six_of_eight_slots_stuck(8, 6, 8, 160, 275)]
     #[case::mid_wave_four_slots(4, 0, 1, 80, 160)]
+    #[case::mid_wave_eight_slots_early(8, 0, 3, 80, 135)]
     #[case::mid_wave_eight_slots(8, 0, 3, 80, 145)]
     #[tokio::test(start_paused = true)]
     async fn saturated_replica_spills_to_comparable_peer(
@@ -6667,8 +6676,13 @@ mod tests {
             .expect("slots free in 28 ms, within the 100 ms patience");
     }
 
+    #[rstest]
+    #[case::clean_history(0)]
+    #[case::two_percent_prior_stalls(2)]
     #[tokio::test(start_paused = true)]
-    async fn recovery_from_a_stalled_wave_does_not_shed_reads_it_can_admit() {
+    async fn recovery_from_a_stalled_wave_does_not_shed_reads_it_can_admit(
+        #[case] prior_stalls_pct: usize,
+    ) {
         let dl = Downloader::new(
             ConcurrencyTrackingBackend::new(&[("fast", 20), ("stalled", 250)]),
             DownloadLimits {
@@ -6680,10 +6694,15 @@ mod tests {
         )
         .unwrap();
         for replica in ["fast", "stalled"] {
-            let replica = ReplicaName::new(replica).unwrap();
-            for _ in 0..20 {
-                let sample = crate::object_store::stats::Sample::from_millis(20, 4096, 0);
-                dl.scheduler.stats.seed(&replica, sample);
+            let replica_name = ReplicaName::new(replica).unwrap();
+            for i in 0..100 {
+                let ms = if replica == "stalled" && prior_stalls_pct > 0 && i % 50 == 25 {
+                    250
+                } else {
+                    20
+                };
+                let sample = crate::object_store::stats::Sample::from_millis(ms, 4096, 0);
+                dl.scheduler.stats.seed(&replica_name, sample);
             }
         }
         for i in 0..24u64 {

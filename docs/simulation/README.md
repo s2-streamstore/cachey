@@ -23,7 +23,7 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 | Environment variable | Value / default |
 |----------------------|-----------------|
 | `CACHEY_SIM_OUTPUT` | Required output JSON path |
-| `CACHEY_SIM_FIXTURES` | Optional path to a JSON fixture file overriding `replica_reads.json` |
+| `CACHEY_SIM_FIXTURES` | Optional path to a JSON fixture file overriding `replica_reads.json` (relative paths resolve from `server/`) |
 | `CACHEY_SIM_SCENARIOS` | Comma-separated fixture names; default all |
 | `CACHEY_SIM_SEEDS` | Comma-separated seeds; default `7,42,2026` |
 | `CACHEY_SIM_RATE_MULTIPLIERS` | Comma-separated positive integer load multipliers; default `1` |
@@ -98,7 +98,10 @@ Exact-range fixtures read sizes log-uniformly from 1 KiB to each profile's large
 response, starting cold. A sparse Express fixture reads once per second. Admission
 burst fixtures send groups of simultaneous reads to one replica through eight
 admission slots. The cold-object fixtures read 16 KiB to 16 MiB log-uniformly, one
-with 1% of reads stalling before headers and 1% slowed.
+with 1% of reads stalling before headers and 1% slowed. Admission and per-replica
+limit fixtures (`s3_standard_admission_*`, `s3_standard_replica_limits_*`) exercise
+transient and recurring TTFB blips, partially stuck slots, mixed-size byte-capped
+saturation, and per-replica concurrency/byte spillover across three replicas.
 
 Measured in us-east-1 from EC2 in 2026, S3 Standard's first byte took about 30 ms
 for a warm object and 100–120 ms for a cold one, at any size. An object stayed warm

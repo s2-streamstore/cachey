@@ -201,6 +201,24 @@ impl LatencyModel {
                 .map_or(reached, |tail| tail.max(reached)),
         }
     }
+
+    /// Upper bound on a normal copy's hold duration for admission wait estimation, capped near the
+    /// observed median so repeated stalls do not poison the p99-based `timeout_allowance`.
+    pub fn hold_cap(
+        &self,
+        requested_bytes: u64,
+        announced_body_bytes: Option<u64>,
+        unmeasured: Duration,
+    ) -> Duration {
+        let allowance = self.timeout_allowance(requested_bytes, announced_body_bytes, unmeasured);
+        let bytes = announced_body_bytes.unwrap_or(requested_bytes);
+        match self.request.median(bytes) {
+            Some(Median::Observed(median)) if !median.is_zero() => {
+                allowance.min(median.mul_f64(1.25))
+            }
+            _ => allowance,
+        }
+    }
 }
 
 #[derive(Debug)]

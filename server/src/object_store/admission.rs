@@ -143,6 +143,7 @@ impl ResourcePace {
     fn predicted_wait(
         &self,
         needed_share: f64,
+        min_share: f64,
         active_share: f64,
         active_reqs: u32,
         idle: Duration,
@@ -152,7 +153,6 @@ impl ResourcePace {
             return None;
         }
         let (held, secs_per_share) = self.secs_per_share(active_share, active_reqs, is_replica)?;
-        let min_share = active_share / f64::from(active_reqs);
         let total =
             Duration::try_from_secs_f64(secs_per_share * needed_share.max(min_share)).ok()?;
         let held_dur = Duration::try_from_secs_f64(held).ok()?;
@@ -160,7 +160,7 @@ impl ResourcePace {
             Duration::try_from_secs_f64(held / f64::from(active_reqs)).unwrap_or_default();
         let wait = if idle <= held_dur {
             let remaining = total.saturating_sub(idle);
-            if is_replica && idle >= slot_interval.saturating_mul(2) && remaining < slot_interval {
+            if is_replica && idle >= slot_interval.saturating_mul(2) {
                 remaining.max(held_dur.saturating_sub(idle))
             } else {
                 remaining
@@ -499,17 +499,37 @@ impl BudgetState {
         }
         let (ahead_reqs, ahead_bytes) = self.ahead_for(priority, bytes);
         let needed_reqs = ahead_reqs.saturating_sub(self.free_requests(priority, caps));
-        let needed_bytes = ahead_bytes.saturating_sub(self.free_bytes(priority, caps));
+        let needed_bytes = if ahead_bytes > self.free_bytes(priority, caps) {
+            ahead_bytes
+        } else {
+            0
+        };
+        let active_req_share = caps.request_share(priority, active_reqs);
         let req_wait = queue.requests_pace.predicted_wait(
             caps.request_share(priority, needed_reqs),
-            caps.request_share(priority, active_reqs),
+            active_req_share / f64::from(active_reqs),
+            active_req_share,
             active_reqs,
             idle,
             is_replica,
         );
+        let active_byte_share = caps.byte_share(priority, active_bytes);
+        let head_bytes = self.queues[Priority::High.index()]
+            .front()
+            .or_else(|| {
+                (priority == Priority::Normal)
+                    .then(|| self.queues[Priority::Normal.index()].front())
+                    .flatten()
+            })
+            .map_or(0, |waiter| waiter.bytes);
+        let min_byte_share = (active_byte_share / f64::from(active_reqs)).max(
+            caps.byte_share(priority, head_bytes.max(bytes))
+                .min(active_byte_share),
+        );
         let byte_wait = queue.bytes_pace.predicted_wait(
             caps.byte_share(priority, needed_bytes),
-            caps.byte_share(priority, active_bytes),
+            min_byte_share,
+            active_byte_share,
             active_reqs,
             idle,
             is_replica,
@@ -2647,11 +2667,11 @@ mod tests {
             .map(|_| global.try_acquire(Priority::Normal, 10).unwrap())
             .collect();
         drop(p_unpaired);
-        // 50 B active (`p2`), 50 B free, 120 B ahead (`big` + arrival) -> 70 B needed / 50 B active
-        // * 100 ms = 140 ms.
+        // 50 B active (`p2`), 120 B ahead (`big` + arrival); fragmented 50 B free space cannot fit
+        // either 60 B copy -> 120 B / 50 B * 100 ms = 240 ms.
         let headroom = ra.headroom(&rep_r, 60);
         assert_eq!(headroom.waiting, 1);
-        assert_eq!(headroom.predicted_wait, Some(Duration::from_millis(140)));
+        assert_eq!(headroom.predicted_wait, Some(Duration::from_millis(240)));
         drop((p2, global_fills, smalls, big));
     }
 
@@ -3001,8 +3021,8 @@ mod tests {
             sleep(Duration::from_millis(5)).await;
             drop(h);
         }
-        // 70 B Normal active, 5 B free under Normal's 75 B cap, 150 B ahead -> 145/70 * 200 ms -
-        // 50 ms idle ≈ 364 ms, unaffected by High releases.
+        // 70 B Normal active, 150 B ahead -> 150/70 * 200 ms - 50 ms idle ≈ 378 ms, unaffected by
+        // High releases.
         let predicted = reserved.headroom(Priority::Normal, 75).predicted_wait;
         assert!(
             predicted >= Some(Duration::from_millis(350)),
@@ -3012,27 +3032,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn free_bytes_behind_blocked_head_and_small_reads_do_not_distort_byte_wait() {
+    async fn byte_blocked_mixed_sizes_and_small_reads_preserve_byte_wait() {
         let late = Instant::now() + Duration::from_secs(10);
 
-        // 40 B active + 60 B free behind a 70 B head waiter: a 10 B arrival only needs the 40 B
-        // active copy to finish (100 ms), not 80/40 = 200 ms.
-        let free_cap = DownloadAdmission::new(DownloadLimits {
-            max_inflight_bytes: 100,
-            max_inflight_requests: 10,
-            high_priority_reserve_percent: 0,
-            ..DownloadLimits::default()
-        });
-        let p0 = free_cap.try_acquire(Priority::Normal, 40).unwrap();
-        let p1 = free_cap.try_acquire(Priority::Normal, 40).unwrap();
-        let w_big = pin_pending(free_cap.acquire(Priority::Normal, 70, late, UNHURRIED)).await;
-        sleep(Duration::from_millis(100)).await;
-        drop(p0);
-        assert_eq!(
-            free_cap.headroom(Priority::Normal, 10).predicted_wait,
-            Some(Duration::from_millis(100))
+        // On a 24 MiB byte-capped replica with 1 × 16 MiB + 10 × 64 KiB active, a 16 MiB head
+        // waiter requires a 16 MiB release (~100 ms), not the average 1.5 MiB permit size.
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_bytes: Some(24 * 1024 * 1024),
+                ..ReplicaLimits::default()
+            },
+            None,
         );
-        drop((p1, w_big));
+        let r0 = ReplicaName::new("r0").unwrap();
+        let seed_page = ra.try_acquire(&r0, 16 * 1024 * 1024).unwrap();
+        let smalls: Vec<_> = (0..10)
+            .map(|_| ra.try_acquire(&r0, 64 * 1024).unwrap())
+            .collect();
+        let w_page1 = pin_pending(ra.acquire(&r0, 16 * 1024 * 1024, late)).await;
+        let w_page2 = pin_pending(ra.acquire(&r0, 16 * 1024 * 1024, late)).await;
+        sleep(Duration::from_millis(100)).await;
+        drop(seed_page);
+        let p_page1 = w_page1.await.unwrap();
+        // A 64 KiB arrival behind the 16 MiB head waiter must still wait for the active 16 MiB
+        // page (~96 ms), not `active_bytes / 11`.
+        let small_behind_page = ra
+            .headroom(&r0, 64 * 1024)
+            .predicted_wait
+            .expect("byte pace established");
+        assert!(
+            small_behind_page >= Duration::from_millis(90),
+            "64 KiB behind 16 MiB head waiter under-predicted as {small_behind_page:?}"
+        );
+        drop((p_page1, smalls, w_page2));
 
         // Sustained 4 KiB (20 ms) traffic in a 128 MiB byte-capped queue does not dilute the
         // 200 ms byte-weighted hold time of 16 MiB pages via request share.
@@ -3068,8 +3100,6 @@ mod tests {
         sleep(Duration::from_millis(20)).await;
         drop(small_permits);
         pages.push(queued_page1.await.unwrap());
-        // 8 × 16 MiB active (128 MiB), queued_page2 + arrival = 32 MiB ahead -> 32/128 * 200 ms =
-        // 50 ms, minimally affected by 100 × 4 KiB (400 KiB) 20 ms completions.
         let wait = mixed
             .headroom(Priority::Normal, 16 * 1024 * 1024)
             .predicted_wait
@@ -3079,5 +3109,124 @@ mod tests {
             "100 small reads diluted byte-capped hold prediction to {wait:?}"
         );
         drop((pages, queued_page2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_rate_readiness_dt_cap_and_scarcer_resource_selection() {
+        use super::CopyPermit;
+
+        let late = Instant::now() + Duration::from_secs(60);
+
+        // Global queue requires `drain_secs >= held` before engaging drain-rate inflation, whereas
+        // per-replica queues engage on the first positive drain interval.
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 4,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(4),
+                ..ReplicaLimits::default()
+            },
+            None,
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let g_stuck: Vec<_> = (0..3)
+            .map(|_| global.try_acquire(Priority::Normal, 1).unwrap())
+            .collect();
+        let mut g_fast = global.try_acquire(Priority::Normal, 1).unwrap();
+        let mut g_waiters =
+            pin_pending_n(5, |_| global.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
+        let r_stuck: Vec<_> = (0..3).map(|_| ra.try_acquire(&r0, 1).unwrap()).collect();
+        let mut r_fast = ra.try_acquire(&r0, 1).unwrap();
+        let mut r_waiters = pin_pending_n(5, |_| ra.acquire(&r0, 1, late)).await;
+
+        // First release at 100 ms establishes `held = 100 ms` with no `dt` yet.
+        sleep(Duration::from_millis(100)).await;
+        drop((g_fast, r_fast));
+        g_fast = g_waiters.remove(0).await.unwrap();
+        r_fast = r_waiters.remove(0).await.unwrap();
+
+        // Second release 50 ms later (`dt = 50 ms < held`): replica engages drain rate (~100 ms
+        // hold -> 200 ms/share), while global stays on hold-based turnover (~88 ms/share).
+        sleep(Duration::from_millis(50)).await;
+        drop((g_fast, r_fast));
+        g_fast = g_waiters.remove(0).await.unwrap();
+        r_fast = r_waiters.remove(0).await.unwrap();
+        let g_early = global.headroom(Priority::Normal, 1).predicted_wait.unwrap();
+        let r_early = ra.headroom(&r0, 1).predicted_wait.unwrap();
+        assert!(
+            r_early >= Duration::from_millis(180) && g_early <= Duration::from_millis(110),
+            "expected replica drain ready ({r_early:?}) before global ({g_early:?})"
+        );
+
+        // Two more 100 ms cycles cross `drain_secs >= held` on global so stuck slots inflate wait.
+        for _ in 0..2 {
+            sleep(Duration::from_millis(100)).await;
+            drop(g_fast);
+            g_fast = g_waiters.remove(0).await.unwrap();
+        }
+        let g_stuck_wait = global.headroom(Priority::Normal, 1).predicted_wait.unwrap();
+        assert!(
+            g_stuck_wait >= Duration::from_millis(150),
+            "sustained global stuck slots should engage drain rate, got {g_stuck_wait:?}"
+        );
+        drop((g_stuck, g_fast, g_waiters, r_stuck, r_fast, r_waiters));
+
+        // Allowance caps `dt` as well as `held`, preventing a 1 s stalled release from inflating
+        // `drain_secs` past the copy's cap.
+        let capped = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 2,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let p_a = CopyPermit::from_global(capped.try_acquire(Priority::Normal, 1).unwrap());
+        let mut p_b = CopyPermit::from_global(capped.try_acquire(Priority::Normal, 1).unwrap());
+        p_b.set_allowance(Duration::from_millis(100));
+        let w1 = pin_pending(capped.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
+        let w2 = pin_pending(capped.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
+        let w3 = pin_pending(capped.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
+        sleep(Duration::from_millis(100)).await;
+        drop(p_a);
+        let p_next = w1.await.unwrap();
+        sleep(Duration::from_millis(1_000)).await;
+        drop(p_b);
+        let p_next2 = w2.await.unwrap();
+        let capped_wait = capped.headroom(Priority::Normal, 1).predicted_wait.unwrap();
+        assert!(
+            capped_wait <= Duration::from_millis(220),
+            "1 s stalled dt should be capped by 100 ms allowance, got {capped_wait:?}"
+        );
+        drop((p_next, p_next2, w3));
+
+        // When both request and byte caps are tight, `predicted_wait` takes the scarcer resource.
+        let dual = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 4,
+            max_inflight_bytes: 100,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let p_big = dual.try_acquire(Priority::Normal, 70).unwrap();
+        let p_s1 = dual.try_acquire(Priority::Normal, 10).unwrap();
+        let p_s2 = dual.try_acquire(Priority::Normal, 10).unwrap();
+        let p_s3 = dual.try_acquire(Priority::Normal, 10).unwrap();
+        let w_hold = pin_pending(dual.acquire(Priority::Normal, 10, late, UNHURRIED)).await;
+        let w_tail = pin_pending(dual.acquire(Priority::Normal, 10, late, UNHURRIED)).await;
+        sleep(Duration::from_millis(100)).await;
+        drop(p_s1);
+        let p_s1 = w_hold.await.unwrap();
+        // 4/4 reqs active (0 free), 100/100 B active. A 1 B arrival needs 2/4 req slots (50 ms)
+        // vs 11/100 B (min_share 25 ms) -> request pace wins (50 ms); a 90 B arrival needs 100/100
+        // B (100 ms) vs 2/4 req slots (50 ms) -> byte pace wins (100 ms).
+        assert_eq!(
+            dual.headroom(Priority::Normal, 1).predicted_wait,
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            dual.headroom(Priority::Normal, 90).predicted_wait,
+            Some(Duration::from_millis(100))
+        );
+        drop((p_big, p_s1, p_s2, p_s3, w_tail));
     }
 }
