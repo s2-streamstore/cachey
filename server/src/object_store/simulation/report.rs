@@ -86,7 +86,7 @@ impl Read {
 pub struct Latency {
     mean_us: u64,
     p50_us: u64,
-    p99_us: u64,
+    pub p99_us: u64,
     max_us: u64,
 }
 
@@ -132,7 +132,7 @@ pub struct Report {
     pub errors: BTreeMap<String, usize>,
     fault_window_arrivals: usize,
     fault_window_failures: usize,
-    success_latency: Latency,
+    pub success_latency: Latency,
     /// Successful latency of full and short responses, in fixtures with short bodies.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     success_latency_by_response: BTreeMap<&'static str, Latency>,
@@ -159,7 +159,7 @@ pub struct Report {
     pub overlapping_reads: usize,
     /// Early hedges of successful reads by phase, target, and outcome.
     pub hedges: BTreeMap<String, usize>,
-    wins_by_replica: Vec<usize>,
+    pub wins_by_replica: Vec<usize>,
     pub recoveries: Vec<Recovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<Read>>,

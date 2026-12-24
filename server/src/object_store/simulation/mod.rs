@@ -746,6 +746,69 @@ async fn simulation_rescue_preserves_availability_and_work_under_overload() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn simulation_replica_limits_spill_under_stalls_and_blips() {
+    for (name, max_p99_us) in [
+        ("s3_standard_replica_limits_stuck_75pct", 120_000),
+        ("s3_standard_replica_limits_blips", 140_000),
+    ] {
+        let report = simulate(scenario_named(name), 7, false, false).await;
+        assert_eq!(report.completed, report.arrivals, "{name}: {report:?}");
+        let peer_wins = report.wins_by_replica[1] + report.wins_by_replica[2];
+        assert!(
+            peer_wins >= 1000,
+            "{name}: wins={:?}",
+            report.wins_by_replica
+        );
+        assert!(
+            report.success_latency.p99_us <= max_p99_us,
+            "{name}: p99={}us",
+            report.success_latency.p99_us
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_admission_handles_blips_stuck_slots_and_mixed_sizes() {
+    let blip = simulate(
+        scenario_named("s3_standard_admission_blip_load78"),
+        7,
+        false,
+        false,
+    )
+    .await;
+    assert!(blip.completed >= 2300, "blip: {blip:?}");
+
+    let stuck = simulate(
+        scenario_named("s3_standard_admission_stuck_75pct"),
+        7,
+        false,
+        true,
+    )
+    .await;
+    assert!(stuck.completed >= 1300, "stuck: {stuck:?}");
+    let late_admission_timeouts = stuck
+        .reads
+        .as_deref()
+        .unwrap()
+        .iter()
+        .filter(|read| read.error.as_deref() == Some("admission_timeout") && read.latency_us() > 0)
+        .count();
+    assert!(
+        late_admission_timeouts <= 150,
+        "stuck late_admission_timeouts={late_admission_timeouts}"
+    );
+
+    let mixed = simulate(
+        scenario_named("s3_standard_admission_mixed_32mib"),
+        7,
+        false,
+        false,
+    )
+    .await;
+    assert!(mixed.completed >= 350, "mixed: {mixed:?}");
+}
+
 #[test]
 fn simulation_scenarios_are_valid() {
     let scenarios = model::scenarios();

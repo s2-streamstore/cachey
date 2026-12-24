@@ -544,10 +544,11 @@ impl ReplicaOperation<'_> {
         admission: Option<CopyPermit>,
         fetch: impl AsyncFnOnce(Instant) -> Result<(ObjectPiece, Instant), DownloadError>,
     ) -> Result<ObjectPiece, AcquireError> {
-        let _admission = match admission {
+        let mut admission = match admission {
             Some(permit) => permit,
             None => self.acquire_admission().await?,
         };
+        admission.set_allowance(self.timeout_allowance());
         let now = Instant::now();
         let replica_deadline = self
             .deadline
@@ -582,7 +583,9 @@ impl ReplicaOperation<'_> {
                 // The announced length refines how long the copy should take.
                 () = self.timeline.headers_received(), if !announced => {
                     announced = true;
-                    observation.expect(self.timeout_allowance());
+                    let allowance = self.timeout_allowance();
+                    admission.set_allowance(allowance);
+                    observation.expect(allowance);
                 }
             }
         };
@@ -6481,7 +6484,7 @@ mod tests {
         for w in &mut waiters {
             assert!(futures::poll!(w.as_mut()).is_pending());
         }
-        // Establish a 400 ms grant interval so z1 initially rejects even a final wait.
+        // Establish a 400 ms hold duration so z1 initially rejects even a final wait.
         drop(hold_z1);
         let hold_z1 = waiters.remove(0).await.unwrap();
         sleep(Duration::from_millis(400)).await;
@@ -6528,7 +6531,7 @@ mod tests {
             assert!(futures::poll!(w.as_mut()).is_pending());
         }
 
-        // Establish 100 ms grant pace on z0, then cancel 20 queued waiters leaving 1 waiter
+        // Establish 100 ms hold duration on z0, then cancel 20 queued waiters leaving 1 waiter
         // (`predicted_wait = 200 ms`, effective latency 300 ms > z1's 195 ms locality-adjusted).
         drop(p0);
         let p1 = w1.await.unwrap();
@@ -6541,7 +6544,58 @@ mod tests {
             .await
             .expect("spills to z1 instead of queueing on saturated z0");
         assert_eq!(out.used_replica_idx, 1);
+        assert_eq!(
+            out.latency,
+            Duration::from_millis(130),
+            "queued on z0 first"
+        );
         drop((p2, keep));
+    }
+
+    #[rstest]
+    #[case::six_of_eight_slots_stuck(8, 6, 8, 160, 301)]
+    #[case::mid_wave_four_slots(4, 0, 1, 80, 160)]
+    #[case::mid_wave_eight_slots(8, 0, 3, 80, 145)]
+    #[tokio::test(start_paused = true)]
+    async fn saturated_replica_spills_to_comparable_peer(
+        #[case] slots: u32,
+        #[case] stuck: u64,
+        #[case] queued: u64,
+        #[case] peer_ms: u64,
+        #[case] arrival_ms: u64,
+    ) {
+        let (dl, _) = capped_downloader(
+            &[("z0", 100), ("z1", peer_ms)],
+            no_hedge_limits(),
+            ReplicaLimits {
+                max_inflight_requests: Some(slots),
+                ..ReplicaLimits::default()
+            },
+        );
+        for (replica, ms) in [("z0", 100), ("z1", peer_ms)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(replica).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let z0 = ReplicaName::new("z0").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        for i in 0..u64::from(slots) * 2 + queued {
+            let (ra, z0) = (Arc::clone(&ra), z0.clone());
+            let hold = Duration::from_millis(if i < stuck { 60_000 } else { 100 });
+            tokio::spawn(async move {
+                let permit = ra.acquire(&z0, 4096, deadline).await.unwrap();
+                sleep(hold).await;
+                drop(permit);
+            });
+            tokio::task::yield_now().await;
+        }
+        sleep(Duration::from_millis(arrival_ms)).await;
+        let out = read_sized(&dl, &["z0", "z1"], "arrival", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(out.latency, Duration::from_millis(peer_ms));
     }
 
     #[tokio::test(start_paused = true)]
@@ -6611,5 +6665,38 @@ mod tests {
         read_sized(&dl, &["fast"], "arrival", 4096, Some(4096))
             .await
             .expect("slots free in 28 ms, within the 100 ms patience");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_from_a_stalled_wave_does_not_shed_reads_it_can_admit() {
+        let dl = Downloader::new(
+            ConcurrencyTrackingBackend::new(&[("fast", 20), ("stalled", 250)]),
+            DownloadLimits {
+                max_inflight_requests: 8,
+                high_priority_reserve_percent: 0,
+                ..no_hedge_limits()
+            },
+            Arc::default(),
+        )
+        .unwrap();
+        for replica in ["fast", "stalled"] {
+            let replica = ReplicaName::new(replica).unwrap();
+            for _ in 0..20 {
+                let sample = crate::object_store::stats::Sample::from_millis(20, 4096, 0);
+                dl.scheduler.stats.seed(&replica, sample);
+            }
+        }
+        for i in 0..24u64 {
+            let dl = dl.clone();
+            tokio::spawn(async move {
+                let replica = if i < 8 { "stalled" } else { "fast" };
+                read_sized(&dl, &[replica], format!("w{i}"), 4096, Some(4096)).await
+            });
+            tokio::task::yield_now().await;
+        }
+        sleep(Duration::from_millis(253)).await;
+        read_sized(&dl, &["fast"], "arrival", 4096, Some(4096))
+            .await
+            .expect("slots free in 37 ms, within the 100 ms patience");
     }
 }
