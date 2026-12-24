@@ -1,4 +1,66 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+//! Download admission control: global and optional per-replica concurrency and byte budgets.
+//!
+//! # Architecture & Design Decisions
+//!
+//! 1. **Split by error cost (`WaitPolicy::Spill` vs `WaitPolicy::HardShed`), not `is_replica`:**
+//!    The inner [`core::BudgetState`] tracks neutral admission facts with zero knowledge of whether
+//!    a budget is global or per-replica. Callers choose a [`WaitPolicy`] matching the cost of a
+//!    wrong prediction:
+//!    - [`WaitPolicy::Spill`] (routing headroom and per-replica queueing when `has_escape_peers` is
+//!      `true`): optimistic about switching to a healthy peer, because a false positive is a peer
+//!      hop that still returns `200 OK`.
+//!    - [`WaitPolicy::HardShed`] (global queue and final-replica queueing when `has_escape_peers`
+//!      is `false`): conservative against false `503`s.
+//!
+//! 2. **Present-state modeling (live active permits + head-waiter sojourn):** Instead of inferring
+//!    drain pace from historical queue departures (which collapses when queued waiters cancel or
+//!    time out in clusters), `BudgetState` observes present state directly:
+//!    - Active timed permits carry `PermitTiming { expected_hold, overdue_after }` from
+//!      `LatencyModel` (`Median::Observed` and `hedge_delay`, which tolerates bimodal warm/cold
+//!      object latency while remaining immune to 1–2% prior blips). Permits live in
+//!      `healthy_permits` keyed by `(overdue_at, permit_id)` and transition at most once into
+//!      `overdue_permits` keyed by `(acquired_at, permit_id)` via amortized-O(1)
+//!      `sweep_overdue(now)`. Running per-priority `healthy_req_rate` and `healthy_byte_rate` reset
+//!      to exact `0.0` whenever a priority's healthy count hits `0` (zero floating-point drift).
+//!    - Queued waiters record `enqueued_at` and `deadline` in a `BTreeMap<u64, WaiterEntry>`
+//!      (`O(log N)` cancellation by monotonic waiter ID while keeping strict FIFO). Waiter
+//!      cancellations and timeouts never perturb active permit rates or baseline hold timing.
+//!    - Unmeasured / standalone callers without `PermitTiming` fall back to a persistent EWMA
+//!      `baseline_hold` updated only by completed untimed permits (never wiped on empty queue);
+//!      before any completion, `predict_wait` returns `None` and falls back to `head_wait` /
+//!      cold-start routing.
+//!
+//! 3. **Strict FIFO queueing:** Waiters drain in strict FIFO order per priority (`High` ahead of
+//!    `Normal`), guaranteeing starvation-freedom for full 16 MiB page reads and simple atomic
+//!    `global -> replica` handoff. Under same-priority mixed-size byte saturation, small reads
+//!    intentionally wait or shed behind queued large pages (`Priority::High` isolates
+//!    latency-sensitive backends).
+//!
+//! 4. **Blip-first hard shedding when live healthy throughput reaches zero:**
+//!    - While live healthy throughput is positive (healthy saturation or partial stuck slots, e.g.
+//!      6 of 8 slots stuck), both policies compute `backlog_wait = max(needed_reqs /
+//!      healthy_req_rate, needed_bytes / healthy_byte_rate)` using `Normal`-only rates when
+//!      `Normal` is pinned against its own reserve cap, floored by `head_wait` whenever overdue
+//!      permits exist (catching uniform slowdowns immediately).
+//!    - When all active permits on the bottleneck resource are overdue (`live_healthy_rate == 0`),
+//!      `WaitPolicy::Spill` immediately prices in `oldest_overdue_age.max(head_wait)` so traffic
+//!      switches to healthy peers with zero releases, whereas `WaitPolicy::HardShed` predicts
+//!      `head_wait` floored by nominal backlog wait — letting recoverable sub-patience blips
+//!      complete while shedding sustained outages at `0 ms` once `head_wait >= patience`.
+//!    - When stalled permits finish and drop out of `overdue_permits`, live healthy throughput
+//!      snaps back to 100% immediately with zero post-blip poisoning.
+//!
+//! # Lock Ordering & Queue Invariants
+//!
+//! - Always acquire `global.state` before `replica.state` (`global -> replica`).
+//! - Never invoke `oneshot::Sender::send` or drop permits/waiters while holding any mutex; collect
+//!   wakeups into [`core::PendingWakes`] under lock and deliver them outside all locks with unwind
+//!   safety (`catch_unwind`).
+//! - Eagerly evict expired front waiters (`deadline <= now`) before granting permits, computing
+//!   `head_wait`, or rejecting `try_reserve`/`has_headroom`, and re-check `Instant::now() >=
+//!   latest_start` after `timeout_at` returns a grant so late grants are immediately released.
+
+use std::{sync::Arc, time::Duration};
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -7,10 +69,14 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+use self::core::{
+    BudgetHeadroom, BudgetState, Caps, EnqueueError, PendingWakes, PermitToken, ReleaseKind,
+    WaiterEntry,
+};
+pub(super) use self::core::{PermitTiming, WaitPolicy};
 use super::{DownloadError, DownloadLimits, ReplicaLimits};
 use crate::types::{Priority, ReplicaName};
 
-const INTERVAL_ALPHA: f64 = 0.1;
 /// A queue younger than this is absorbing a burst rather than standing.
 const BURST_WINDOW: Duration = Duration::from_millis(100);
 /// The shortest a copy may wait in a standing queue, so short reads are not shed.
@@ -19,416 +85,1137 @@ pub(super) const MIN_WAIT: Duration = Duration::from_millis(100);
 /// absorbed without building multi-second queues under sustained overload.
 const FINAL_REPLICA_WAIT_CAP: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone, Copy)]
-struct DownloadCaps {
-    max_bytes: u64,
-    normal_max_bytes: u64,
-    max_requests: u32,
-    normal_max_requests: u32,
-}
+/// Neutral, domain-free admission core intended for mechanical extraction into a shared crate.
+mod core {
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        time::Duration,
+    };
 
-impl DownloadCaps {
-    const fn limit_bytes(self, priority: Priority) -> u64 {
-        match priority {
-            Priority::Normal => self.normal_max_bytes,
-            Priority::High => self.max_bytes,
+    use tokio::{sync::oneshot, time::Instant};
+
+    use crate::types::Priority;
+
+    const MIN_EXPECTED_HOLD: Duration = Duration::from_micros(1);
+    const BASELINE_ALPHA: f64 = 0.2;
+    const UNTIMED_OVERDUE_MULTIPLIER: u32 = 4;
+
+    /// Admission wait-prediction policy aligned to error cost.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WaitPolicy {
+        /// Optimistic about switching to a healthy peer (false positive costs a peer hop, 200 OK).
+        Spill,
+        /// Conservative against false 503s (global queue and final-replica queue).
+        HardShed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Caps {
+        pub max_bytes: u64,
+        pub normal_max_bytes: u64,
+        pub max_requests: u32,
+        pub normal_max_requests: u32,
+    }
+
+    impl Caps {
+        pub(super) const fn limit_bytes(self, priority: Priority) -> u64 {
+            match priority {
+                Priority::Normal => self.normal_max_bytes,
+                Priority::High => self.max_bytes,
+            }
+        }
+    }
+
+    /// Expected service duration and stall threshold attached to an active permit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PermitTiming {
+        pub expected_hold: Duration,
+        pub overdue_after: Duration,
+    }
+
+    /// Opaque handle returned when capacity is reserved, needed to release in O(log N).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct PermitToken {
+        pub id: u64,
+        pub priority: Priority,
+        pub bytes: u64,
+        pub acquired_at: Instant,
+        pub overdue_at: Option<Instant>,
+        pub from_model: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ReleaseKind {
+        Completed,
+        Unconsumed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum EnqueueError {
+        PredictedTimeout,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct BudgetHeadroom {
+        pub has_headroom: bool,
+        pub active: u32,
+        pub waiting: u32,
+        pub predicted_wait: Option<Duration>,
+        pub head_wait: Duration,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct ActivePermit {
+        pub priority: Priority,
+        pub bytes: u64,
+        pub acquired_at: Instant,
+        pub expected_hold: Duration,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct WaiterEntry<W, M> {
+        pub bytes: u64,
+        pub enqueued_at: Instant,
+        pub deadline: Instant,
+        pub timing: Option<PermitTiming>,
+        pub tx: oneshot::Sender<W>,
+        pub meta: M,
+    }
+
+    /// Waiter wakeups collected under mutexes, to be delivered after releasing all locks.
+    /// Dropping without calling [`Self::deliver`] still delivers remaining outcomes under
+    /// `catch_unwind` so a panicking waker cannot strand unrelated waiters.
+    #[must_use = "pending admission wakeups must be delivered outside locks"]
+    pub(super) struct PendingWakes<W> {
+        wakes: VecDeque<(oneshot::Sender<W>, W)>,
+        dropped: VecDeque<oneshot::Sender<W>>,
+    }
+
+    impl<W> PendingWakes<W> {
+        pub(super) fn new() -> Self {
+            Self {
+                wakes: VecDeque::new(),
+                dropped: VecDeque::new(),
+            }
+        }
+
+        pub(super) fn push(&mut self, tx: oneshot::Sender<W>, outcome: W) {
+            self.wakes.push_back((tx, outcome));
+        }
+
+        pub(super) fn push_dropped(&mut self, tx: oneshot::Sender<W>) {
+            self.dropped.push_back(tx);
+        }
+
+        pub(super) fn deliver(mut self) {
+            while let Some((tx, outcome)) = self.wakes.pop_front() {
+                let _ = tx.send(outcome);
+            }
+            while let Some(tx) = self.dropped.pop_front() {
+                drop(tx);
+            }
+        }
+    }
+
+    impl<W> Drop for PendingWakes<W> {
+        fn drop(&mut self) {
+            while let Some((tx, outcome)) = self.wakes.pop_front() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = tx.send(outcome);
+                }));
+            }
+            while let Some(tx) = self.dropped.pop_front() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(tx);
+                }));
+            }
+        }
+    }
+
+    /// Strict-FIFO waiter queue backed by a `BTreeMap` for `O(log N)` cancellation by waiter ID.
+    #[derive(Debug)]
+    pub(super) struct WaiterQueue<W, M> {
+        next_waiter_id: u64,
+        waiters: BTreeMap<u64, WaiterEntry<W, M>>,
+        queued_bytes: u64,
+        formed_at: Option<Instant>,
+    }
+
+    impl<W, M> Default for WaiterQueue<W, M> {
+        fn default() -> Self {
+            Self {
+                next_waiter_id: 0,
+                waiters: BTreeMap::new(),
+                queued_bytes: 0,
+                formed_at: None,
+            }
+        }
+    }
+
+    impl<W, M> WaiterQueue<W, M> {
+        pub(super) fn is_empty(&self) -> bool {
+            self.waiters.is_empty()
+        }
+
+        pub(super) fn len(&self) -> u32 {
+            self.waiters.len() as u32
+        }
+
+        pub(super) fn queued_bytes(&self) -> u64 {
+            self.queued_bytes
+        }
+
+        pub(super) fn formed_at(&self) -> Option<Instant> {
+            self.formed_at
+        }
+
+        pub(super) fn front(&self) -> Option<&WaiterEntry<W, M>> {
+            self.waiters.first_key_value().map(|(_, entry)| entry)
+        }
+
+        pub(super) fn pop_front(&mut self) -> Option<WaiterEntry<W, M>> {
+            let (_, waiter) = self.waiters.pop_first()?;
+            self.queued_bytes -= waiter.bytes;
+            if self.waiters.is_empty() {
+                self.formed_at = None;
+            }
+            Some(waiter)
+        }
+
+        pub(super) fn enqueue(
+            &mut self,
+            bytes: u64,
+            enqueued_at: Instant,
+            deadline: Instant,
+            timing: Option<PermitTiming>,
+            track_burst: bool,
+            meta: M,
+        ) -> (u64, oneshot::Receiver<W>) {
+            if track_burst {
+                self.formed_at.get_or_insert(enqueued_at);
+            }
+            let id = self.next_waiter_id;
+            self.next_waiter_id += 1;
+            let (tx, rx) = oneshot::channel();
+            self.waiters.insert(
+                id,
+                WaiterEntry {
+                    bytes,
+                    enqueued_at,
+                    deadline,
+                    timing,
+                    tx,
+                    meta,
+                },
+            );
+            self.queued_bytes += bytes;
+            (id, rx)
+        }
+
+        pub(super) fn remove(&mut self, id: u64) -> Option<WaiterEntry<W, M>> {
+            let waiter = self.waiters.remove(&id)?;
+            self.queued_bytes -= waiter.bytes;
+            if self.waiters.is_empty() {
+                self.formed_at = None;
+            }
+            Some(waiter)
+        }
+
+        /// Evicts expired (`deadline <= now`) or closed front waiters into `wakes`, returning
+        /// whether any waiter was removed.
+        pub(super) fn evict_expired(
+            &mut self,
+            now: Instant,
+            wakes: &mut PendingWakes<W>,
+            mut expired_outcome: impl FnMut() -> W,
+        ) -> bool {
+            let mut evicted = false;
+            while let Some(front) = self.waiters.first_entry() {
+                if front.get().deadline > now && !front.get().tx.is_closed() {
+                    break;
+                }
+                let waiter = front.remove();
+                self.queued_bytes -= waiter.bytes;
+                evicted = true;
+                if waiter.tx.is_closed() {
+                    wakes.push_dropped(waiter.tx);
+                } else {
+                    wakes.push(waiter.tx, expired_outcome());
+                }
+            }
+            if self.waiters.is_empty() {
+                self.formed_at = None;
+            }
+            evicted
+        }
+
+        #[cfg(test)]
+        pub(super) fn assert_invariants(&self) {
+            let sum_bytes: u64 = self.waiters.values().map(|w| w.bytes).sum();
+            assert_eq!(self.queued_bytes, sum_bytes, "queued_bytes mismatch");
+            if self.waiters.is_empty() {
+                assert!(
+                    self.formed_at.is_none(),
+                    "formed_at must clear when queue empties"
+                );
+            }
+        }
+    }
+
+    /// Neutral present-state admission state for one budget (global or per-replica).
+    #[derive(Debug)]
+    pub(super) struct BudgetState<W, M> {
+        reserved_bytes: [u64; Priority::COUNT],
+        reserved_requests: [u32; Priority::COUNT],
+        next_permit_id: u64,
+        healthy_permits: BTreeMap<(Instant, u64), ActivePermit>,
+        overdue_permits: BTreeMap<(Instant, u64), ActivePermit>,
+        healthy_count: [u32; Priority::COUNT],
+        healthy_bytes: [u64; Priority::COUNT],
+        healthy_req_rate: [f64; Priority::COUNT],
+        healthy_byte_rate: [f64; Priority::COUNT],
+        overdue_count: [u32; Priority::COUNT],
+        overdue_bytes: [u64; Priority::COUNT],
+        overdue_req_rate: [f64; Priority::COUNT],
+        overdue_byte_rate: [f64; Priority::COUNT],
+        baseline_hold: Option<Duration>,
+        queues: [WaiterQueue<W, M>; Priority::COUNT],
+    }
+
+    impl<W, M> Default for BudgetState<W, M> {
+        fn default() -> Self {
+            Self {
+                reserved_bytes: [0; Priority::COUNT],
+                reserved_requests: [0; Priority::COUNT],
+                next_permit_id: 0,
+                healthy_permits: BTreeMap::new(),
+                overdue_permits: BTreeMap::new(),
+                healthy_count: [0; Priority::COUNT],
+                healthy_bytes: [0; Priority::COUNT],
+                healthy_req_rate: [0.0; Priority::COUNT],
+                healthy_byte_rate: [0.0; Priority::COUNT],
+                overdue_count: [0; Priority::COUNT],
+                overdue_bytes: [0; Priority::COUNT],
+                overdue_req_rate: [0.0; Priority::COUNT],
+                overdue_byte_rate: [0.0; Priority::COUNT],
+                baseline_hold: None,
+                queues: std::array::from_fn(|_| WaiterQueue::default()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl<W, M> BudgetState<W, M> {
+        pub(super) fn healthy_rates_snapshot(
+            &self,
+        ) -> ([f64; Priority::COUNT], [f64; Priority::COUNT]) {
+            (self.healthy_req_rate, self.healthy_byte_rate)
+        }
+    }
+
+    #[derive(Default)]
+    struct ActiveRates {
+        healthy_count: u32,
+        healthy_req_rate: f64,
+        healthy_byte_rate: f64,
+        overdue_count: u32,
+        overdue_req_rate: f64,
+        overdue_byte_rate: f64,
+        untimed_reqs: u32,
+        untimed_bytes: u64,
+    }
+
+    fn rate_wait(needed_reqs: u64, req_rate: f64, needed_bytes: u64, byte_rate: f64) -> Duration {
+        let req_wait = if needed_reqs > 0 && req_rate > 0.0 {
+            Duration::try_from_secs_f64(needed_reqs as f64 / req_rate).unwrap_or(Duration::MAX)
+        } else {
+            Duration::ZERO
+        };
+        let byte_wait = if needed_bytes > 0 && byte_rate > 0.0 {
+            Duration::try_from_secs_f64(needed_bytes as f64 / byte_rate).unwrap_or(Duration::MAX)
+        } else {
+            Duration::ZERO
+        };
+        req_wait.max(byte_wait)
+    }
+
+    impl<W, M> BudgetState<W, M> {
+        pub(super) fn reserved_bytes_for(&self, priority: Priority) -> u64 {
+            self.reserved_bytes[priority.index()]
+        }
+
+        pub(super) fn reserved_requests_for(&self, priority: Priority) -> u32 {
+            self.reserved_requests[priority.index()]
+        }
+
+        pub(super) fn reserved_bytes_all(&self) -> [u64; Priority::COUNT] {
+            self.reserved_bytes
+        }
+
+        pub(super) fn total_reserved_bytes(&self) -> u64 {
+            self.reserved_bytes[Priority::Normal.index()]
+                + self.reserved_bytes[Priority::High.index()]
+        }
+
+        pub(super) fn total_reserved_requests(&self) -> u32 {
+            self.reserved_requests[Priority::Normal.index()]
+                + self.reserved_requests[Priority::High.index()]
+        }
+
+        pub(super) fn free_bytes(&self, priority: Priority, caps: Caps) -> u64 {
+            let total_free = caps.max_bytes.saturating_sub(self.total_reserved_bytes());
+            match priority {
+                Priority::High => total_free,
+                Priority::Normal => caps
+                    .normal_max_bytes
+                    .saturating_sub(self.reserved_bytes[Priority::Normal.index()])
+                    .min(total_free),
+            }
+        }
+
+        pub(super) fn free_requests(&self, priority: Priority, caps: Caps) -> u32 {
+            let total_free = caps
+                .max_requests
+                .saturating_sub(self.total_reserved_requests());
+            match priority {
+                Priority::High => total_free,
+                Priority::Normal => caps
+                    .normal_max_requests
+                    .saturating_sub(self.reserved_requests[Priority::Normal.index()])
+                    .min(total_free),
+            }
+        }
+
+        pub(super) fn queue(&self, priority: Priority) -> &WaiterQueue<W, M> {
+            &self.queues[priority.index()]
+        }
+
+        pub(super) fn queue_mut(&mut self, priority: Priority) -> &mut WaiterQueue<W, M> {
+            &mut self.queues[priority.index()]
+        }
+
+        pub(super) fn has_waiters(&self) -> bool {
+            !self.queues[Priority::High.index()].is_empty()
+                || !self.queues[Priority::Normal.index()].is_empty()
+        }
+
+        pub(super) fn has_waiters_ahead(&self, priority: Priority) -> bool {
+            !self.queues[Priority::High.index()].is_empty()
+                || (priority == Priority::Normal
+                    && !self.queues[Priority::Normal.index()].is_empty())
+        }
+
+        pub(super) fn has_headroom(&self, priority: Priority, bytes: u64, caps: Caps) -> bool {
+            !self.has_waiters_ahead(priority)
+                && self.free_requests(priority, caps) > 0
+                && bytes <= self.free_bytes(priority, caps)
+        }
+
+        pub(super) fn evict_expired(
+            &mut self,
+            now: Instant,
+            wakes: &mut PendingWakes<W>,
+            mut expired_outcome: impl FnMut() -> W,
+        ) -> bool {
+            let high =
+                self.queues[Priority::High.index()].evict_expired(now, wakes, &mut expired_outcome);
+            let normal = self.queues[Priority::Normal.index()].evict_expired(
+                now,
+                wakes,
+                &mut expired_outcome,
+            );
+            high || normal
+        }
+
+        pub(super) fn sweep_overdue(&mut self, now: Instant) {
+            while let Some(front) = self.healthy_permits.first_entry() {
+                if front.key().0 > now {
+                    break;
+                }
+                let ((_, id), permit) = front.remove_entry();
+                let idx = permit.priority.index();
+                let hold_secs = permit.expected_hold.as_secs_f64();
+                self.healthy_count[idx] -= 1;
+                self.healthy_bytes[idx] -= permit.bytes;
+                if self.healthy_count[idx] == 0 {
+                    self.healthy_req_rate[idx] = 0.0;
+                    self.healthy_byte_rate[idx] = 0.0;
+                } else {
+                    self.healthy_req_rate[idx] =
+                        (self.healthy_req_rate[idx] - 1.0 / hold_secs).max(0.0);
+                    self.healthy_byte_rate[idx] =
+                        (self.healthy_byte_rate[idx] - permit.bytes as f64 / hold_secs).max(0.0);
+                }
+                self.overdue_permits
+                    .insert((permit.acquired_at, id), permit);
+                self.overdue_count[idx] += 1;
+                self.overdue_bytes[idx] += permit.bytes;
+                self.overdue_req_rate[idx] += 1.0 / hold_secs;
+                self.overdue_byte_rate[idx] += permit.bytes as f64 / hold_secs;
+            }
+        }
+
+        pub(super) fn head_wait(&self, priority: Priority, now: Instant) -> Duration {
+            let high = self.queues[Priority::High.index()]
+                .front()
+                .map_or(Duration::ZERO, |w| {
+                    now.saturating_duration_since(w.enqueued_at)
+                });
+            match priority {
+                Priority::High => high,
+                Priority::Normal => {
+                    let normal = self.queues[Priority::Normal.index()]
+                        .front()
+                        .map_or(Duration::ZERO, |w| {
+                            now.saturating_duration_since(w.enqueued_at)
+                        });
+                    high.max(normal)
+                }
+            }
+        }
+
+        pub(super) fn reserve(
+            &mut self,
+            priority: Priority,
+            bytes: u64,
+            timing: Option<PermitTiming>,
+            now: Instant,
+        ) -> PermitToken {
+            let idx = priority.index();
+            self.reserved_bytes[idx] += bytes;
+            self.reserved_requests[idx] += 1;
+            let id = self.next_permit_id;
+            self.next_permit_id += 1;
+            let from_model = timing.is_some();
+            let effective_timing = timing.or_else(|| {
+                self.baseline_hold.map(|hold| PermitTiming {
+                    expected_hold: hold,
+                    overdue_after: hold
+                        .saturating_mul(UNTIMED_OVERDUE_MULTIPLIER)
+                        .max(MIN_EXPECTED_HOLD),
+                })
+            });
+            let overdue_at = effective_timing.and_then(|timing| {
+                let expected_hold = timing.expected_hold.max(MIN_EXPECTED_HOLD);
+                let overdue_after = timing.overdue_after.max(expected_hold);
+                let overdue_at = now.checked_add(overdue_after)?;
+                let hold_secs = expected_hold.as_secs_f64();
+                let active = ActivePermit {
+                    priority,
+                    bytes,
+                    acquired_at: now,
+                    expected_hold,
+                };
+                self.healthy_permits.insert((overdue_at, id), active);
+                self.healthy_count[idx] += 1;
+                self.healthy_bytes[idx] += bytes;
+                self.healthy_req_rate[idx] += 1.0 / hold_secs;
+                self.healthy_byte_rate[idx] += bytes as f64 / hold_secs;
+                Some(overdue_at)
+            });
+            PermitToken {
+                id,
+                priority,
+                bytes,
+                acquired_at: now,
+                overdue_at,
+                from_model,
+            }
+        }
+
+        pub(super) fn try_reserve(
+            &mut self,
+            priority: Priority,
+            bytes: u64,
+            timing: Option<PermitTiming>,
+            caps: Caps,
+            now: Instant,
+        ) -> Option<PermitToken> {
+            if !self.has_headroom(priority, bytes, caps) {
+                return None;
+            }
+            Some(self.reserve(priority, bytes, timing, now))
+        }
+
+        pub(super) fn release(&mut self, token: PermitToken, kind: ReleaseKind, now: Instant) {
+            let idx = token.priority.index();
+            self.reserved_bytes[idx] -= token.bytes;
+            self.reserved_requests[idx] -= 1;
+            if let Some(overdue_at) = token.overdue_at {
+                if let Some(permit) = self.healthy_permits.remove(&(overdue_at, token.id)) {
+                    let hold_secs = permit.expected_hold.as_secs_f64();
+                    self.healthy_count[idx] -= 1;
+                    self.healthy_bytes[idx] -= permit.bytes;
+                    if self.healthy_count[idx] == 0 {
+                        self.healthy_req_rate[idx] = 0.0;
+                        self.healthy_byte_rate[idx] = 0.0;
+                    } else {
+                        self.healthy_req_rate[idx] =
+                            (self.healthy_req_rate[idx] - 1.0 / hold_secs).max(0.0);
+                        self.healthy_byte_rate[idx] = (self.healthy_byte_rate[idx]
+                            - permit.bytes as f64 / hold_secs)
+                            .max(0.0);
+                    }
+                } else {
+                    let permit = self
+                        .overdue_permits
+                        .remove(&(token.acquired_at, token.id))
+                        .expect("timed permit must be in healthy or overdue set");
+                    let hold_secs = permit.expected_hold.as_secs_f64();
+                    self.overdue_count[idx] -= 1;
+                    self.overdue_bytes[idx] -= permit.bytes;
+                    if self.overdue_count[idx] == 0 {
+                        self.overdue_req_rate[idx] = 0.0;
+                        self.overdue_byte_rate[idx] = 0.0;
+                    } else {
+                        self.overdue_req_rate[idx] =
+                            (self.overdue_req_rate[idx] - 1.0 / hold_secs).max(0.0);
+                        self.overdue_byte_rate[idx] = (self.overdue_byte_rate[idx]
+                            - permit.bytes as f64 / hold_secs)
+                            .max(0.0);
+                    }
+                }
+            }
+            if kind == ReleaseKind::Completed && !token.from_model {
+                let held = now.saturating_duration_since(token.acquired_at);
+                if !held.is_zero() {
+                    self.baseline_hold = Some(match self.baseline_hold {
+                        None => held,
+                        Some(prev) => {
+                            prev.mul_f64(1.0 - BASELINE_ALPHA) + held.mul_f64(BASELINE_ALPHA)
+                        }
+                    });
+                }
+            }
+        }
+
+        fn lone_healthy_permit(&self, normal_capped: bool) -> Option<&ActivePermit> {
+            if normal_capped {
+                self.healthy_permits
+                    .values()
+                    .find(|permit| permit.priority == Priority::Normal)
+            } else {
+                self.healthy_permits.values().next()
+            }
+        }
+
+        fn oldest_overdue_age(&self, normal_capped: bool, now: Instant) -> Duration {
+            let oldest = if normal_capped {
+                self.overdue_permits
+                    .iter()
+                    .find(|(_, permit)| permit.priority == Priority::Normal)
+            } else {
+                self.overdue_permits.first_key_value()
+            };
+            oldest.map_or(Duration::ZERO, |((acquired_at, _), _)| {
+                now.saturating_duration_since(*acquired_at)
+            })
+        }
+
+        fn active_rates(&self, normal_capped: bool) -> ActiveRates {
+            let priorities: &[Priority] = if normal_capped {
+                &[Priority::Normal]
+            } else {
+                &Priority::ALL
+            };
+            let mut rates = ActiveRates::default();
+            for &p in priorities {
+                let i = p.index();
+                rates.healthy_count += self.healthy_count[i];
+                rates.healthy_req_rate += self.healthy_req_rate[i];
+                rates.healthy_byte_rate += self.healthy_byte_rate[i];
+                rates.overdue_count += self.overdue_count[i];
+                rates.overdue_req_rate += self.overdue_req_rate[i];
+                rates.overdue_byte_rate += self.overdue_byte_rate[i];
+                rates.untimed_reqs +=
+                    self.reserved_requests[i] - self.healthy_count[i] - self.overdue_count[i];
+                rates.untimed_bytes +=
+                    self.reserved_bytes[i] - self.healthy_bytes[i] - self.overdue_bytes[i];
+            }
+            if let Some(base) = self.baseline_hold
+                && rates.untimed_reqs > 0
+                && rates.overdue_count == 0
+            {
+                let base_secs = base.max(MIN_EXPECTED_HOLD).as_secs_f64();
+                rates.healthy_count += rates.untimed_reqs;
+                rates.healthy_req_rate += f64::from(rates.untimed_reqs) / base_secs;
+                rates.healthy_byte_rate += rates.untimed_bytes as f64 / base_secs;
+            }
+            rates
+        }
+
+        fn is_normal_capped(&self, priority: Priority, requested_bytes: u64, caps: Caps) -> bool {
+            if priority != Priority::Normal || !self.queues[Priority::High.index()].is_empty() {
+                return false;
+            }
+            let check_bytes = self.queues[Priority::Normal.index()]
+                .front()
+                .map_or(requested_bytes, |w| w.bytes);
+            let normal_free_reqs = caps
+                .normal_max_requests
+                .saturating_sub(self.reserved_requests[Priority::Normal.index()]);
+            let normal_free_bytes = caps
+                .normal_max_bytes
+                .saturating_sub(self.reserved_bytes[Priority::Normal.index()]);
+            normal_free_reqs == 0 || check_bytes > normal_free_bytes
+        }
+
+        pub(super) fn predict_wait(
+            &mut self,
+            priority: Priority,
+            requested_bytes: u64,
+            caps: Caps,
+            policy: WaitPolicy,
+            now: Instant,
+        ) -> Option<Duration> {
+            self.sweep_overdue(now);
+            let head_wait = self.head_wait(priority, now);
+
+            let (ahead_reqs, ahead_bytes) = match priority {
+                Priority::High => {
+                    let high = &self.queues[Priority::High.index()];
+                    (u64::from(high.len()), high.queued_bytes())
+                }
+                Priority::Normal => {
+                    let high = &self.queues[Priority::High.index()];
+                    let normal = &self.queues[Priority::Normal.index()];
+                    (
+                        u64::from(high.len()) + u64::from(normal.len()),
+                        high.queued_bytes().saturating_add(normal.queued_bytes()),
+                    )
+                }
+            };
+            let needed_reqs =
+                (ahead_reqs + 1).saturating_sub(u64::from(self.free_requests(priority, caps)));
+            let needed_bytes = ahead_bytes
+                .saturating_add(requested_bytes)
+                .saturating_sub(self.free_bytes(priority, caps));
+
+            if needed_reqs == 0 && needed_bytes == 0 {
+                return Some(Duration::ZERO);
+            }
+
+            let normal_capped = self.is_normal_capped(priority, requested_bytes, caps);
+            let rates = self.active_rates(normal_capped);
+
+            let req_stalled = needed_reqs > 0 && rates.healthy_req_rate <= 0.0;
+            let byte_stalled = needed_bytes > 0 && rates.healthy_byte_rate <= 0.0;
+
+            if !req_stalled && !byte_stalled {
+                let mut wait = rate_wait(
+                    needed_reqs,
+                    rates.healthy_req_rate,
+                    needed_bytes,
+                    rates.healthy_byte_rate,
+                );
+                if rates.healthy_count == 1
+                    && let Some(active) = self.lone_healthy_permit(normal_capped)
+                {
+                    let elapsed = now
+                        .saturating_duration_since(active.acquired_at)
+                        .min(active.expected_hold);
+                    wait = wait.saturating_sub(elapsed);
+                }
+                if rates.overdue_count > 0 {
+                    wait = wait.max(head_wait);
+                }
+                return Some(wait);
+            }
+
+            if rates.overdue_count == 0 {
+                return None;
+            }
+
+            let nominal_wait = rate_wait(
+                needed_reqs,
+                rates.healthy_req_rate + rates.overdue_req_rate,
+                needed_bytes,
+                rates.healthy_byte_rate + rates.overdue_byte_rate,
+            );
+
+            match policy {
+                WaitPolicy::Spill => {
+                    let oldest_overdue_age = self.oldest_overdue_age(normal_capped, now);
+                    Some(oldest_overdue_age.max(head_wait).max(nominal_wait))
+                }
+                WaitPolicy::HardShed => Some(head_wait.max(nominal_wait)),
+            }
+        }
+
+        pub(super) fn headroom(
+            &mut self,
+            priority: Priority,
+            bytes: u64,
+            caps: Caps,
+            policy: WaitPolicy,
+            now: Instant,
+        ) -> BudgetHeadroom {
+            let has_headroom =
+                bytes <= caps.limit_bytes(priority) && self.has_headroom(priority, bytes, caps);
+            let head_wait = self.head_wait(priority, now);
+            let predicted_wait = if has_headroom {
+                None
+            } else {
+                self.predict_wait(priority, bytes, caps, policy, now)
+            };
+            BudgetHeadroom {
+                has_headroom,
+                active: self.total_reserved_requests(),
+                waiting: self.queues[priority.index()].len(),
+                predicted_wait,
+                head_wait,
+            }
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "single atomic enqueue check combining policy, burst window, and metadata"
+        )]
+        pub(super) fn try_enqueue_waiter(
+            &mut self,
+            priority: Priority,
+            bytes: u64,
+            latest_start: Instant,
+            standing_wait_cap: Option<Duration>,
+            timing: Option<PermitTiming>,
+            caps: Caps,
+            policy: WaitPolicy,
+            burst_window: Duration,
+            min_wait: Duration,
+            now: Instant,
+            meta: M,
+        ) -> Result<(u64, oneshot::Receiver<W>, Instant), EnqueueError> {
+            let latest_start = if let Some(expected) = standing_wait_cap {
+                let standing = self.queues[priority.index()]
+                    .formed_at()
+                    .is_some_and(|formed_at| {
+                        now.saturating_duration_since(formed_at) >= burst_window
+                    });
+                match now.checked_add(expected.max(min_wait)) {
+                    Some(patience) if standing => latest_start.min(patience),
+                    _ => latest_start,
+                }
+            } else {
+                latest_start
+            };
+            let predicted = self
+                .predict_wait(priority, bytes, caps, policy, now)
+                .unwrap_or_else(|| self.head_wait(priority, now));
+            if now
+                .checked_add(predicted)
+                .is_none_or(|eta| eta >= latest_start)
+            {
+                return Err(EnqueueError::PredictedTimeout);
+            }
+            let (id, rx) = self.queues[priority.index()].enqueue(
+                bytes,
+                now,
+                latest_start,
+                timing,
+                standing_wait_cap.is_some(),
+                meta,
+            );
+            Ok((id, rx, latest_start))
+        }
+
+        #[cfg(test)]
+        pub(super) fn assert_invariants(&self, caps: Caps) {
+            assert!(
+                self.total_reserved_requests() <= caps.max_requests,
+                "total reserved requests exceeded cap"
+            );
+            assert!(
+                self.total_reserved_bytes() <= caps.max_bytes,
+                "total reserved bytes exceeded cap"
+            );
+            assert!(
+                self.reserved_requests[Priority::Normal.index()] <= caps.normal_max_requests,
+                "normal reserved requests exceeded cap"
+            );
+            assert!(
+                self.reserved_bytes[Priority::Normal.index()] <= caps.normal_max_bytes,
+                "normal reserved bytes exceeded cap"
+            );
+
+            let mut calc_healthy_count = [0u32; Priority::COUNT];
+            let mut calc_healthy_bytes = [0u64; Priority::COUNT];
+            let mut calc_healthy_req_rate = [0.0f64; Priority::COUNT];
+            let mut calc_healthy_byte_rate = [0.0f64; Priority::COUNT];
+            for permit in self.healthy_permits.values() {
+                let i = permit.priority.index();
+                let secs = permit.expected_hold.as_secs_f64();
+                calc_healthy_count[i] += 1;
+                calc_healthy_bytes[i] += permit.bytes;
+                calc_healthy_req_rate[i] += 1.0 / secs;
+                calc_healthy_byte_rate[i] += permit.bytes as f64 / secs;
+            }
+
+            let mut calc_overdue_count = [0u32; Priority::COUNT];
+            let mut calc_overdue_bytes = [0u64; Priority::COUNT];
+            let mut calc_overdue_req_rate = [0.0f64; Priority::COUNT];
+            let mut calc_overdue_byte_rate = [0.0f64; Priority::COUNT];
+            for permit in self.overdue_permits.values() {
+                let i = permit.priority.index();
+                let secs = permit.expected_hold.as_secs_f64();
+                calc_overdue_count[i] += 1;
+                calc_overdue_bytes[i] += permit.bytes;
+                calc_overdue_req_rate[i] += 1.0 / secs;
+                calc_overdue_byte_rate[i] += permit.bytes as f64 / secs;
+            }
+
+            assert_eq!(
+                self.healthy_permits.len(),
+                (self.healthy_count[0] + self.healthy_count[1]) as usize
+            );
+            assert_eq!(
+                self.overdue_permits.len(),
+                (self.overdue_count[0] + self.overdue_count[1]) as usize
+            );
+
+            for p in Priority::ALL {
+                let i = p.index();
+                assert_eq!(self.healthy_count[i], calc_healthy_count[i]);
+                assert_eq!(self.healthy_bytes[i], calc_healthy_bytes[i]);
+                assert_eq!(self.overdue_count[i], calc_overdue_count[i]);
+                assert_eq!(self.overdue_bytes[i], calc_overdue_bytes[i]);
+                assert!(self.healthy_count[i] + self.overdue_count[i] <= self.reserved_requests[i]);
+                assert!(self.healthy_bytes[i] + self.overdue_bytes[i] <= self.reserved_bytes[i]);
+
+                if self.healthy_count[i] == 0 {
+                    assert_eq!(self.healthy_req_rate[i], 0.0);
+                    assert_eq!(self.healthy_byte_rate[i], 0.0);
+                } else {
+                    let req_tol = calc_healthy_req_rate[i].abs() * 1e-6 + 1e-6;
+                    let byte_tol = calc_healthy_byte_rate[i].abs() * 1e-6 + 1e-6;
+                    assert!(
+                        (self.healthy_req_rate[i] - calc_healthy_req_rate[i]).abs() <= req_tol,
+                        "healthy_req_rate drift: {} vs {}",
+                        self.healthy_req_rate[i],
+                        calc_healthy_req_rate[i]
+                    );
+                    assert!(
+                        (self.healthy_byte_rate[i] - calc_healthy_byte_rate[i]).abs() <= byte_tol,
+                        "healthy_byte_rate drift: {} vs {}",
+                        self.healthy_byte_rate[i],
+                        calc_healthy_byte_rate[i]
+                    );
+                }
+
+                if self.overdue_count[i] == 0 {
+                    assert_eq!(self.overdue_req_rate[i], 0.0);
+                    assert_eq!(self.overdue_byte_rate[i], 0.0);
+                } else {
+                    let req_tol = calc_overdue_req_rate[i].abs() * 1e-6 + 1e-6;
+                    let byte_tol = calc_overdue_byte_rate[i].abs() * 1e-6 + 1e-6;
+                    assert!(
+                        (self.overdue_req_rate[i] - calc_overdue_req_rate[i]).abs() <= req_tol,
+                        "overdue_req_rate drift: {} vs {}",
+                        self.overdue_req_rate[i],
+                        calc_overdue_req_rate[i]
+                    );
+                    assert!(
+                        (self.overdue_byte_rate[i] - calc_overdue_byte_rate[i]).abs() <= byte_tol,
+                        "overdue_byte_rate drift: {} vs {}",
+                        self.overdue_byte_rate[i],
+                        calc_overdue_byte_rate[i]
+                    );
+                }
+
+                self.queues[i].assert_invariants();
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitGrant {
-    Single,
-    Both,
-    RetryGlobal,
-}
+/// Paired global reservation `(priority, bytes)` attached to per-replica waiters.
+type PairedGlobalMeta = Option<(Priority, u64)>;
 
 #[derive(Debug)]
-struct WaiterEntry {
-    id: u64,
-    bytes: u64,
-    tx: oneshot::Sender<WaitGrant>,
-    /// Paired global reservation `(priority, bytes)` for waiters queued on a per-replica budget so
-    /// releasing capacity can atomically hand off both global and replica permits.
-    paired_global: Option<(Priority, u64)>,
+enum WaitGrant {
+    Single(DownloadPermit),
+    Both(CopyPermit),
+    RetryGlobal,
+    Expired,
 }
 
-/// Copies waiting for admission, which depart when admitted, expired, or cancelled.
-#[derive(Debug, Default)]
-struct Queue {
-    waiting: u32,
-    /// When the queue last became non-empty.
-    formed_at: Option<Instant>,
-    /// Moving average of the time between departures since the queue last emptied.
-    interval: Duration,
-    last_departure: Option<Instant>,
-}
+type CacheyBudgetState = BudgetState<WaitGrant, PairedGlobalMeta>;
+type CacheyWaiter = WaiterEntry<WaitGrant, PairedGlobalMeta>;
+type CacheyWakes = PendingWakes<WaitGrant>;
 
-impl Queue {
-    /// Each copy ahead, and then this one, takes an interval to depart, counting from the
-    /// last departure.
-    fn predicted_wait(&self, now: Instant) -> Duration {
-        self.last_departure.map_or(Duration::ZERO, |last| {
-            self.interval
-                .saturating_mul(self.waiting + 1)
-                .saturating_sub(now.saturating_duration_since(last))
-        })
-    }
-
-    fn observed_predicted_wait(&self, now: Instant) -> Option<Duration> {
-        let last = self.last_departure?;
-        if self.interval.is_zero() {
-            return None;
-        }
-        let elapsed = now.saturating_duration_since(last);
-        let wait = if elapsed <= self.interval {
-            self.interval
-                .saturating_mul(self.waiting + 1)
-                .saturating_sub(elapsed)
-        } else {
-            self.interval.saturating_mul(self.waiting).max(elapsed)
-        };
-        Some(wait)
-    }
-
-    fn depart(&mut self, now: Instant) {
-        self.waiting -= 1;
-        if self.waiting == 0 {
-            *self = Self::default();
-        } else if let Some(last) = self.last_departure.replace(now) {
-            let interval = now.saturating_duration_since(last);
-            self.interval = if self.interval.is_zero() {
-                interval
-            } else {
-                self.interval.mul_f64(1.0 - INTERVAL_ALPHA) + interval.mul_f64(INTERVAL_ALPHA)
-            };
-        }
-    }
-}
-
-/// FIFO waiter queue paired with departure-interval wait prediction.
-#[derive(Debug, Default)]
-struct WaiterQueue {
-    next_waiter_id: u64,
-    waiters: VecDeque<WaiterEntry>,
-    queue: Queue,
-}
-
-impl WaiterQueue {
-    fn is_empty(&self) -> bool {
-        self.waiters.is_empty()
-    }
-
-    fn waiting(&self) -> u32 {
-        self.queue.waiting
-    }
-
-    fn front(&self) -> Option<&WaiterEntry> {
-        self.waiters.front()
-    }
-
-    fn pop_front(&mut self, now: Instant) -> Option<WaiterEntry> {
-        let waiter = self.waiters.pop_front()?;
-        self.queue.depart(now);
-        Some(waiter)
-    }
-
-    fn enqueue(
-        &mut self,
-        bytes: u64,
-        now: Instant,
-        track_burst: bool,
-        paired_global: Option<(Priority, u64)>,
-    ) -> (u64, oneshot::Receiver<WaitGrant>) {
-        if track_burst {
-            self.queue.formed_at.get_or_insert(now);
-        }
-        self.queue.waiting += 1;
-        let id = self.next_waiter_id;
-        self.next_waiter_id += 1;
-        let (tx, rx) = oneshot::channel();
-        self.waiters.push_back(WaiterEntry {
-            id,
-            bytes,
-            tx,
-            paired_global,
-        });
-        (id, rx)
-    }
-
-    fn remove(&mut self, id: u64, now: Instant) -> bool {
-        if let Some(position) = self.waiters.iter().position(|entry| entry.id == id) {
-            self.waiters.remove(position);
-            self.queue.depart(now);
-            return true;
-        }
-        false
-    }
-}
-
-/// Cancel-safe wait guard: if dropped after capacity was granted via `oneshot`, immediately
-/// releases that capacity; otherwise removes the waiter and wakes any unblocked waiters behind it.
+/// Cancel-safe wait guard: if dropped before receiving an outcome, removes the waiter under lock,
+/// closes `rx` outside locks (dropping any concurrently delivered unconsumed permit cleanly),
+/// delivers downstream wakes, and drops the removed waiter entry outside locks.
 struct WaitGuard<'a> {
-    admission: &'a DownloadAdmission,
+    admission: &'a Arc<DownloadAdmission>,
     priority: Priority,
     id: u64,
-    bytes: u64,
-    rx: oneshot::Receiver<WaitGrant>,
-    paired_global: Option<(Priority, u64)>,
+    rx: Option<oneshot::Receiver<WaitGrant>>,
     active: bool,
 }
 
 impl<'a> WaitGuard<'a> {
     fn new(
-        admission: &'a DownloadAdmission,
+        admission: &'a Arc<DownloadAdmission>,
         priority: Priority,
         id: u64,
-        bytes: u64,
         rx: oneshot::Receiver<WaitGrant>,
-        paired_global: Option<(Priority, u64)>,
     ) -> Self {
         Self {
             admission,
             priority,
             id,
-            bytes,
-            rx,
-            paired_global,
+            rx: Some(rx),
             active: true,
         }
     }
 
     async fn wait(mut self, latest_start: Instant) -> Result<WaitGrant, DownloadError> {
-        let grant = timeout_at(latest_start, &mut self.rx)
-            .await
-            .map_err(|_| DownloadError::AdmissionTimeout)?
-            .map_err(|_| DownloadError::AdmissionTimeout)?;
+        let rx = self.rx.as_mut().expect("receiver present while waiting");
+        let grant = match timeout_at(latest_start, rx).await {
+            Ok(Ok(WaitGrant::Expired) | Err(_)) => {
+                self.active = false;
+                return Err(DownloadError::AdmissionTimeout);
+            }
+            Err(_) => return Err(DownloadError::AdmissionTimeout),
+            Ok(Ok(grant)) => grant,
+        };
         self.active = false;
+        // `timeout_at` polls `rx` before its timer; never accept a permit once `latest_start` has
+        // elapsed. Dropping `grant` releases any unconsumed permit outside locks.
+        if Instant::now() >= latest_start {
+            drop(grant);
+            return Err(DownloadError::AdmissionTimeout);
+        }
         Ok(grant)
     }
 }
 
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.rx.close();
-        match self.rx.try_recv() {
-            Ok(WaitGrant::Single) => self.admission.release(self.priority, self.bytes),
-            Ok(WaitGrant::Both) => {
-                let global = self
-                    .admission
-                    .paired_global
-                    .as_ref()
-                    .expect("paired grant requires paired global admission");
-                let (g_prio, g_bytes) = self
-                    .paired_global
-                    .expect("paired grant requires paired global reservation");
-                release_paired(global, g_prio, g_bytes, self.admission, self.bytes);
-            }
-            Ok(WaitGrant::RetryGlobal) => {}
-            Err(_) => {
-                let now = Instant::now();
-                if let Some(global) = &self.admission.paired_global {
-                    let mut g = global.state.lock();
-                    let mut r = self.admission.state.lock();
-                    if r.queues[self.priority.index()].remove(self.id, now) && r.has_waiters() {
-                        grant_replica_waiters(
-                            &mut g,
-                            global.caps,
-                            &mut r,
-                            self.admission.caps,
-                            now,
-                        );
-                    }
-                } else {
-                    let mut state = self.admission.state.lock();
-                    if state.queues[self.priority.index()].remove(self.id, now)
-                        && state.has_waiters()
-                    {
-                        state.grant_waiters(self.admission.caps, now);
-                    }
+        let (removed, wakes): (Option<CacheyWaiter>, CacheyWakes) = if self.active {
+            self.active = false;
+            let now = Instant::now();
+            let mut wakes = PendingWakes::new();
+            let removed = if let Some(global) = &self.admission.paired_global {
+                let mut g = global.state.lock();
+                let mut r = self.admission.state.lock();
+                let removed = r.queue_mut(self.priority).remove(self.id);
+                if removed.is_some() && r.has_waiters() {
+                    grant_replica_waiters_locked(
+                        global,
+                        &mut g,
+                        self.admission,
+                        &mut r,
+                        now,
+                        &mut wakes,
+                    );
                 }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct BudgetState {
-    reserved_bytes: [u64; Priority::COUNT],
-    reserved_requests: [u32; Priority::COUNT],
-    queues: [WaiterQueue; Priority::COUNT],
-}
-
-impl BudgetState {
-    fn total_reserved_bytes(&self) -> u64 {
-        self.reserved_bytes[Priority::Normal.index()] + self.reserved_bytes[Priority::High.index()]
-    }
-
-    fn total_reserved_requests(&self) -> u32 {
-        self.reserved_requests[Priority::Normal.index()]
-            + self.reserved_requests[Priority::High.index()]
-    }
-
-    fn free_bytes(&self, priority: Priority, caps: DownloadCaps) -> u64 {
-        let total_free = caps.max_bytes.saturating_sub(self.total_reserved_bytes());
-        match priority {
-            Priority::High => total_free,
-            Priority::Normal => caps
-                .normal_max_bytes
-                .saturating_sub(self.reserved_bytes[Priority::Normal.index()])
-                .min(total_free),
-        }
-    }
-
-    fn free_requests(&self, priority: Priority, caps: DownloadCaps) -> u32 {
-        let total_free = caps
-            .max_requests
-            .saturating_sub(self.total_reserved_requests());
-        match priority {
-            Priority::High => total_free,
-            Priority::Normal => caps
-                .normal_max_requests
-                .saturating_sub(self.reserved_requests[Priority::Normal.index()])
-                .min(total_free),
-        }
-    }
-
-    fn has_waiters(&self) -> bool {
-        !self.queues[Priority::High.index()].is_empty()
-            || !self.queues[Priority::Normal.index()].is_empty()
-    }
-
-    fn has_waiters_ahead(&self, priority: Priority) -> bool {
-        !self.queues[Priority::High.index()].is_empty()
-            || (priority == Priority::Normal && !self.queues[Priority::Normal.index()].is_empty())
-    }
-
-    fn has_headroom(&self, priority: Priority, bytes: u64, caps: DownloadCaps) -> bool {
-        !self.has_waiters_ahead(priority)
-            && self.free_requests(priority, caps) > 0
-            && bytes <= self.free_bytes(priority, caps)
-    }
-
-    fn reserve(&mut self, priority: Priority, bytes: u64) {
-        let idx = priority.index();
-        self.reserved_bytes[idx] += bytes;
-        self.reserved_requests[idx] += 1;
-    }
-
-    fn try_reserve(&mut self, priority: Priority, bytes: u64, caps: DownloadCaps) -> bool {
-        if !self.has_headroom(priority, bytes, caps) {
-            return false;
-        }
-        self.reserve(priority, bytes);
-        true
-    }
-
-    fn try_enqueue_waiter(
-        &mut self,
-        priority: Priority,
-        bytes: u64,
-        latest_start: Instant,
-        expected: Option<Duration>,
-        paired_global: Option<(Priority, u64)>,
-    ) -> Result<(u64, oneshot::Receiver<WaitGrant>, Instant), DownloadError> {
-        let now = Instant::now();
-        let waiters = &mut self.queues[priority.index()];
-        let latest_start = if let Some(expected) = expected {
-            let standing = waiters
-                .queue
-                .formed_at
-                .is_some_and(|formed_at| now.saturating_duration_since(formed_at) >= BURST_WINDOW);
-            match now.checked_add(expected.max(MIN_WAIT)) {
-                Some(patience) if standing => latest_start.min(patience),
-                _ => latest_start,
-            }
+                removed
+            } else {
+                let mut state = self.admission.state.lock();
+                let removed = state.queue_mut(self.priority).remove(self.id);
+                if removed.is_some() && state.has_waiters() {
+                    grant_waiters_locked(self.admission, &mut state, now, &mut wakes);
+                }
+                removed
+            };
+            (removed, wakes)
         } else {
-            latest_start
+            (None, PendingWakes::new())
         };
-        if now
-            .checked_add(waiters.queue.predicted_wait(now))
-            .is_none_or(|eta| eta >= latest_start)
-        {
-            return Err(DownloadError::AdmissionTimeout);
+        // Close `rx` outside locks first so any concurrently delivered unconsumed permit drops
+        // cleanly and `removed.tx` cannot wake a dead waker; deliver downstream wakes before
+        // dropping `removed`.
+        drop(self.rx.take());
+        wakes.deliver();
+        drop(removed);
+    }
+}
+
+/// Directly hands freed capacity to waiters in strict FIFO order per priority (`High` ahead of
+/// `Normal`), collecting wakeups into `wakes` without sending under lock.
+fn grant_waiters_locked(
+    admission: &Arc<DownloadAdmission>,
+    state: &mut CacheyBudgetState,
+    now: Instant,
+    wakes: &mut CacheyWakes,
+) {
+    state.evict_expired(now, wakes, || WaitGrant::Expired);
+    for priority in [Priority::High, Priority::Normal] {
+        if priority == Priority::Normal && !state.queue(Priority::High).is_empty() {
+            break;
         }
-        let (id, rx) = waiters.enqueue(bytes, now, expected.is_some(), paired_global);
-        Ok((id, rx, latest_start))
-    }
-
-    fn release(&mut self, priority: Priority, bytes: u64) {
-        let idx = priority.index();
-        self.reserved_bytes[idx] -= bytes;
-        self.reserved_requests[idx] -= 1;
-    }
-
-    /// Directly hands freed capacity to waiters in strict FIFO order per priority (`High` ahead of
-    /// `Normal`), so smaller arrivals and `try_acquire` callers cannot starve a large head waiter.
-    fn grant_waiters(&mut self, caps: DownloadCaps, now: Instant) {
-        for priority in [Priority::High, Priority::Normal] {
-            if priority == Priority::Normal && !self.queues[Priority::High.index()].is_empty() {
+        loop {
+            state
+                .queue_mut(priority)
+                .evict_expired(now, wakes, || WaitGrant::Expired);
+            let Some(front) = state.queue(priority).front() else {
+                break;
+            };
+            if state.free_requests(priority, admission.caps) == 0
+                || front.bytes > state.free_bytes(priority, admission.caps)
+            {
                 break;
             }
-            let idx = priority.index();
-            while let Some(front) = self.queues[idx].front() {
-                if self.free_requests(priority, caps) == 0
-                    || front.bytes > self.free_bytes(priority, caps)
-                {
-                    break;
-                }
-                let Some(waiter) = self.queues[idx].pop_front(now) else {
-                    break;
-                };
-                if waiter.tx.send(WaitGrant::Single).is_ok() {
-                    self.reserve(priority, waiter.bytes);
-                }
-            }
+            let Some(waiter) = state.queue_mut(priority).pop_front() else {
+                break;
+            };
+            let token = state.reserve(priority, waiter.bytes, waiter.timing, now);
+            let permit = DownloadPermit::unconsumed(Arc::clone(admission), token);
+            wakes.push(waiter.tx, WaitGrant::Single(permit));
         }
     }
 }
 
 /// Grants freed per-replica capacity while holding both `global` and `replica` locks (in strict
-/// `global -> replica` order). Paired waiters receive both permits atomically when global capacity
-/// fits (without jumping ahead of queued high-priority global waiters), or `RetryGlobal` if global
-/// is now the bottleneck so they never strand behind an idle replica.
-fn grant_replica_waiters(
-    global: &mut BudgetState,
-    global_caps: DownloadCaps,
-    replica: &mut BudgetState,
-    replica_caps: DownloadCaps,
+/// `global -> replica` order), collecting wakeups into `wakes` without sending under lock.
+fn grant_replica_waiters_locked(
+    global: &Arc<DownloadAdmission>,
+    g: &mut CacheyBudgetState,
+    replica: &Arc<DownloadAdmission>,
+    r: &mut CacheyBudgetState,
     now: Instant,
+    wakes: &mut CacheyWakes,
 ) {
-    let r_idx = Priority::High.index();
-    while let Some(front) = replica.queues[r_idx].front() {
-        if replica.free_requests(Priority::High, replica_caps) == 0
-            || front.bytes > replica.free_bytes(Priority::High, replica_caps)
+    g.evict_expired(now, wakes, || WaitGrant::Expired);
+    loop {
+        r.queue_mut(Priority::High)
+            .evict_expired(now, wakes, || WaitGrant::Expired);
+        let Some(front) = r.queue(Priority::High).front() else {
+            break;
+        };
+        if r.free_requests(Priority::High, replica.caps) == 0
+            || front.bytes > r.free_bytes(Priority::High, replica.caps)
         {
             break;
         }
-        let Some(waiter) = replica.queues[r_idx].pop_front(now) else {
+        let Some(waiter) = r.queue_mut(Priority::High).pop_front() else {
             break;
         };
-        match waiter.paired_global {
+        match waiter.meta {
             None => {
-                if waiter.tx.send(WaitGrant::Single).is_ok() {
-                    replica.reserve(Priority::High, waiter.bytes);
-                }
+                let token = r.reserve(Priority::High, waiter.bytes, waiter.timing, now);
+                let permit = DownloadPermit::unconsumed(Arc::clone(replica), token);
+                wakes.push(waiter.tx, WaitGrant::Single(permit));
             }
             Some((priority, g_bytes)) => {
-                let high_global_waiting = priority == Priority::Normal
-                    && !global.queues[Priority::High.index()].is_empty();
+                let high_global_waiting =
+                    priority == Priority::Normal && !g.queue(Priority::High).is_empty();
                 let global_fits = !high_global_waiting
-                    && global.free_requests(priority, global_caps) > 0
-                    && g_bytes <= global.free_bytes(priority, global_caps);
+                    && g.free_requests(priority, global.caps) > 0
+                    && g_bytes <= g.free_bytes(priority, global.caps);
                 if global_fits {
-                    if waiter.tx.send(WaitGrant::Both).is_ok() {
-                        global.reserve(priority, g_bytes);
-                        replica.reserve(Priority::High, waiter.bytes);
-                    }
+                    let g_token = g.reserve(priority, g_bytes, waiter.timing, now);
+                    let r_token = r.reserve(Priority::High, waiter.bytes, waiter.timing, now);
+                    let permit = CopyPermit::paired_unconsumed(
+                        Arc::clone(global),
+                        g_token,
+                        Arc::clone(replica),
+                        r_token,
+                    );
+                    wakes.push(waiter.tx, WaitGrant::Both(permit));
                 } else {
-                    let _ = waiter.tx.send(WaitGrant::RetryGlobal);
+                    wakes.push(waiter.tx, WaitGrant::RetryGlobal);
                 }
             }
         }
@@ -436,57 +1223,87 @@ fn grant_replica_waiters(
 }
 
 fn release_paired(
-    global: &DownloadAdmission,
-    priority: Priority,
-    global_bytes: u64,
-    replica: &DownloadAdmission,
-    replica_bytes: u64,
+    global: &Arc<DownloadAdmission>,
+    global_token: PermitToken,
+    replica: &Arc<DownloadAdmission>,
+    replica_token: PermitToken,
+    kind: ReleaseKind,
 ) {
     let now = Instant::now();
-    let mut g = global.state.lock();
-    g.release(priority, global_bytes);
+    let mut wakes = PendingWakes::new();
     {
-        let mut r = replica.state.lock();
-        r.release(Priority::High, replica_bytes);
-        if r.has_waiters() {
-            grant_replica_waiters(&mut g, global.caps, &mut r, replica.caps, now);
+        let mut g = global.state.lock();
+        g.release(global_token, kind, now);
+        {
+            let mut r = replica.state.lock();
+            r.release(replica_token, kind, now);
+            if r.has_waiters() {
+                grant_replica_waiters_locked(global, &mut g, replica, &mut r, now, &mut wakes);
+            }
+        }
+        if g.has_waiters() {
+            grant_waiters_locked(global, &mut g, now, &mut wakes);
         }
     }
-    if g.has_waiters() {
-        g.grant_waiters(global.caps, now);
-    }
+    wakes.deliver();
 }
 
+#[derive(Debug)]
 pub(super) struct DownloadPermit {
     admission: Option<Arc<DownloadAdmission>>,
-    priority: Priority,
-    bytes: u64,
+    token: PermitToken,
+    consumed: bool,
 }
 
 impl DownloadPermit {
-    fn into_parts(mut self) -> (Arc<DownloadAdmission>, Priority, u64) {
+    fn consumed(admission: Arc<DownloadAdmission>, token: PermitToken) -> Self {
+        Self {
+            admission: Some(admission),
+            token,
+            consumed: true,
+        }
+    }
+
+    fn unconsumed(admission: Arc<DownloadAdmission>, token: PermitToken) -> Self {
+        Self {
+            admission: Some(admission),
+            token,
+            consumed: false,
+        }
+    }
+
+    fn mark_consumed(&mut self) {
+        self.consumed = true;
+    }
+
+    fn into_parts(mut self) -> (Arc<DownloadAdmission>, PermitToken, bool) {
         let admission = self.admission.take().expect("permit already consumed");
-        (admission, self.priority, self.bytes)
+        (admission, self.token, self.consumed)
     }
 }
 
 impl Drop for DownloadPermit {
     fn drop(&mut self) {
         if let Some(admission) = self.admission.take() {
-            admission.release(self.priority, self.bytes);
+            let kind = if self.consumed {
+                ReleaseKind::Completed
+            } else {
+                ReleaseKind::Unconsumed
+            };
+            admission.release(self.token, kind);
         }
     }
 }
 
 #[derive(Debug)]
 pub(super) struct DownloadAdmission {
-    caps: DownloadCaps,
+    caps: Caps,
     paired_global: Option<Arc<DownloadAdmission>>,
-    state: Mutex<BudgetState>,
+    state: Mutex<CacheyBudgetState>,
 }
 
 impl DownloadAdmission {
-    fn from_caps(caps: DownloadCaps, paired_global: Option<Arc<DownloadAdmission>>) -> Arc<Self> {
+    fn from_caps(caps: Caps, paired_global: Option<Arc<DownloadAdmission>>) -> Arc<Self> {
         Arc::new(Self {
             caps,
             paired_global,
@@ -496,7 +1313,7 @@ impl DownloadAdmission {
 
     pub(super) fn new(limits: DownloadLimits) -> Arc<Self> {
         Self::from_caps(
-            DownloadCaps {
+            Caps {
                 max_bytes: limits.max_inflight_bytes,
                 normal_max_bytes: limits.normal_max_bytes(),
                 max_requests: limits.max_inflight_requests,
@@ -507,7 +1324,7 @@ impl DownloadAdmission {
     }
 
     pub(super) fn memory_stats(&self) -> [(Priority, u64, u64); Priority::COUNT] {
-        let reserved = self.state.lock().reserved_bytes;
+        let reserved = self.state.lock().reserved_bytes_all();
         Priority::ALL.map(|priority| {
             (
                 priority,
@@ -517,62 +1334,69 @@ impl DownloadAdmission {
         })
     }
 
-    pub(super) fn headroom(&self, priority: Priority, bytes: u64) -> ReplicaHeadroom {
-        let state = self.state.lock();
-        let queue = &state.queues[priority.index()];
-        let has_headroom = bytes <= self.caps.limit_bytes(priority)
-            && state.has_headroom(priority, bytes, self.caps);
-        ReplicaHeadroom {
-            has_headroom,
-            active: state.total_reserved_requests(),
-            waiting: queue.waiting(),
-            predicted_wait: if has_headroom {
-                None
-            } else {
-                queue.queue.observed_predicted_wait(Instant::now())
-            },
+    pub(super) fn headroom(self: &Arc<Self>, priority: Priority, bytes: u64) -> ReplicaHeadroom {
+        let now = Instant::now();
+        let mut wakes = PendingWakes::new();
+        let mut needs_paired_grant = false;
+        let headroom = {
+            let mut state = self.state.lock();
+            let evicted = state.evict_expired(now, &mut wakes, || WaitGrant::Expired);
+            if evicted && state.has_waiters() {
+                if self.paired_global.is_some() {
+                    needs_paired_grant = true;
+                } else {
+                    grant_waiters_locked(self, &mut state, now, &mut wakes);
+                }
+            }
+            state.headroom(priority, bytes, self.caps, WaitPolicy::Spill, now)
+        };
+        wakes.deliver();
+        if needs_paired_grant && let Some(global) = &self.paired_global {
+            let mut paired_wakes = PendingWakes::new();
+            let updated = {
+                let mut g = global.state.lock();
+                let mut r = self.state.lock();
+                grant_replica_waiters_locked(global, &mut g, self, &mut r, now, &mut paired_wakes);
+                r.headroom(priority, bytes, self.caps, WaitPolicy::Spill, now)
+            };
+            paired_wakes.deliver();
+            return ReplicaHeadroom::from(updated);
         }
+        ReplicaHeadroom::from(headroom)
     }
 
     fn admission_metrics(&self, priority: Priority, track_bytes: bool) -> ReplicaAdmissionMetrics {
         let state = self.state.lock();
-        let idx = priority.index();
         ReplicaAdmissionMetrics {
-            inflight_requests: state.reserved_requests[idx],
-            inflight_bytes: track_bytes.then_some(state.reserved_bytes[idx]),
-            waiting: state.queues[idx].waiting(),
+            inflight_requests: state.reserved_requests_for(priority),
+            inflight_bytes: track_bytes.then_some(state.reserved_bytes_for(priority)),
+            waiting: state.queue(priority).len(),
         }
     }
 
     #[cfg(test)]
     fn reserved_bytes(&self, priority: Priority) -> u64 {
-        self.state.lock().reserved_bytes[priority.index()]
+        self.state.lock().reserved_bytes_for(priority)
     }
 
-    fn new_permit(self: &Arc<Self>, priority: Priority, bytes: u64) -> DownloadPermit {
-        DownloadPermit {
-            admission: Some(Arc::clone(self)),
-            priority,
-            bytes,
-        }
-    }
-
-    fn release(&self, priority: Priority, bytes: u64) {
+    fn release(self: &Arc<Self>, token: PermitToken, kind: ReleaseKind) {
         let now = Instant::now();
+        let mut wakes = PendingWakes::new();
         if let Some(global) = &self.paired_global {
             let mut g = global.state.lock();
             let mut r = self.state.lock();
-            r.release(priority, bytes);
+            r.release(token, kind, now);
             if r.has_waiters() {
-                grant_replica_waiters(&mut g, global.caps, &mut r, self.caps, now);
+                grant_replica_waiters_locked(global, &mut g, self, &mut r, now, &mut wakes);
             }
         } else {
             let mut state = self.state.lock();
-            state.release(priority, bytes);
+            state.release(token, kind, now);
             if state.has_waiters() {
-                state.grant_waiters(self.caps, now);
+                grant_waiters_locked(self, &mut state, now, &mut wakes);
             }
         }
+        wakes.deliver();
     }
 
     pub(super) fn check_fits(&self, priority: Priority, bytes: u64) -> Result<(), DownloadError> {
@@ -587,10 +1411,10 @@ impl DownloadAdmission {
     }
 
     /// Free capacity admits a copy at once. Otherwise it queues while it can still start by
-    /// `latest_start`. When `expected` is `Some`, a standing queue (older than `BURST_WINDOW`)
-    /// caps waits to `expected.max(MIN_WAIT)` so copies are not delayed behind sustained global
-    /// overload; when `expected` is `None` (per-replica admission), copies absorb bursts up to
-    /// `latest_start`. A copy whose predicted wait already reaches `latest_start` fails at once.
+    /// `latest_start` under `WaitPolicy::HardShed`. When `expected` is `Some`, a standing queue
+    /// (older than `BURST_WINDOW`) caps waits to `expected.max(MIN_WAIT)` so copies are not
+    /// delayed behind sustained global overload.
+    #[cfg(test)]
     pub(super) async fn acquire(
         self: &Arc<Self>,
         priority: Priority,
@@ -598,36 +1422,130 @@ impl DownloadAdmission {
         latest_start: Instant,
         expected: Option<Duration>,
     ) -> Result<DownloadPermit, DownloadError> {
-        self.check_fits(priority, bytes)?;
-        let (waiter_id, rx, latest_start) = {
-            let mut state = self.state.lock();
-            if state.try_reserve(priority, bytes, self.caps) {
-                return Ok(self.new_permit(priority, bytes));
-            }
-            state.try_enqueue_waiter(priority, bytes, latest_start, expected, None)?
-        };
-
-        let grant = WaitGuard::new(self, priority, waiter_id, bytes, rx, None)
-            .wait(latest_start)
-            .await?;
-        debug_assert_eq!(grant, WaitGrant::Single);
-        Ok(self.new_permit(priority, bytes))
+        self.acquire_with_timing(
+            priority,
+            bytes,
+            latest_start,
+            expected,
+            None,
+            WaitPolicy::HardShed,
+        )
+        .await
     }
 
+    pub(super) async fn acquire_with_timing(
+        self: &Arc<Self>,
+        priority: Priority,
+        bytes: u64,
+        latest_start: Instant,
+        expected: Option<Duration>,
+        timing: Option<PermitTiming>,
+        policy: WaitPolicy,
+    ) -> Result<DownloadPermit, DownloadError> {
+        self.check_fits(priority, bytes)?;
+        let now = Instant::now();
+        let mut wakes = PendingWakes::new();
+        let outcome = {
+            let mut state = self.state.lock();
+            if state.has_waiters() {
+                grant_waiters_locked(self, &mut state, now, &mut wakes);
+            }
+            if let Some(token) = state.try_reserve(priority, bytes, timing, self.caps, now) {
+                Ok(Ok(DownloadPermit::consumed(Arc::clone(self), token)))
+            } else {
+                state
+                    .try_enqueue_waiter(
+                        priority,
+                        bytes,
+                        latest_start,
+                        expected,
+                        timing,
+                        self.caps,
+                        policy,
+                        BURST_WINDOW,
+                        MIN_WAIT,
+                        now,
+                        None,
+                    )
+                    .map(Err)
+                    .map_err(|EnqueueError::PredictedTimeout| DownloadError::AdmissionTimeout)
+            }
+        };
+        wakes.deliver();
+        let (waiter_id, rx, latest_start) = match outcome? {
+            Ok(permit) => return Ok(permit),
+            Err(queued) => queued,
+        };
+
+        let grant = WaitGuard::new(self, priority, waiter_id, rx)
+            .wait(latest_start)
+            .await?;
+        match grant {
+            WaitGrant::Single(mut permit) => {
+                permit.mark_consumed();
+                Ok(permit)
+            }
+            WaitGrant::Both(_) | WaitGrant::RetryGlobal | WaitGrant::Expired => {
+                unreachable!("unpaired waiter expects single permit grant")
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn try_acquire(
         self: &Arc<Self>,
         priority: Priority,
         bytes: u64,
     ) -> Option<DownloadPermit> {
+        self.try_acquire_with_timing(priority, bytes, None)
+    }
+
+    pub(super) fn try_acquire_with_timing(
+        self: &Arc<Self>,
+        priority: Priority,
+        bytes: u64,
+        timing: Option<PermitTiming>,
+    ) -> Option<DownloadPermit> {
         if bytes > self.caps.limit_bytes(priority) {
             return None;
         }
-        let mut state = self.state.lock();
-        if !state.try_reserve(priority, bytes, self.caps) {
-            return None;
+        let now = Instant::now();
+        let mut wakes = PendingWakes::new();
+        let mut needs_paired_grant = false;
+        let permit = {
+            let mut state = self.state.lock();
+            if state.has_waiters() {
+                if self.paired_global.is_some() {
+                    let evicted = state.evict_expired(now, &mut wakes, || WaitGrant::Expired);
+                    if evicted && state.has_waiters() {
+                        needs_paired_grant = true;
+                    }
+                } else {
+                    grant_waiters_locked(self, &mut state, now, &mut wakes);
+                }
+            }
+            if needs_paired_grant {
+                None
+            } else {
+                state
+                    .try_reserve(priority, bytes, timing, self.caps, now)
+                    .map(|token| DownloadPermit::consumed(Arc::clone(self), token))
+            }
+        };
+        wakes.deliver();
+        if needs_paired_grant && let Some(global) = &self.paired_global {
+            let mut paired_wakes = PendingWakes::new();
+            let permit = {
+                let mut g = global.state.lock();
+                let mut r = self.state.lock();
+                grant_replica_waiters_locked(global, &mut g, self, &mut r, now, &mut paired_wakes);
+                r.try_reserve(priority, bytes, timing, self.caps, now)
+                    .map(|token| DownloadPermit::consumed(Arc::clone(self), token))
+            };
+            paired_wakes.deliver();
+            return permit;
         }
-        drop(state);
-        Some(self.new_permit(priority, bytes))
+        permit
     }
 }
 
@@ -637,6 +1555,7 @@ pub(super) struct ReplicaHeadroom {
     pub active: u32,
     pub waiting: u32,
     pub predicted_wait: Option<Duration>,
+    pub head_wait: Duration,
 }
 
 impl Default for ReplicaHeadroom {
@@ -646,6 +1565,19 @@ impl Default for ReplicaHeadroom {
             active: 0,
             waiting: 0,
             predicted_wait: None,
+            head_wait: Duration::ZERO,
+        }
+    }
+}
+
+impl From<BudgetHeadroom> for ReplicaHeadroom {
+    fn from(headroom: BudgetHeadroom) -> Self {
+        Self {
+            has_headroom: headroom.has_headroom,
+            active: headroom.active,
+            waiting: headroom.waiting,
+            predicted_wait: headroom.predicted_wait,
+            head_wait: headroom.head_wait,
         }
     }
 }
@@ -662,7 +1594,7 @@ pub(crate) struct ReplicaAdmissionMetrics {
 #[derive(Debug)]
 pub(super) struct ReplicaAdmission {
     limits: ReplicaLimits,
-    caps: DownloadCaps,
+    caps: Caps,
     paired_global: Option<Arc<DownloadAdmission>>,
     by_replica: DashMap<ReplicaName, Arc<DownloadAdmission>>,
 }
@@ -677,7 +1609,7 @@ impl ReplicaAdmission {
         let max_requests = limits.max_inflight_requests.unwrap_or(u32::MAX);
         Arc::new(Self {
             limits,
-            caps: DownloadCaps {
+            caps: Caps {
                 max_bytes,
                 normal_max_bytes: max_bytes,
                 max_requests,
@@ -726,12 +1658,13 @@ impl ReplicaAdmission {
                 active: 0,
                 waiting: 0,
                 predicted_wait: None,
+                head_wait: Duration::ZERO,
             };
         }
         self.by_replica
             .get(replica)
             .map_or_else(ReplicaHeadroom::default, |budget| {
-                budget.headroom(Priority::High, charge)
+                budget.value().headroom(Priority::High, charge)
             })
     }
 
@@ -749,27 +1682,55 @@ impl ReplicaAdmission {
         }
     }
 
-    pub(super) fn try_acquire(
+    pub(super) fn try_acquire_with_timing(
         &self,
         replica: &ReplicaName,
         body_bytes: u64,
+        timing: Option<PermitTiming>,
     ) -> Option<DownloadPermit> {
         let charge = self.charge(body_bytes);
         if charge > self.caps.max_bytes {
             return None;
         }
         if let Some(budget) = self.by_replica.get(replica) {
-            return budget.try_acquire(Priority::High, charge);
+            return budget
+                .value()
+                .try_acquire_with_timing(Priority::High, charge, timing);
         }
-        self.budget(replica).try_acquire(Priority::High, charge)
+        self.budget(replica)
+            .try_acquire_with_timing(Priority::High, charge, timing)
     }
 
+    #[cfg(test)]
+    #[cfg(test)]
+    pub(super) fn try_acquire(
+        &self,
+        replica: &ReplicaName,
+        body_bytes: u64,
+    ) -> Option<DownloadPermit> {
+        self.try_acquire_with_timing(replica, body_bytes, None)
+    }
+
+    #[cfg(test)]
     #[cfg(test)]
     pub(super) async fn acquire(
         &self,
         replica: &ReplicaName,
         body_bytes: u64,
         latest_start: Instant,
+    ) -> Result<DownloadPermit, DownloadError> {
+        self.acquire_with_timing(replica, body_bytes, latest_start, None, WaitPolicy::Spill)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn acquire_with_timing(
+        &self,
+        replica: &ReplicaName,
+        body_bytes: u64,
+        latest_start: Instant,
+        timing: Option<PermitTiming>,
+        policy: WaitPolicy,
     ) -> Result<DownloadPermit, DownloadError> {
         let charge = self.charge(body_bytes);
         if charge > self.caps.max_bytes {
@@ -779,7 +1740,7 @@ impl ReplicaAdmission {
             });
         }
         self.budget(replica)
-            .acquire(Priority::High, charge, latest_start, None)
+            .acquire_with_timing(Priority::High, charge, latest_start, None, timing, policy)
             .await
     }
 }
@@ -788,63 +1749,86 @@ impl ReplicaAdmission {
 ///
 /// Releasing a paired permit coordinates `global -> replica` lock order so waiting per-replica
 /// copies receive both permits atomically without ping-ponging between the two queues.
+#[derive(Debug)]
 pub(super) struct CopyPermit {
     global: Arc<DownloadAdmission>,
-    priority: Priority,
-    global_bytes: u64,
-    replica: Option<(Arc<DownloadAdmission>, u64)>,
+    global_token: PermitToken,
+    replica: Option<(Arc<DownloadAdmission>, PermitToken)>,
+    consumed: bool,
 }
 
 impl CopyPermit {
     pub(super) fn from_global(permit: DownloadPermit) -> Self {
-        let (global, priority, global_bytes) = permit.into_parts();
+        let (global, global_token, consumed) = permit.into_parts();
         Self {
             global,
-            priority,
-            global_bytes,
+            global_token,
             replica: None,
+            consumed,
         }
     }
 
-    fn paired(
+    fn paired_consumed(
         global: Arc<DownloadAdmission>,
-        priority: Priority,
-        global_bytes: u64,
+        global_token: PermitToken,
         replica: Arc<DownloadAdmission>,
-        replica_bytes: u64,
+        replica_token: PermitToken,
     ) -> Self {
         Self {
             global,
-            priority,
-            global_bytes,
-            replica: Some((replica, replica_bytes)),
+            global_token,
+            replica: Some((replica, replica_token)),
+            consumed: true,
         }
+    }
+
+    fn paired_unconsumed(
+        global: Arc<DownloadAdmission>,
+        global_token: PermitToken,
+        replica: Arc<DownloadAdmission>,
+        replica_token: PermitToken,
+    ) -> Self {
+        Self {
+            global,
+            global_token,
+            replica: Some((replica, replica_token)),
+            consumed: false,
+        }
+    }
+
+    fn mark_consumed(&mut self) {
+        self.consumed = true;
     }
 
     pub(super) fn swap_replica(&mut self, new_replica: Option<DownloadPermit>) {
         let old = self.replica.take();
         self.replica = new_replica.map(|permit| {
-            let (admission, _, bytes) = permit.into_parts();
-            (admission, bytes)
+            let (admission, token, _) = permit.into_parts();
+            (admission, token)
         });
-        if let Some((old_replica, old_bytes)) = old {
-            old_replica.release(Priority::High, old_bytes);
+        if let Some((old_replica, old_token)) = old {
+            old_replica.release(old_token, ReleaseKind::Unconsumed);
         }
     }
 }
 
 impl Drop for CopyPermit {
     fn drop(&mut self) {
-        if let Some((replica, replica_bytes)) = self.replica.take() {
+        let kind = if self.consumed {
+            ReleaseKind::Completed
+        } else {
+            ReleaseKind::Unconsumed
+        };
+        if let Some((replica, replica_token)) = self.replica.take() {
             release_paired(
                 &self.global,
-                self.priority,
-                self.global_bytes,
+                self.global_token,
                 &replica,
-                replica_bytes,
+                replica_token,
+                kind,
             );
         } else {
-            self.global.release(self.priority, self.global_bytes);
+            self.global.release(self.global_token, kind);
         }
     }
 }
@@ -855,9 +1839,10 @@ pub(super) fn try_acquire_copy(
     replica_admission: Option<&ReplicaAdmission>,
     replica: &ReplicaName,
     body_bytes: u64,
+    timing: Option<PermitTiming>,
 ) -> TryAcquireCopy {
     let Some(replica_admission) = replica_admission else {
-        return match global.try_acquire(priority, body_bytes) {
+        return match global.try_acquire_with_timing(priority, body_bytes, timing) {
             Some(permit) => TryAcquireCopy::Acquired(CopyPermit::from_global(permit)),
             None => TryAcquireCopy::GlobalFull,
         };
@@ -870,24 +1855,45 @@ pub(super) fn try_acquire_copy(
         return TryAcquireCopy::ReplicaFull;
     }
     let replica_budget = replica_admission.budget(replica);
-    let mut g = global.state.lock();
-    if !g.has_headroom(priority, body_bytes, global.caps) {
-        return TryAcquireCopy::GlobalFull;
-    }
-    let mut r = replica_budget.state.lock();
-    if !r.has_headroom(Priority::High, charge, replica_budget.caps) {
-        return TryAcquireCopy::ReplicaFull;
-    }
-    g.reserve(priority, body_bytes);
-    r.reserve(Priority::High, charge);
-    drop((r, g));
-    TryAcquireCopy::Acquired(CopyPermit::paired(
-        Arc::clone(global),
-        priority,
-        body_bytes,
-        replica_budget,
-        charge,
-    ))
+    let now = Instant::now();
+    let mut wakes = PendingWakes::new();
+    let result = {
+        let mut g = global.state.lock();
+        if g.has_waiters() {
+            grant_waiters_locked(global, &mut g, now, &mut wakes);
+        }
+        if g.has_headroom(priority, body_bytes, global.caps) {
+            let mut r = replica_budget.state.lock();
+            if r.has_waiters() {
+                grant_replica_waiters_locked(
+                    global,
+                    &mut g,
+                    &replica_budget,
+                    &mut r,
+                    now,
+                    &mut wakes,
+                );
+            }
+            if !g.has_headroom(priority, body_bytes, global.caps) {
+                TryAcquireCopy::GlobalFull
+            } else if !r.has_headroom(Priority::High, charge, replica_budget.caps) {
+                TryAcquireCopy::ReplicaFull
+            } else {
+                let g_token = g.reserve(priority, body_bytes, timing, now);
+                let r_token = r.reserve(Priority::High, charge, timing, now);
+                TryAcquireCopy::Acquired(CopyPermit::paired_consumed(
+                    Arc::clone(global),
+                    g_token,
+                    Arc::clone(&replica_budget),
+                    r_token,
+                ))
+            }
+        } else {
+            TryAcquireCopy::GlobalFull
+        }
+    };
+    wakes.deliver();
+    result
 }
 
 enum AcquireStep {
@@ -908,6 +1914,40 @@ fn replica_wait_deadline(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "shared per-replica enqueue helper for step_acquire_copy"
+)]
+fn enqueue_replica_waiter_locked(
+    r: &mut CacheyBudgetState,
+    replica_caps: Caps,
+    priority: Priority,
+    body_bytes: u64,
+    charge: u64,
+    latest_start: Instant,
+    replica_patience: Duration,
+    replica_policy: WaitPolicy,
+    timing: Option<PermitTiming>,
+    now: Instant,
+) -> Result<AcquireStep, AcquireError> {
+    let replica_latest_start = replica_wait_deadline(now, latest_start, replica_patience);
+    r.try_enqueue_waiter(
+        Priority::High,
+        charge,
+        replica_latest_start,
+        None,
+        timing,
+        replica_caps,
+        replica_policy,
+        BURST_WINDOW,
+        MIN_WAIT,
+        now,
+        Some((priority, body_bytes)),
+    )
+    .map(|(id, rx, deadline)| AcquireStep::WaitReplica(id, rx, deadline))
+    .map_err(|EnqueueError::PredictedTimeout| AcquireError::ReplicaTimeout { queued: false })
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "single lock-order step helper for acquire_copy"
 )]
 fn step_acquire_copy(
@@ -919,74 +1959,100 @@ fn step_acquire_copy(
     latest_start: Instant,
     allowance: Duration,
     replica_patience: Duration,
+    replica_policy: WaitPolicy,
+    timing: Option<PermitTiming>,
     queued_global: Option<DownloadPermit>,
 ) -> Result<AcquireStep, AcquireError> {
-    let map_replica_err = |error| match error {
-        DownloadError::AdmissionTimeout => AcquireError::ReplicaTimeout { queued: false },
-        other => AcquireError::Download(other),
-    };
-    let mut g = global.state.lock();
-    let mut r = replica_budget.state.lock();
-    if let Some(global_permit) = queued_global {
-        if r.try_reserve(Priority::High, charge, replica_budget.caps) {
-            let (global, priority, global_bytes) = global_permit.into_parts();
-            return Ok(AcquireStep::Acquired(CopyPermit::paired(
-                global,
-                priority,
-                global_bytes,
-                Arc::clone(replica_budget),
-                charge,
-            )));
+    let now = Instant::now();
+    let mut wakes = PendingWakes::new();
+    let step = {
+        let mut g = global.state.lock();
+        let mut r = replica_budget.state.lock();
+        if r.has_waiters() {
+            grant_replica_waiters_locked(global, &mut g, replica_budget, &mut r, now, &mut wakes);
         }
-        let queued_at = Instant::now();
-        let replica_latest_start = replica_wait_deadline(queued_at, latest_start, replica_patience);
-        let enqueued = r.try_enqueue_waiter(
-            Priority::High,
-            charge,
-            replica_latest_start,
-            None,
-            Some((priority, body_bytes)),
-        );
-        let (_, g_prio, g_bytes) = global_permit.into_parts();
-        g.release(g_prio, g_bytes);
-        drop(r);
         if g.has_waiters() {
-            g.grant_waiters(global.caps, queued_at);
+            grant_waiters_locked(global, &mut g, now, &mut wakes);
         }
-        drop(g);
-        let (id, rx, deadline) = enqueued.map_err(map_replica_err)?;
-        return Ok(AcquireStep::WaitReplica(id, rx, deadline));
-    }
-    if g.has_headroom(priority, body_bytes, global.caps) {
-        if r.has_headroom(Priority::High, charge, replica_budget.caps) {
-            g.reserve(priority, body_bytes);
-            r.reserve(Priority::High, charge);
-            return Ok(AcquireStep::Acquired(CopyPermit::paired(
-                Arc::clone(global),
+        if let Some(global_permit) = queued_global {
+            if let Some(r_token) =
+                r.try_reserve(Priority::High, charge, timing, replica_budget.caps, now)
+            {
+                let (global, g_token, _) = global_permit.into_parts();
+                Ok(AcquireStep::Acquired(CopyPermit::paired_consumed(
+                    global,
+                    g_token,
+                    Arc::clone(replica_budget),
+                    r_token,
+                )))
+            } else {
+                let enqueued = enqueue_replica_waiter_locked(
+                    &mut r,
+                    replica_budget.caps,
+                    priority,
+                    body_bytes,
+                    charge,
+                    latest_start,
+                    replica_patience,
+                    replica_policy,
+                    timing,
+                    now,
+                );
+                let (_, g_token, _) = global_permit.into_parts();
+                g.release(g_token, ReleaseKind::Unconsumed, now);
+                drop(r);
+                if g.has_waiters() {
+                    grant_waiters_locked(global, &mut g, now, &mut wakes);
+                }
+                enqueued
+            }
+        } else if g.has_headroom(priority, body_bytes, global.caps) {
+            if r.has_headroom(Priority::High, charge, replica_budget.caps) {
+                let g_token = g.reserve(priority, body_bytes, timing, now);
+                let r_token = r.reserve(Priority::High, charge, timing, now);
+                Ok(AcquireStep::Acquired(CopyPermit::paired_consumed(
+                    Arc::clone(global),
+                    g_token,
+                    Arc::clone(replica_budget),
+                    r_token,
+                )))
+            } else {
+                enqueue_replica_waiter_locked(
+                    &mut r,
+                    replica_budget.caps,
+                    priority,
+                    body_bytes,
+                    charge,
+                    latest_start,
+                    replica_patience,
+                    replica_policy,
+                    timing,
+                    now,
+                )
+            }
+        } else {
+            drop(r);
+            g.try_enqueue_waiter(
                 priority,
                 body_bytes,
-                Arc::clone(replica_budget),
-                charge,
-            )));
-        }
-        let queued_at = Instant::now();
-        let replica_latest_start = replica_wait_deadline(queued_at, latest_start, replica_patience);
-        let (id, rx, deadline) = r
-            .try_enqueue_waiter(
-                Priority::High,
-                charge,
-                replica_latest_start,
+                latest_start,
+                Some(allowance),
+                timing,
+                global.caps,
+                WaitPolicy::HardShed,
+                BURST_WINDOW,
+                MIN_WAIT,
+                now,
                 None,
-                Some((priority, body_bytes)),
             )
-            .map_err(map_replica_err)?;
-        return Ok(AcquireStep::WaitReplica(id, rx, deadline));
-    }
-    drop(r);
-    let (id, rx, deadline) = g
-        .try_enqueue_waiter(priority, body_bytes, latest_start, Some(allowance), None)
-        .map_err(AcquireError::Download)?;
-    Ok(AcquireStep::WaitGlobal(id, rx, deadline))
+            .map(|(id, rx, deadline)| AcquireStep::WaitGlobal(id, rx, deadline))
+            .map_err(|EnqueueError::PredictedTimeout| {
+                AcquireError::Download(DownloadError::AdmissionTimeout)
+            })
+        }
+    };
+    wakes.deliver();
+    step
 }
 
 /// Acquires global and optional per-replica permits without holding either while queued on the
@@ -1004,13 +2070,21 @@ pub(super) async fn acquire_copy(
     latest_start: Instant,
     allowance: Duration,
     has_escape_peers: bool,
+    timing: Option<PermitTiming>,
 ) -> Result<CopyPermit, AcquireError> {
     global
         .check_fits(priority, body_bytes)
         .map_err(AcquireError::Download)?;
     let Some(replica_admission) = replica_admission else {
         let permit = global
-            .acquire(priority, body_bytes, latest_start, Some(allowance))
+            .acquire_with_timing(
+                priority,
+                body_bytes,
+                latest_start,
+                Some(allowance),
+                timing,
+                WaitPolicy::HardShed,
+            )
             .await
             .map_err(AcquireError::Download)?;
         return Ok(CopyPermit::from_global(permit));
@@ -1020,10 +2094,10 @@ pub(super) async fn acquire_copy(
         .map_err(AcquireError::Download)?;
     let replica_budget = replica_admission.budget(replica);
     let charge = replica_admission.charge(body_bytes);
-    let mut replica_patience = if has_escape_peers {
-        allowance.max(MIN_WAIT)
+    let (mut replica_patience, replica_policy) = if has_escape_peers {
+        (allowance.max(MIN_WAIT), WaitPolicy::Spill)
     } else {
-        allowance.max(FINAL_REPLICA_WAIT_CAP)
+        (allowance.max(FINAL_REPLICA_WAIT_CAP), WaitPolicy::HardShed)
     };
     let mut queued_global: Option<DownloadPermit> = None;
     let mut queued = false;
@@ -1038,6 +2112,8 @@ pub(super) async fn acquire_copy(
             latest_start,
             allowance,
             replica_patience,
+            replica_policy,
+            timing,
             queued_global.take(),
         ) {
             Err(AcquireError::ReplicaTimeout { .. }) => {
@@ -1049,44 +2125,41 @@ pub(super) async fn acquire_copy(
         match step {
             AcquireStep::Acquired(permit) => return Ok(permit),
             AcquireStep::WaitGlobal(id, rx, deadline) => {
-                let grant = WaitGuard::new(global, priority, id, body_bytes, rx, None)
+                let grant = WaitGuard::new(global, priority, id, rx)
                     .wait(deadline)
                     .await
                     .map_err(AcquireError::Download)?;
-                debug_assert_eq!(grant, WaitGrant::Single);
-                queued_global = Some(global.new_permit(priority, body_bytes));
+                match grant {
+                    WaitGrant::Single(mut permit) => {
+                        permit.mark_consumed();
+                        queued_global = Some(permit);
+                    }
+                    WaitGrant::Both(_) | WaitGrant::RetryGlobal | WaitGrant::Expired => {
+                        unreachable!("global waiter expects single permit grant")
+                    }
+                }
             }
             AcquireStep::WaitReplica(id, rx, deadline) => {
                 queued = true;
                 let queued_at = Instant::now();
-                let grant = WaitGuard::new(
-                    &replica_budget,
-                    Priority::High,
-                    id,
-                    charge,
-                    rx,
-                    Some((priority, body_bytes)),
-                )
-                .wait(deadline)
-                .await
-                .map_err(|error| match error {
-                    DownloadError::AdmissionTimeout => AcquireError::ReplicaTimeout { queued },
-                    other => AcquireError::Download(other),
-                })?;
+                let grant = WaitGuard::new(&replica_budget, Priority::High, id, rx)
+                    .wait(deadline)
+                    .await
+                    .map_err(|error| match error {
+                        DownloadError::AdmissionTimeout => AcquireError::ReplicaTimeout { queued },
+                        other => AcquireError::Download(other),
+                    })?;
                 match grant {
-                    WaitGrant::Both => {
-                        return Ok(CopyPermit::paired(
-                            Arc::clone(global),
-                            priority,
-                            body_bytes,
-                            replica_budget,
-                            charge,
-                        ));
+                    WaitGrant::Both(mut permit) => {
+                        permit.mark_consumed();
+                        return Ok(permit);
                     }
                     WaitGrant::RetryGlobal => {
                         replica_patience = replica_patience.saturating_sub(queued_at.elapsed());
                     }
-                    WaitGrant::Single => unreachable!("paired waiter expects paired grant"),
+                    WaitGrant::Single(_) | WaitGrant::Expired => {
+                        unreachable!("paired waiter expects paired grant or retry")
+                    }
                 }
             }
         }
@@ -1124,7 +2197,10 @@ mod tests {
     use rstest::rstest;
     use tokio::time::{Instant, sleep};
 
-    use super::{BURST_WINDOW, DownloadAdmission, MIN_WAIT, ReplicaAdmission};
+    use super::{
+        BURST_WINDOW, DownloadAdmission, MIN_WAIT, PermitTiming, ReplicaAdmission, WaitPolicy,
+        acquire_copy, try_acquire_copy,
+    };
     use crate::{
         object_store::{DownloadError, DownloadLimits, ReplicaLimits},
         types::{Priority, ReplicaName},
@@ -1133,7 +2209,8 @@ mod tests {
     /// An expected latency too long to limit any wait.
     const UNHURRIED: Option<Duration> = Some(Duration::from_secs(60));
 
-    /// Copies hold the only slot for 100 ms, so queued copies depart 100 ms apart.
+    /// Copies hold the only slot for 100 ms; present-state prediction sheds arrivals whose
+    /// predicted wait reaches `latest_start` while admitting those that fit.
     #[tokio::test(start_paused = true)]
     async fn copies_that_would_wait_too_long_fail_without_queueing() {
         let admission = &DownloadAdmission::new(DownloadLimits {
@@ -1159,7 +2236,7 @@ mod tests {
             async {
                 sleep(Duration::from_millis(250)).await;
                 let arrived = Instant::now();
-                // Behind one waiting copy, the slot frees at 400 ms.
+                // Behind one waiting copy and one active permit halfway done, slot frees in 150 ms.
                 let refused = admission
                     .acquire(
                         Priority::Normal,
@@ -1178,23 +2255,8 @@ mod tests {
         for held in [first, second, third, fourth, fifth] {
             held.unwrap();
         }
-
-        // Once the queue empties, its departures no longer predict waits.
-        let start = Instant::now();
-        let late = start + Duration::from_secs(1);
-        let (first, second, third) = tokio::join!(
-            hold(10, late),
-            hold(10, late),
-            hold(10, start + Duration::from_millis(50)),
-        );
-        for held in [first, second, third] {
-            held.unwrap();
-        }
     }
 
-    /// Copies joining a queue that is absorbing a burst wait as long as their deadline
-    /// allows; once the queue has stood for the burst window, a copy joining it waits only
-    /// as long as it is expected to take.
     #[tokio::test(start_paused = true)]
     async fn only_a_standing_queue_limits_waits_to_the_expected_latency() {
         let admission = &DownloadAdmission::new(DownloadLimits {
@@ -1205,16 +2267,24 @@ mod tests {
         let held = admission.try_acquire(Priority::Normal, 4).unwrap();
         let late = Instant::now() + Duration::from_secs(1);
         let expected = Some(Duration::from_millis(10));
-        let burst = |joins_after| async move {
-            sleep(joins_after).await;
-            admission
-                .acquire(Priority::Normal, 4, late, expected)
-                .await
-                .map(drop)
-        };
+        // `first` acquires when `held` drops at 50 ms (keeping the queue continuously non-empty
+        // since t=0 so it is standing by t=100 ms while `second`'s head_wait is only 50 ms).
         let (first, second, (standing, waited), ()) = tokio::join!(
-            burst(Duration::ZERO),
-            burst(BURST_WINDOW / 2),
+            async {
+                let p = admission
+                    .acquire(Priority::Normal, 4, late, expected)
+                    .await?;
+                sleep(Duration::from_millis(250)).await;
+                drop(p);
+                Ok::<_, DownloadError>(())
+            },
+            async {
+                sleep(BURST_WINDOW / 2).await;
+                admission
+                    .acquire(Priority::Normal, 4, late, expected)
+                    .await
+                    .map(drop)
+            },
             async {
                 sleep(BURST_WINDOW).await;
                 let joined = Instant::now();
@@ -1222,7 +2292,7 @@ mod tests {
                 (result, joined.elapsed())
             },
             async {
-                sleep(Duration::from_millis(300)).await;
+                sleep(BURST_WINDOW / 2).await;
                 drop(held);
             }
         );
@@ -1332,35 +2402,28 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn high_priority_wakes_before_normal_and_ignores_normal_standing_queue() {
         let admission = &reserved_admission();
+        let timing = Some(PermitTiming {
+            expected_hold: Duration::from_millis(600),
+            overdue_after: Duration::from_secs(2),
+        });
         let (n1, n2, h1) = (
-            admission.try_acquire(Priority::Normal, 50).unwrap(),
-            admission.try_acquire(Priority::Normal, 25).unwrap(),
-            admission.try_acquire(Priority::High, 25).unwrap(),
+            admission
+                .try_acquire_with_timing(Priority::Normal, 50, timing)
+                .unwrap(),
+            admission
+                .try_acquire_with_timing(Priority::Normal, 25, timing)
+                .unwrap(),
+            admission
+                .try_acquire_with_timing(Priority::High, 25, timing)
+                .unwrap(),
         );
         let late = Instant::now() + Duration::from_secs(5);
         let mut normal_waiter = Box::pin(admission.acquire(Priority::Normal, 25, late, UNHURRIED));
         assert!(futures::poll!(normal_waiter.as_mut()).is_pending());
+        sleep(BURST_WINDOW + Duration::from_millis(20)).await;
 
-        // Standing Normal queue + 200 ms departure EWMA -> predicted_wait >= 400 ms.
-        let (r1, r2) = tokio::join!(
-            admission.acquire(
-                Priority::Normal,
-                25,
-                Instant::now() + Duration::from_millis(100),
-                UNHURRIED
-            ),
-            admission.acquire(
-                Priority::Normal,
-                25,
-                Instant::now() + Duration::from_millis(300),
-                UNHURRIED
-            ),
-        );
-        assert!(matches!(r1, Err(DownloadError::AdmissionTimeout)));
-        assert!(matches!(r2, Err(DownloadError::AdmissionTimeout)));
-
-        // High queues past MIN_WAIT without being shed by Normal's predicted_wait or standing
-        // queue.
+        // High queues past MIN_WAIT without being shed by Normal's standing queue or Normal-only
+        // backlog wait.
         let mut high_waiter = Box::pin(admission.acquire(
             Priority::High,
             25,
@@ -1371,7 +2434,7 @@ mod tests {
         sleep(MIN_WAIT + Duration::from_millis(50)).await;
         assert!(futures::poll!(high_waiter.as_mut()).is_pending());
 
-        // Freeing only 25 B fits either waiter; High must beat the earlier-arrived Normal waiter.
+        // Freeing 25 B fits either waiter; High must beat the earlier-arrived Normal waiter.
         drop(n2);
         let h_woken = high_waiter.await.expect("high wakes first");
         assert!(futures::poll!(normal_waiter.as_mut()).is_pending());
@@ -1401,7 +2464,6 @@ mod tests {
         assert!(futures::poll!(w1.as_mut()).is_pending());
         assert!(futures::poll!(w2.as_mut()).is_pending());
 
-        // `drop(held)` hands the slot directly to `w1`; dropping `w1` transfers it to `w2`.
         drop(held);
         assert!(admission.try_acquire(Priority::Normal, 4).is_none());
         drop(w1);
@@ -1420,12 +2482,10 @@ mod tests {
         let mut large = Box::pin(admission.acquire(Priority::Normal, 50, late, UNHURRIED));
         assert!(futures::poll!(large.as_mut()).is_pending());
 
-        // 35 B are free under Normal's 75 B cap, but small arrivals must queue behind `large`.
         assert!(admission.try_acquire(Priority::Normal, 10).is_none());
         let mut small = Box::pin(admission.acquire(Priority::Normal, 10, late, UNHURRIED));
         assert!(futures::poll!(small.as_mut()).is_pending());
 
-        // Cancelling the blocked head waiter immediately grants `small`.
         drop(large);
         let p_small = small.await.expect("small wakes after head waiter cancels");
         assert_eq!(admission.reserved_bytes(Priority::Normal), 50);
@@ -1506,7 +2566,6 @@ mod tests {
         let r0 = ReplicaName::new("r0").unwrap();
         let r1 = ReplicaName::new("r1").unwrap();
 
-        // 81 + 20 = 101 > 100 -> AdmissionExhausted immediately.
         assert!(matches!(
             admission.check_fits(81),
             Err(DownloadError::AdmissionExhausted {
@@ -1516,14 +2575,11 @@ mod tests {
         ));
         assert!(admission.try_acquire(&r0, 81).is_none());
 
-        // r0 reserves 40 + 20 = 60 bytes (40 remaining); r1 remains completely independent.
         let p0 = admission.try_acquire(&r0, 40).unwrap();
         assert!(admission.headroom(&r1, 40).has_headroom);
         assert!(admission.headroom(&r0, 20).has_headroom);
         assert!(!admission.headroom(&r0, 21).has_headroom);
 
-        // Large waiter (50 + 20 = 70) blocks and prevents smaller arrivals (10 + 20 = 30) from
-        // cutting in line; cancelling the large waiter immediately wakes the small waiter.
         let late = Instant::now() + Duration::from_secs(2);
         let mut large = Box::pin(admission.acquire(&r0, 50, late));
         assert!(futures::poll!(large.as_mut()).is_pending());
@@ -1537,8 +2593,6 @@ mod tests {
         let p_small = small.await.expect("small wakes after head waiter drops");
         drop((p0, p_small));
 
-        // Sustained bursts beyond BURST_WINDOW (100 ms) still queue up to `latest_start` rather
-        // than truncating at MIN_WAIT.
         let hold_a = admission.try_acquire(&r0, 10).unwrap();
         let hold_b = admission.try_acquire(&r0, 10).unwrap();
         let mut waiter =
@@ -1571,8 +2625,6 @@ mod tests {
         assert!(futures::poll!(w1.as_mut()).is_pending());
         assert!(futures::poll!(w2.as_mut()).is_pending());
 
-        // Dropping `held` hands capacity to `w1`; dropping `w1` before polling transfers it to
-        // `w2`.
         drop(held);
         assert!(admission.try_acquire(&r0, 8).is_none());
         drop(w1);
@@ -1582,73 +2634,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn observed_predicted_wait_stays_nonzero_on_jitter_and_grows_on_stall() {
-        let admission = ReplicaAdmission::new(
-            ReplicaLimits {
-                max_inflight_requests: Some(1),
-                max_inflight_bytes: None,
-                per_request_overhead_bytes: 0,
-            },
-            None,
-        );
-        let r0 = ReplicaName::new("r0").unwrap();
-        let late = Instant::now() + Duration::from_secs(10);
-
-        let p0 = admission.try_acquire(&r0, 1).unwrap();
-        let mut w1 = Box::pin(admission.acquire(&r0, 1, late));
-        let mut w2 = Box::pin(admission.acquire(&r0, 1, late));
-        let mut w3 = Box::pin(admission.acquire(&r0, 1, late));
-        let mut w4 = Box::pin(admission.acquire(&r0, 1, late));
-        for waiter in [&mut w1, &mut w2, &mut w3, &mut w4] {
-            assert!(futures::poll!(waiter.as_mut()).is_pending());
-        }
-
-        // First departure sets `last_departure`; second departure 10 ms later sets `interval =
-        // 10ms` with `waiting == 2` (`w3` and `w4` still queued).
-        drop(p0);
-        let p1 = w1.await.unwrap();
-        sleep(Duration::from_millis(10)).await;
-        drop(p1);
-        let p2 = w2.await.unwrap();
-
-        let headroom = admission.headroom(&r0, 1);
-        assert!(!headroom.has_headroom);
-        assert_eq!(headroom.waiting, 2);
-        assert_eq!(headroom.predicted_wait, Some(Duration::from_millis(30)));
-
-        sleep(Duration::from_millis(5)).await;
-        assert_eq!(
-            admission.headroom(&r0, 1).predicted_wait,
-            Some(Duration::from_millis(25))
-        );
-
-        sleep(Duration::from_millis(5)).await;
-        assert_eq!(
-            admission.headroom(&r0, 1).predicted_wait,
-            Some(Duration::from_millis(20))
-        );
-
-        // Minor jitter past one interval keeps the wait at `interval * waiting` (20 ms).
-        sleep(Duration::from_millis(5)).await;
-        assert_eq!(
-            admission.headroom(&r0, 1).predicted_wait,
-            Some(Duration::from_millis(20))
-        );
-
-        // Stalling past `interval * waiting` monotonically tracks stall duration instead of 0.
-        sleep(Duration::from_millis(35)).await;
-        assert_eq!(
-            admission.headroom(&r0, 1).predicted_wait,
-            Some(Duration::from_millis(50))
-        );
-
-        drop((p2, w3, w4));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn paired_global_and_replica_queues_do_not_livelock_and_preserve_fifo() {
-        use super::{acquire_copy, try_acquire_copy};
-
         let global = DownloadAdmission::new(DownloadLimits {
             max_inflight_requests: 2,
             max_inflight_bytes: 1024,
@@ -1667,8 +2653,7 @@ mod tests {
         let late = Instant::now() + Duration::from_secs(5);
         let allowance = Duration::from_millis(100);
 
-        // Hold one slot on R (1/2 global, 1/1 R), then queue A & B behind R while global is free.
-        let hold_r = try_acquire_copy(&global, Priority::Normal, Some(&ra), &rep_r, 64)
+        let hold_r = try_acquire_copy(&global, Priority::Normal, Some(&ra), &rep_r, 64, None)
             .into_permit()
             .unwrap();
         let mut w_a = Box::pin(acquire_copy(
@@ -1680,6 +2665,7 @@ mod tests {
             late,
             allowance,
             false,
+            None,
         ));
         let mut w_b = Box::pin(acquire_copy(
             &global,
@@ -1690,12 +2676,12 @@ mod tests {
             late,
             allowance,
             false,
+            None,
         ));
         assert!(futures::poll!(w_a.as_mut()).is_pending());
         assert!(futures::poll!(w_b.as_mut()).is_pending());
 
-        // Fill the second global slot on S, then queue C & D behind global for R.
-        let hold_s = try_acquire_copy(&global, Priority::Normal, Some(&ra), &rep_s, 64)
+        let hold_s = try_acquire_copy(&global, Priority::Normal, Some(&ra), &rep_s, 64, None)
             .into_permit()
             .unwrap();
         let mut w_c = Box::pin(acquire_copy(
@@ -1707,6 +2693,7 @@ mod tests {
             late,
             allowance,
             false,
+            None,
         ));
         let mut w_d = Box::pin(acquire_copy(
             &global,
@@ -1717,12 +2704,11 @@ mod tests {
             late,
             allowance,
             false,
+            None,
         ));
         assert!(futures::poll!(w_c.as_mut()).is_pending());
         assert!(futures::poll!(w_d.as_mut()).is_pending());
 
-        // Releasing hold_r atomically hands (global, R) to A, then B, then C, then D in strict
-        // FIFO order with zero livelock or timeouts.
         drop(hold_r);
         let pa = w_a.await.expect("A acquires paired permits immediately");
         assert!(futures::poll!(w_b.as_mut()).is_pending());
@@ -1733,5 +2719,851 @@ mod tests {
         drop(pc);
         let pd = w_d.await.expect("D acquires paired permits after C");
         drop((pd, hold_s));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clustered_cancellations_and_timeouts_do_not_collapse_wait_prediction() {
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 4,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(4),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(&global)),
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let timing = Some(PermitTiming {
+            expected_hold: Duration::from_millis(200),
+            overdue_after: Duration::from_millis(500),
+        });
+        let active: Vec<_> = (0..4)
+            .map(|_| {
+                try_acquire_copy(&global, Priority::Normal, Some(&ra), &r0, 16, timing)
+                    .into_permit()
+                    .unwrap()
+            })
+            .collect();
+
+        let late = Instant::now() + Duration::from_secs(5);
+        let mut waiters: Vec<_> = (0..10)
+            .map(|_| Box::pin(ra.acquire_with_timing(&r0, 16, late, timing, WaitPolicy::Spill)))
+            .collect();
+        for w in &mut waiters {
+            assert!(futures::poll!(w.as_mut()).is_pending());
+        }
+        sleep(Duration::from_millis(60)).await;
+        let head_before = ra.headroom(&r0, 16).head_wait;
+        assert_eq!(head_before, Duration::from_millis(60));
+
+        // Cancel 8 non-head waiters in rapid succession (Bug #286 trigger).
+        for w in waiters.drain(2..) {
+            drop(w);
+        }
+        // Remaining 2 waiters + 1 arrival across 4 active 200 ms permits -> 3 / 20/s = 150 ms.
+        let headroom = ra.headroom(&r0, 16);
+        assert_eq!(headroom.waiting, 2);
+        assert_eq!(headroom.head_wait, head_before);
+        assert_eq!(headroom.predicted_wait, Some(Duration::from_millis(150)));
+
+        // An arrival with 100 ms patience sheds immediately at 0 ms instead of queueing.
+        let start = Instant::now();
+        let err = ra
+            .acquire_with_timing(
+                &r0,
+                16,
+                start + Duration::from_millis(100),
+                timing,
+                WaitPolicy::HardShed,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::AdmissionTimeout));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        drop(waiters);
+        drop(active);
+        ra.budget(&r0).state.lock().assert_invariants(ra.caps);
+        global.state.lock().assert_invariants(global.caps);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spill_vs_hard_shed_policy_asymmetry_on_total_stall_and_blip_recovery() {
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 8,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(4),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(&global)),
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let timing = Some(PermitTiming {
+            expected_hold: Duration::from_millis(50),
+            overdue_after: Duration::from_millis(100),
+        });
+        let stalled: Vec<_> = (0..4)
+            .map(|_| {
+                try_acquire_copy(&global, Priority::Normal, Some(&ra), &r0, 16, timing)
+                    .into_permit()
+                    .unwrap()
+            })
+            .collect();
+
+        let acquire = |allowance_ms: u64, has_escape_peers: bool| {
+            acquire_copy(
+                &global,
+                Priority::Normal,
+                Some(&ra),
+                &r0,
+                16,
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_millis(allowance_ms),
+                has_escape_peers,
+                timing,
+            )
+        };
+
+        // Advance past overdue_after: all 4 permits are overdue -> live_healthy_rate == 0.
+        sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            ra.headroom(&r0, 16).predicted_wait,
+            Some(Duration::from_millis(120))
+        );
+
+        // With escape peers (WaitPolicy::Spill), 100 ms escape patience rejects at 0 ms.
+        let start = Instant::now();
+        let err = acquire(50, true).await.unwrap_err();
+        assert!(matches!(
+            err,
+            super::AcquireError::ReplicaTimeout { queued: false }
+        ));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // Final replica (WaitPolicy::HardShed) uses blip-first head_wait floored by nominal wait
+        // (50/4 = 12.5 ms), so a recoverable blip queues instead of returning false 503.
+        let mut final_w1 = Box::pin(acquire(50, false));
+        assert!(futures::poll!(final_w1.as_mut()).is_pending());
+
+        // Once head_wait reaches FINAL_REPLICA_WAIT_CAP (1 s), sustained outage sheds new
+        // arrivals immediately at 0 ms.
+        let mut long_final = Box::pin(acquire(2_000, false));
+        assert!(futures::poll!(long_final.as_mut()).is_pending());
+        sleep(Duration::from_secs(1)).await;
+        assert!(matches!(
+            final_w1.await,
+            Err(super::AcquireError::ReplicaTimeout { queued: true })
+        ));
+        let shed_start = Instant::now();
+        let shed_err = acquire(50, false).await.unwrap_err();
+        assert!(matches!(
+            shed_err,
+            super::AcquireError::ReplicaTimeout { queued: false }
+        ));
+        assert_eq!(shed_start.elapsed(), Duration::ZERO);
+
+        // Complete the stalled permits: live healthy rate snaps straight back to 100% with
+        // zero post-blip poisoning.
+        drop(long_final);
+        drop(stalled);
+        let fresh: Vec<_> = (0..4)
+            .map(|_| {
+                try_acquire_copy(&global, Priority::Normal, Some(&ra), &r0, 16, timing)
+                    .into_permit()
+                    .unwrap()
+            })
+            .collect();
+        // 4 fresh healthy permits at 50 ms -> predicted wait for 1 arrival = 50/4 = 12.5 ms.
+        let recovered = ra.headroom(&r0, 16).predicted_wait.unwrap();
+        assert!(
+            recovered.abs_diff(Duration::from_micros(12_500)) <= Duration::from_micros(10),
+            "post-blip recovery should snap back immediately, got {recovered:?}"
+        );
+        drop(fresh);
+        ra.budget(&r0).state.lock().assert_invariants(ra.caps);
+        global.state.lock().assert_invariants(global.caps);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_stuck_slots_and_uniform_slowdown_reflect_live_capacity() {
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(8),
+                ..ReplicaLimits::default()
+            },
+            None,
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let timing = Some(PermitTiming {
+            expected_hold: Duration::from_millis(40),
+            overdue_after: Duration::from_millis(80),
+        });
+
+        // 6 slots stall at t=0; 2 healthy slots start at t=90 ms.
+        let stuck: Vec<_> = (0..6)
+            .map(|_| ra.try_acquire_with_timing(&r0, 4, timing).unwrap())
+            .collect();
+        sleep(Duration::from_millis(90)).await;
+        let healthy: Vec<_> = (0..2)
+            .map(|_| ra.try_acquire_with_timing(&r0, 4, timing).unwrap())
+            .collect();
+        sleep(Duration::from_millis(10)).await;
+
+        let late = Instant::now() + Duration::from_secs(5);
+        let mut waiters: Vec<_> = (0..4)
+            .map(|_| Box::pin(ra.acquire_with_timing(&r0, 4, late, timing, WaitPolicy::Spill)))
+            .collect();
+        for w in &mut waiters {
+            assert!(futures::poll!(w.as_mut()).is_pending());
+        }
+        // 5 needed across 2 healthy 40 ms slots -> 100 ms (4x slower than all 8 healthy).
+        assert_eq!(
+            ra.headroom(&r0, 4).predicted_wait,
+            Some(Duration::from_millis(100))
+        );
+
+        // Uniform-slowdown regime: 6 overdue + 2 fresh healthy permits while head waiter has waited
+        // 150 ms (> 40 ms rate_wait for remaining 2 waiters -> head_wait floors prediction to
+        // 150 ms). Once overdue permits recover, the floor clears immediately.
+        let mut remaining = waiters.split_off(2);
+        sleep(Duration::from_millis(150)).await;
+        drop(healthy);
+        // Dropping the 2 healthy permits admits the first 2 waiters as fresh healthy permits;
+        // remaining[0] is now at the front with head_wait = 150 ms while 6 permits stay overdue.
+        let fresh_p0 = waiters.remove(0).await.unwrap();
+        let fresh_p1 = waiters.remove(0).await.unwrap();
+        assert_eq!(
+            ra.headroom(&r0, 4).predicted_wait,
+            Some(Duration::from_millis(150))
+        );
+        // Once all 6 overdue permits finish and refill with healthy ones, overdue_count == 0 and
+        // prediction snaps to pure healthy rate: 3 / (8 / 40 ms) = 15 ms.
+        drop(stuck);
+        let p2 = remaining.remove(0).await.unwrap();
+        let p3 = remaining.remove(0).await.unwrap();
+        let refilled: Vec<_> = (0..4)
+            .map(|_| ra.try_acquire_with_timing(&r0, 4, timing).unwrap())
+            .collect();
+        let mut fresh_waiter = Box::pin(ra.acquire_with_timing(
+            &r0,
+            4,
+            Instant::now() + Duration::from_secs(5),
+            timing,
+            WaitPolicy::Spill,
+        ));
+        assert!(futures::poll!(fresh_waiter.as_mut()).is_pending());
+        assert_eq!(
+            ra.headroom(&r0, 4).predicted_wait,
+            Some(Duration::from_millis(10))
+        );
+        drop((fresh_waiter, fresh_p0, fresh_p1, p2, p3, refilled));
+        ra.budget(&r0).state.lock().assert_invariants(ra.caps);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn normal_cap_isolation_and_unconsumed_swap_preserve_estimates() {
+        let admission = reserved_admission();
+        let slow = Some(PermitTiming {
+            expected_hold: Duration::from_millis(400),
+            overdue_after: Duration::from_secs(2),
+        });
+        let fast = Some(PermitTiming {
+            expected_hold: Duration::from_millis(10),
+            overdue_after: Duration::from_millis(50),
+        });
+        // Normal fills its 75 B reserve with slow 400 ms permits; High holds fast 10 ms permit.
+        let n1 = admission
+            .try_acquire_with_timing(Priority::Normal, 50, slow)
+            .unwrap();
+        let n2 = admission
+            .try_acquire_with_timing(Priority::Normal, 25, slow)
+            .unwrap();
+        let h1 = admission
+            .try_acquire_with_timing(Priority::High, 25, fast)
+            .unwrap();
+
+        // Normal needs 25 B from Normal-only rate (75 B / 0.4 s = 187.5 B/s -> 133.3 ms), NOT
+        // diluted by High's 2500 B/s fast permit.
+        let normal_wait = admission
+            .headroom(Priority::Normal, 25)
+            .predicted_wait
+            .unwrap();
+        assert!(
+            normal_wait >= Duration::from_millis(130),
+            "normal must use normal-only healthy rate when capped, got {normal_wait:?}"
+        );
+        // High sees combined rate (2687.5 B/s -> ~9.3 ms).
+        let high_wait = admission
+            .headroom(Priority::High, 25)
+            .predicted_wait
+            .unwrap();
+        assert!(
+            high_wait < Duration::from_millis(20),
+            "high uses combined healthy rate, got {high_wait:?}"
+        );
+
+        drop((n1, n2, h1));
+        admission.state.lock().assert_invariants(admission.caps);
+
+        // swap_replica releases the old replica permit as Unconsumed so baseline_hold stays clean.
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(1),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(&admission)),
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let r1 = ReplicaName::new("r1").unwrap();
+        let mut copy = try_acquire_copy(&admission, Priority::Normal, Some(&ra), &r0, 10, None)
+            .into_permit()
+            .unwrap();
+        sleep(Duration::from_millis(500)).await;
+        let new_r1 = ra.try_acquire(&r1, 10).unwrap();
+        copy.swap_replica(Some(new_r1));
+        // Old r0 permit was released Unconsumed, so r0 still has no learned baseline_hold.
+        let r0_hold = ra.try_acquire(&r0, 10).unwrap();
+        assert_eq!(ra.headroom(&r0, 10).predicted_wait, None);
+        drop((r0_hold, copy));
+
+        // Strict FIFO mixed-size byte saturation increases smoothly as ahead_bytes crosses the
+        // budget cap (no discontinuous fragmentation cliff).
+        let mixed = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: 100,
+            max_inflight_requests: 10,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let hold_timing = Some(PermitTiming {
+            expected_hold: Duration::from_millis(100),
+            overdue_after: Duration::from_secs(1),
+        });
+        let held = mixed
+            .try_acquire_with_timing(Priority::Normal, 60, hold_timing)
+            .unwrap();
+        let late = Instant::now() + Duration::from_secs(5);
+        let mut w1 = Box::pin(mixed.acquire(Priority::Normal, 50, late, UNHURRIED));
+        assert!(futures::poll!(w1.as_mut()).is_pending());
+        // ahead=50, req=45, free=40 -> needed=55 B at 600 B/s = 91.7 ms
+        let below_cap = mixed.headroom(Priority::Normal, 45).predicted_wait.unwrap();
+        let mut w2 = Box::pin(mixed.acquire(Priority::Normal, 60, late, UNHURRIED));
+        assert!(futures::poll!(w2.as_mut()).is_pending());
+        // ahead=110 (> 100 cap), req=10, free=40 -> needed=80 B at 600 B/s = 133.3 ms (smooth!)
+        let above_cap = mixed.headroom(Priority::Normal, 10).predicted_wait.unwrap();
+        assert!(
+            above_cap > below_cap && above_cap < Duration::from_millis(150),
+            "expected smooth linear growth across cap, got below={below_cap:?} above={above_cap:?}"
+        );
+        drop((w1, w2, held));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_front_waiters_are_evicted_and_late_timeout_grants_are_released() {
+        let admission = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: 100,
+            max_inflight_requests: 3,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let held = admission.try_acquire(Priority::Normal, 60).unwrap();
+
+        // Queue a 50 B waiter expiring at +50 ms and a 20 B live waiter expiring at +500 ms.
+        let expired_dl = Instant::now() + Duration::from_millis(50);
+        let live_dl = Instant::now() + Duration::from_millis(500);
+        let mut front_expired =
+            Box::pin(admission.acquire(Priority::Normal, 50, expired_dl, UNHURRIED));
+        let mut behind_live = Box::pin(admission.acquire(Priority::Normal, 20, live_dl, UNHURRIED));
+        assert!(futures::poll!(front_expired.as_mut()).is_pending());
+        assert!(futures::poll!(behind_live.as_mut()).is_pending());
+
+        // Advance past front_expired's deadline WITHOUT polling front_expired.
+        sleep(Duration::from_millis(60)).await;
+
+        // headroom() evicts the expired front waiter and grants the fitting live 20 B waiter behind
+        // it, so head_wait is not pinned and remaining headroom (20 B, 1 slot) is available.
+        let hr = admission.headroom(Priority::Normal, 10);
+        assert!(hr.has_headroom);
+        assert_eq!(hr.waiting, 0);
+        assert_eq!(hr.head_wait, Duration::ZERO);
+        let live_try = admission.try_acquire(Priority::Normal, 10);
+        assert!(live_try.is_some());
+        drop(live_try);
+
+        let p_live = behind_live
+            .await
+            .expect("live waiter granted after expired front evicted");
+        assert!(matches!(
+            front_expired.await,
+            Err(DownloadError::AdmissionTimeout)
+        ));
+        drop((held, p_live));
+
+        // Late-grant recheck: permit released at exact latest_start must not be accepted.
+        let held = admission.try_acquire(Priority::Normal, 100).unwrap();
+        let exact_dl = Instant::now() + Duration::from_millis(100);
+        let mut late_waiter =
+            Box::pin(admission.acquire(Priority::Normal, 100, exact_dl, UNHURRIED));
+        let mut next_live = Box::pin(admission.acquire(
+            Priority::Normal,
+            100,
+            Instant::now() + Duration::from_secs(1),
+            UNHURRIED,
+        ));
+        assert!(futures::poll!(late_waiter.as_mut()).is_pending());
+        assert!(futures::poll!(next_live.as_mut()).is_pending());
+
+        // Advance to exact_dl - 1 ms, release held -> late_waiter receives grant in oneshot,
+        // then advance 1 ms before polling late_waiter so `Instant::now() >= exact_dl`.
+        sleep(Duration::from_millis(99)).await;
+        drop(held);
+        sleep(Duration::from_millis(1)).await;
+        assert!(matches!(
+            late_waiter.await,
+            Err(DownloadError::AdmissionTimeout)
+        ));
+        let p_next = next_live
+            .await
+            .expect("next live waiter receives released late grant");
+        drop(p_next);
+        admission.state.lock().assert_invariants(admission.caps);
+
+        // PendingWakes::drop delivers remaining outcomes under catch_unwind even if an earlier
+        // waiter's waker panics during `deliver()`.
+        {
+            struct PanickingWake;
+            impl std::task::Wake for PanickingWake {
+                fn wake(self: std::sync::Arc<Self>) {
+                    panic!("simulated waker panic");
+                }
+            }
+            let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+            let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+            let waker = std::task::Waker::from(std::sync::Arc::new(PanickingWake));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(std::pin::Pin::new(&mut rx1).poll(&mut cx).is_pending());
+            let mut wakes = super::PendingWakes::new();
+            wakes.push(tx1, 1u32);
+            wakes.push(tx2, 2u32);
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wakes.deliver();
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(rx2.try_recv().unwrap(), 2u32);
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum StatefulOp {
+        TryAcquire {
+            high: bool,
+            bytes: u64,
+            timed: Option<(u64, u64)>,
+            paired: bool,
+        },
+        Enqueue {
+            high: bool,
+            bytes: u64,
+            ttl_ms: u64,
+            timed: Option<(u64, u64)>,
+            paired: bool,
+        },
+        DropPermit(usize),
+        CancelWaiter(usize),
+        SwapReplica(usize),
+        AdvanceMs(u64),
+        Headroom {
+            high: bool,
+            bytes: u64,
+        },
+    }
+
+    enum StatefulHeld {
+        Global(#[expect(dead_code, reason = "held for RAII Drop")] super::DownloadPermit),
+        Copy(super::CopyPermit),
+    }
+
+    enum StatefulPending {
+        Global {
+            priority: Priority,
+            fut: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<super::DownloadPermit, DownloadError>>>,
+            >,
+        },
+        Paired {
+            fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<super::CopyPermit, super::AcquireError>>,
+                >,
+            >,
+        },
+    }
+
+    struct StatefulHarness {
+        global: std::sync::Arc<DownloadAdmission>,
+        ra: std::sync::Arc<ReplicaAdmission>,
+        r0: ReplicaName,
+        r1: ReplicaName,
+        held: Vec<StatefulHeld>,
+        pending: Vec<StatefulPending>,
+    }
+
+    impl StatefulHarness {
+        fn new() -> Self {
+            let global = DownloadAdmission::new(DownloadLimits {
+                max_inflight_bytes: 100,
+                max_inflight_requests: 6,
+                high_priority_reserve_percent: 25,
+                ..DownloadLimits::default()
+            });
+            let ra = ReplicaAdmission::new(
+                ReplicaLimits {
+                    max_inflight_requests: Some(4),
+                    max_inflight_bytes: Some(80),
+                    per_request_overhead_bytes: 5,
+                },
+                Some(std::sync::Arc::clone(&global)),
+            );
+            Self {
+                global,
+                ra,
+                r0: ReplicaName::new("r0").unwrap(),
+                r1: ReplicaName::new("r1").unwrap(),
+                held: Vec::new(),
+                pending: Vec::new(),
+            }
+        }
+
+        fn make_timing(timed: Option<(u64, u64)>) -> Option<PermitTiming> {
+            timed.map(|(h, mult)| PermitTiming {
+                expected_hold: Duration::from_millis(h),
+                overdue_after: Duration::from_millis(h * mult),
+            })
+        }
+
+        fn check_all(&self) {
+            self.global.state.lock().assert_invariants(self.global.caps);
+            self.ra
+                .budget(&self.r0)
+                .state
+                .lock()
+                .assert_invariants(self.ra.caps);
+            self.ra
+                .budget(&self.r1)
+                .state
+                .lock()
+                .assert_invariants(self.ra.caps);
+        }
+
+        async fn enqueue(
+            &mut self,
+            prio: Priority,
+            bytes: u64,
+            ttl_ms: u64,
+            timing: Option<PermitTiming>,
+            paired: bool,
+        ) {
+            let dl = Instant::now() + Duration::from_millis(ttl_ms);
+            if paired {
+                let (g, ra_c, r0_c) = (
+                    std::sync::Arc::clone(&self.global),
+                    std::sync::Arc::clone(&self.ra),
+                    self.r0.clone(),
+                );
+                let mut fut = Box::pin(async move {
+                    acquire_copy(
+                        &g,
+                        prio,
+                        Some(&ra_c),
+                        &r0_c,
+                        bytes,
+                        dl,
+                        Duration::from_millis(ttl_ms),
+                        false,
+                        timing,
+                    )
+                    .await
+                });
+                match futures::poll!(fut.as_mut()) {
+                    std::task::Poll::Ready(Ok(p)) => self.held.push(StatefulHeld::Copy(p)),
+                    std::task::Poll::Ready(Err(_)) => {}
+                    std::task::Poll::Pending => self.pending.push(StatefulPending::Paired { fut }),
+                }
+            } else {
+                let g = std::sync::Arc::clone(&self.global);
+                let mut fut = Box::pin(async move {
+                    g.acquire_with_timing(prio, bytes, dl, UNHURRIED, timing, WaitPolicy::HardShed)
+                        .await
+                });
+                match futures::poll!(fut.as_mut()) {
+                    std::task::Poll::Ready(Ok(p)) => self.held.push(StatefulHeld::Global(p)),
+                    std::task::Poll::Ready(Err(_)) => {}
+                    std::task::Poll::Pending => self.pending.push(StatefulPending::Global {
+                        priority: prio,
+                        fut,
+                    }),
+                }
+            }
+        }
+
+        async fn poll_ready_pending(&mut self) {
+            let mut still = Vec::with_capacity(self.pending.len());
+            for mut p in std::mem::take(&mut self.pending) {
+                match &mut p {
+                    StatefulPending::Global { fut, .. } => match futures::poll!(fut.as_mut()) {
+                        std::task::Poll::Ready(Ok(perm)) => {
+                            self.held.push(StatefulHeld::Global(perm));
+                        }
+                        std::task::Poll::Ready(Err(_)) => {}
+                        std::task::Poll::Pending => still.push(p),
+                    },
+                    StatefulPending::Paired { fut } => match futures::poll!(fut.as_mut()) {
+                        std::task::Poll::Ready(Ok(perm)) => {
+                            self.held.push(StatefulHeld::Copy(perm));
+                        }
+                        std::task::Poll::Ready(Err(_)) => {}
+                        std::task::Poll::Pending => still.push(p),
+                    },
+                }
+            }
+            self.pending = still;
+        }
+
+        async fn cancel_waiter(&mut self, idx: usize) {
+            self.poll_ready_pending().await;
+            if self.pending.is_empty() {
+                return;
+            }
+            let idx = idx % self.pending.len();
+            let is_non_head_global = matches!(self.pending[idx], StatefulPending::Global { .. })
+                && self.pending[..idx].iter().any(|p| {
+                    matches!(
+                        (p, &self.pending[idx]),
+                        (
+                            StatefulPending::Global { priority: a, .. },
+                            StatefulPending::Global { priority: b, .. }
+                        ) if a == b
+                    )
+                });
+            let prio_before = match &self.pending[idx] {
+                StatefulPending::Global { priority, .. } => Some(*priority),
+                StatefulPending::Paired { .. } => None,
+            };
+            let head_before = prio_before.map(|p| self.global.headroom(p, 1).head_wait);
+            let rates_before = self.global.state.lock().healthy_rates_snapshot();
+            drop(self.pending.remove(idx));
+            if is_non_head_global && let (Some(p), Some(before)) = (prio_before, head_before) {
+                let after = self.global.headroom(p, 1).head_wait;
+                assert!(
+                    after >= before,
+                    "non-head cancel decreased head_wait: {before:?} -> {after:?}"
+                );
+                assert_eq!(
+                    self.global.state.lock().healthy_rates_snapshot(),
+                    rates_before,
+                    "non-head cancel perturbed healthy rates"
+                );
+            }
+        }
+
+        async fn advance_ms(&mut self, ms: u64) {
+            sleep(Duration::from_millis(ms)).await;
+            self.poll_ready_pending().await;
+        }
+
+        async fn apply(&mut self, op: StatefulOp) {
+            match op {
+                StatefulOp::TryAcquire {
+                    high,
+                    bytes,
+                    timed,
+                    paired,
+                } => {
+                    let prio = if high {
+                        Priority::High
+                    } else {
+                        Priority::Normal
+                    };
+                    let timing = Self::make_timing(timed);
+                    if paired {
+                        if let Some(p) = try_acquire_copy(
+                            &self.global,
+                            prio,
+                            Some(&self.ra),
+                            &self.r0,
+                            bytes,
+                            timing,
+                        )
+                        .into_permit()
+                        {
+                            self.held.push(StatefulHeld::Copy(p));
+                        }
+                    } else if let Some(p) = self.global.try_acquire_with_timing(prio, bytes, timing)
+                    {
+                        self.held.push(StatefulHeld::Global(p));
+                    }
+                }
+                StatefulOp::Enqueue {
+                    high,
+                    bytes,
+                    ttl_ms,
+                    timed,
+                    paired,
+                } => {
+                    let prio = if high {
+                        Priority::High
+                    } else {
+                        Priority::Normal
+                    };
+                    self.enqueue(prio, bytes, ttl_ms, Self::make_timing(timed), paired)
+                        .await;
+                }
+                StatefulOp::DropPermit(idx) if !self.held.is_empty() => {
+                    let idx = idx % self.held.len();
+                    self.held.swap_remove(idx);
+                }
+                StatefulOp::CancelWaiter(idx) => self.cancel_waiter(idx).await,
+                StatefulOp::SwapReplica(idx) if !self.held.is_empty() => {
+                    let idx = idx % self.held.len();
+                    if let StatefulHeld::Copy(copy) = &mut self.held[idx]
+                        && let Some(new_r) = self.ra.try_acquire(&self.r1, 10)
+                    {
+                        copy.swap_replica(Some(new_r));
+                    }
+                }
+                StatefulOp::AdvanceMs(ms) => self.advance_ms(ms).await,
+                StatefulOp::Headroom { high, bytes } => {
+                    let prio = if high {
+                        Priority::High
+                    } else {
+                        Priority::Normal
+                    };
+                    let _ = self.global.headroom(prio, bytes);
+                    let _ = self.ra.headroom(&self.r0, bytes);
+                }
+                StatefulOp::DropPermit(_) | StatefulOp::SwapReplica(_) => {}
+            }
+        }
+
+        async fn drain_and_verify_idle(mut self) {
+            let drain_now = Instant::now();
+            self.held.clear();
+            // Poll without advancing virtual time: once all held permits drop, every fitting live
+            // waiter (and any expired waiter behind it) must resolve immediately with zero
+            // stranding.
+            loop {
+                let mut progressed = false;
+                let mut still = Vec::new();
+                for mut p in std::mem::take(&mut self.pending) {
+                    let ready = match &mut p {
+                        StatefulPending::Global { fut, .. } => match futures::poll!(fut.as_mut()) {
+                            std::task::Poll::Ready(res) => {
+                                drop(res);
+                                true
+                            }
+                            std::task::Poll::Pending => false,
+                        },
+                        StatefulPending::Paired { fut } => match futures::poll!(fut.as_mut()) {
+                            std::task::Poll::Ready(res) => {
+                                drop(res);
+                                true
+                            }
+                            std::task::Poll::Pending => false,
+                        },
+                    };
+                    if ready {
+                        progressed = true;
+                    } else {
+                        still.push(p);
+                    }
+                }
+                self.pending = still;
+                if !progressed {
+                    break;
+                }
+            }
+            assert!(
+                self.pending.is_empty(),
+                "stranded {} waiter(s) after draining all permits",
+                self.pending.len()
+            );
+            assert_eq!(Instant::now(), drain_now);
+            self.check_all();
+            assert_eq!(self.global.state.lock().total_reserved_requests(), 0);
+            assert_eq!(self.global.state.lock().total_reserved_bytes(), 0);
+            assert!(!self.global.state.lock().has_waiters());
+            assert_eq!(
+                self.ra
+                    .budget(&self.r0)
+                    .state
+                    .lock()
+                    .total_reserved_requests(),
+                0
+            );
+            assert!(!self.ra.budget(&self.r0).state.lock().has_waiters());
+            assert_eq!(
+                self.ra
+                    .budget(&self.r1)
+                    .state
+                    .lock()
+                    .total_reserved_requests(),
+                0
+            );
+            assert!(!self.ra.budget(&self.r1).state.lock().has_waiters());
+        }
+    }
+
+    async fn run_stateful_case(ops: Vec<StatefulOp>) {
+        let mut harness = StatefulHarness::new();
+        for op in ops {
+            harness.apply(op).await;
+            harness.check_all();
+        }
+        harness.drain_and_verify_idle().await;
+    }
+
+    #[test]
+    fn budget_state_stateful_proptest_invariants() {
+        use proptest::{
+            collection, prop_oneof,
+            strategy::Strategy,
+            test_runner::{Config as ProptestConfig, TestRunner},
+        };
+
+        let timed_strat = proptest::option::of((5u64..=200, 1u64..=4));
+        let op_strat = prop_oneof![
+            4 => (proptest::bool::ANY, 1u64..=40, timed_strat.clone(), proptest::bool::ANY)
+                .prop_map(|(high, bytes, timed, paired)| StatefulOp::TryAcquire { high, bytes, timed, paired }),
+            4 => (proptest::bool::ANY, 1u64..=40, 10u64..=300, timed_strat, proptest::bool::ANY)
+                .prop_map(|(high, bytes, ttl_ms, timed, paired)| StatefulOp::Enqueue { high, bytes, ttl_ms, timed, paired }),
+            3 => (0usize..16).prop_map(StatefulOp::DropPermit),
+            3 => (0usize..16).prop_map(StatefulOp::CancelWaiter),
+            1 => (0usize..16).prop_map(StatefulOp::SwapReplica),
+            3 => (1u64..=80).prop_map(StatefulOp::AdvanceMs),
+            2 => (proptest::bool::ANY, 1u64..=40).prop_map(|(high, bytes)| StatefulOp::Headroom { high, bytes }),
+        ];
+
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 96,
+            ..ProptestConfig::default()
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        runner
+            .run(&collection::vec(op_strat, 1..=50), |ops| {
+                rt.block_on(run_stateful_case(ops));
+                Ok(())
+            })
+            .unwrap();
     }
 }

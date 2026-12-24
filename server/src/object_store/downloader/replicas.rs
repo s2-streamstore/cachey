@@ -24,7 +24,7 @@ use super::{
 use crate::object_store::simulation::{self, AttemptKind};
 use crate::{
     object_store::{
-        admission::{AcquireError, CopyPermit, TryAcquireCopy, try_acquire_copy},
+        admission::{AcquireError, CopyPermit, PermitTiming, TryAcquireCopy, try_acquire_copy},
         budget::{HedgePermit, RetryPermit},
         stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
     },
@@ -591,9 +591,12 @@ impl Followups<'_> {
                         return Some((index, retrying, None));
                     }
                     Some(replica_admission) => {
-                        if let Some(new_replica) = replica_admission
-                            .try_acquire(&self.request.download.replicas[index], self.request.bytes)
-                        {
+                        let timing = routing.model(index).permit_timing(self.request.bytes);
+                        if let Some(new_replica) = replica_admission.try_acquire_with_timing(
+                            &self.request.download.replicas[index],
+                            self.request.bytes,
+                            timing,
+                        ) {
                             backup.permit.swap_replica(Some(new_replica));
                             backup.replica_idx = index;
                             return Some((index, retrying, None));
@@ -631,9 +634,12 @@ impl Followups<'_> {
             if !immediate_only {
                 return Some((index, retrying, None));
             }
-            match scheduler
-                .try_acquire_copy(&self.request.download.replicas[index], self.request.bytes)
-            {
+            let timing = routing.model(index).permit_timing(self.request.bytes);
+            match scheduler.try_acquire_copy(
+                &self.request.download.replicas[index],
+                self.request.bytes,
+                timing,
+            ) {
                 TryAcquireCopy::Acquired(permit) => return Some((index, retrying, Some(permit))),
                 TryAcquireCopy::ReplicaFull => {
                     if record_denied {
@@ -761,13 +767,19 @@ impl Followups<'_> {
 }
 
 impl DownloadScheduler {
-    fn try_acquire_copy(&self, replica: &ReplicaName, bytes: u64) -> TryAcquireCopy {
+    fn try_acquire_copy(
+        &self,
+        replica: &ReplicaName,
+        bytes: u64,
+        timing: Option<PermitTiming>,
+    ) -> TryAcquireCopy {
         try_acquire_copy(
             &self.shared.admission,
             self.priority,
             self.replica_admission.as_deref(),
             replica,
             bytes,
+            timing,
         )
     }
 
@@ -940,11 +952,13 @@ impl DownloadScheduler {
     ) -> (CopyAttempt, Option<BackupPermit>) {
         let mut index = match routing.primary_with_backup(remaining) {
             (backup_idx, Some((probe_idx, probe))) => {
+                let probe_timing = routing.model(probe_idx).permit_timing(bytes);
+                let backup_timing = routing.model(backup_idx).permit_timing(bytes);
                 let reservations = self
-                    .try_acquire_copy(&replicas[probe_idx], bytes)
+                    .try_acquire_copy(&replicas[probe_idx], bytes, probe_timing)
                     .into_permit()
                     .and_then(|probe_permit| {
-                        match self.try_acquire_copy(&replicas[backup_idx], bytes) {
+                        match self.try_acquire_copy(&replicas[backup_idx], bytes, backup_timing) {
                             TryAcquireCopy::Acquired(permit) => Some((
                                 probe_permit,
                                 Some(BackupPermit {
@@ -996,7 +1010,8 @@ impl DownloadScheduler {
             let mut candidate = Some(index);
             while let Some(current) = candidate {
                 visited.insert(current);
-                match self.try_acquire_copy(&replicas[current], bytes) {
+                let timing = routing.model(current).permit_timing(bytes);
+                match self.try_acquire_copy(&replicas[current], bytes, timing) {
                     TryAcquireCopy::Acquired(admission) => {
                         index = current;
                         permits = Some(AttemptPermits {

@@ -808,6 +808,123 @@ async fn simulation_rescue_preserves_availability_and_work_under_overload() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn simulation_admission_handles_blips_stuck_slots_and_mixed_sizes() {
+    // Repeated blips on both exact 16 MiB and unsized 15 MiB-in-16 MiB page reads recover
+    // cleanly without post-blip poisoning.
+    for body_bytes in [16 * 1024 * 1024, 15 * 1024 * 1024] {
+        let mut scenario = scenario_named("s3_standard_admission_blip_load78");
+        scenario.body_bytes = body_bytes;
+        scenario.duration_ms = 6_000;
+        let report = simulate(scenario, 7, false, true).await;
+        assert!(report.completed >= 1200, "body={body_bytes}: {report:?}");
+        assert!(
+            report.late_admission_timeouts <= 10,
+            "body={body_bytes}: too many late timeouts {}",
+            report.late_admission_timeouts
+        );
+        let post_blip_failures = report
+            .reads
+            .as_deref()
+            .unwrap()
+            .iter()
+            .filter(|read| read.arrival_us >= 4_500_000 && read.error.is_some())
+            .count();
+        assert_eq!(
+            post_blip_failures, 0,
+            "body={body_bytes}: post-blip poisoning detected"
+        );
+    }
+
+    // Per-replica partial stuck slots (75% stuck on r0) spill promptly to healthy peers.
+    let mut stuck = scenario_named("s3_standard_replica_limits_stuck_75pct");
+    stuck.duration_ms = 4_000;
+    let stuck_report = simulate(stuck, 7, false, false).await;
+    assert_eq!(stuck_report.completed, stuck_report.arrivals);
+    assert!(stuck_report.wins_by_replica[1] > 0);
+    assert!(
+        stuck_report.success_latency.p99_us <= 120_000,
+        "p99={}",
+        stuck_report.success_latency.p99_us
+    );
+
+    // Mixed-size byte-capped saturation completes steadily without excessive late timeouts.
+    let mut mixed = scenario_named("s3_standard_admission_mixed_32mib");
+    mixed.duration_ms = 5_000;
+    let mixed_report = simulate(mixed, 7, false, false).await;
+    assert!(mixed_report.completed >= 140, "{mixed_report:?}");
+    assert!(
+        mixed_report.late_admission_timeouts <= 40,
+        "late={}",
+        mixed_report.late_admission_timeouts
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priority_and_poisson() {
+    // B1: Bimodal warm/cold S3 Standard under ReplicaLimits saturation completes with zero sheds.
+    let mut bimodal = scenario_named("s3_standard_cold_objects_replica_limits");
+    bimodal.duration_ms = 3_000;
+    let bimodal_report = simulate(bimodal, 7, false, false).await;
+    assert_eq!(bimodal_report.completed, bimodal_report.arrivals);
+    assert_eq!(bimodal_report.instant_sheds, 0);
+
+    // B2: Sustained uniform slowdown (30 ms -> 250 ms -> 30 ms) sheds excess and recovers cleanly.
+    let slowdown = scenario_named("s3_standard_admission_uniform_slowdown");
+    let slowdown_report = simulate(slowdown, 7, false, false).await;
+    assert!(slowdown_report.instant_sheds >= 150, "{slowdown_report:?}");
+    assert!(
+        slowdown_report.outside_fault_window_failures <= 10,
+        "post-slowdown failures={}",
+        slowdown_report.outside_fault_window_failures
+    );
+
+    // B3: Final-replica blip across all replicas uses blip-first HardShed (0 false 503s).
+    let mut all_blip = scenario_named("s3_standard_replica_limits_all_blip");
+    all_blip.duration_ms = 5_000;
+    let all_blip_report = simulate(all_blip, 7, false, false).await;
+    assert_eq!(all_blip_report.completed, all_blip_report.arrivals);
+    assert_eq!(all_blip_report.instant_sheds, 0);
+    assert_eq!(all_blip_report.late_admission_timeouts, 0);
+
+    // B4: Partial caller-cancellation storm does not collapse wait prediction (Bug #286).
+    let mut cancel_global = scenario_named("s3_standard_admission_cancel_storm");
+    cancel_global.duration_ms = 3_000;
+    let cancel_report = simulate(cancel_global, 7, false, false).await;
+    assert_eq!(
+        cancel_report.late_admission_timeouts, 0,
+        "{cancel_report:?}"
+    );
+    assert!(cancel_report.instant_sheds > 100);
+
+    let mut cancel_replica = scenario_named("s3_standard_replica_limits_cancel_storm");
+    cancel_replica.duration_ms = 3_000;
+    let cancel_replica_report = simulate(cancel_replica, 7, false, false).await;
+    assert!(cancel_replica_report.wins_by_replica[1] > 0);
+    assert_eq!(cancel_replica_report.late_admission_timeouts, 0);
+
+    // B5: Dual-priority admission preserves 100% High completion while Normal saturates.
+    let mut dual = scenario_named("s3_standard_admission_dual_priority");
+    dual.duration_ms = 3_000;
+    let dual_report = simulate(dual, 7, false, false).await;
+    let high = &dual_report.by_priority["high"];
+    let normal = &dual_report.by_priority["normal"];
+    assert_eq!(high.completed, high.arrivals, "{dual_report:?}");
+    assert_eq!(high.instant_sheds, 0);
+    assert!(normal.instant_sheds > 0);
+
+    // B6: Non-periodic Poisson bursty arrivals under ReplicaLimits complete cleanly.
+    let mut poisson = scenario_named("s3_standard_replica_limits_poisson_bursts");
+    poisson.duration_ms = 3_000;
+    let poisson_report = simulate(poisson, 7, false, false).await;
+    assert_eq!(poisson_report.completed, poisson_report.arrivals);
+    assert!(
+        poisson_report.success_latency.p99_us <= 150_000,
+        "p99={}",
+        poisson_report.success_latency.p99_us
+    );
+}
+
 #[test]
 fn simulation_scenarios_are_valid() {
     let scenarios = model::scenarios();
