@@ -41,6 +41,7 @@ impl DownloadCaps {
 struct GrantSample {
     generation: u64,
     granted_at: Instant,
+    held: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,10 +53,11 @@ enum WaitGrant {
 
 #[derive(Debug, Clone, Copy)]
 enum GrantSource {
-    /// Active permit freed capacity: stamp grants with the current queue generation and clock.
-    ActiveRelease,
-    /// Unconsumed waiter grant returned to its queue: preserve its original timestamp while the
-    /// queue priority and generation still match.
+    /// Active permit freed capacity: stamp grants with the current queue generation, release time,
+    /// and how long the releasing permit was held.
+    ActiveRelease(Instant),
+    /// Unconsumed waiter grant returned to its queue: preserve its original sample while the queue
+    /// priority and generation still match.
     Transfer(Priority, Option<GrantSample>),
     /// Unblocking behind an abandoned waiter (no active permit freed): do not sample pace.
     Unblock,
@@ -69,10 +71,14 @@ impl GrantSource {
         clock: &mut Option<Instant>,
     ) -> Option<GrantSample> {
         match self {
-            Self::ActiveRelease => Some(GrantSample {
-                generation,
-                granted_at: *clock.get_or_insert_with(Instant::now),
-            }),
+            Self::ActiveRelease(acquired_at) => {
+                let granted_at = *clock.get_or_insert_with(Instant::now);
+                Some(GrantSample {
+                    generation,
+                    granted_at,
+                    held: granted_at.saturating_duration_since(acquired_at),
+                })
+            }
             Self::Transfer(source_priority, sample) if source_priority == priority => {
                 sample.filter(|sample| sample.generation == generation)
             }
@@ -107,6 +113,11 @@ struct Queue {
     /// release waves rather than microsecond spacings inside a wave.
     gap_sum: f64,
     gap_weight: f64,
+    /// Time-decayed hold duration of permits whose release produced consumed grants
+    /// (`held = held_sum / held_weight`), flooring stall detection before a full service cycle has
+    /// elapsed so an initial synchronized wave does not trigger false stalls.
+    held_sum: f64,
+    held_weight: f64,
 }
 
 impl Queue {
@@ -124,6 +135,13 @@ impl Queue {
         Some((interval, cadence))
     }
 
+    fn held_duration(&self) -> Duration {
+        if self.held_weight <= 0.0 {
+            return Duration::ZERO;
+        }
+        Duration::try_from_secs_f64(self.held_sum / self.held_weight).unwrap_or_default()
+    }
+
     #[cfg(test)]
     fn interval(&self) -> Option<Duration> {
         self.pace().map(|(interval, _)| interval)
@@ -131,19 +149,34 @@ impl Queue {
 
     /// Predicts wait from per-grant `interval` and wave `cadence`: at least one `cadence` when
     /// fewer than a wave of copies are queued, counting down by `elapsed` until `cadence` and
-    /// growing continuously with overdue time once `elapsed` outlasts `cadence`. For single-grant
-    /// waves (`cadence == interval`), this reduces to `interval * (waiting + 1) - elapsed` while
+    /// growing continuously with overdue time once `elapsed` outlasts the stall cadence. Before a
+    /// full permit hold duration has elapsed between grants, `stall_cadence` is floored by the
+    /// releasing permits' hold duration so a synchronized first wave does not infer a microsecond
+    /// stall cadence before the second wave arrives. For single-grant waves (`cadence == interval`
+    /// once `span >= held`), this reduces to `interval * (waiting + 1) - elapsed` while
     /// `elapsed <= interval` and `max(interval * waiting, elapsed)` during a stall.
     fn predicted_wait(&self, now: Instant) -> Option<Duration> {
-        let (_, last) = self.grant_bounds?;
+        let (first, last) = self.grant_bounds?;
         let (interval, cadence) = self.pace()?;
         let elapsed = now.saturating_duration_since(last);
         let total = interval.saturating_mul(self.waiting + 1).max(cadence);
+        let span = last.saturating_duration_since(first);
+        let held = self.held_duration();
+        let stall_cadence = if span < held {
+            cadence.max(held)
+        } else {
+            cadence
+        };
         let wait = if elapsed <= cadence {
             total.saturating_sub(elapsed).max(interval)
+        } else if elapsed <= stall_cadence {
+            total
+                .checked_sub(elapsed)
+                .filter(|remaining| !remaining.is_zero())?
+                .max(interval)
         } else {
-            let stall = elapsed.saturating_sub(cadence.saturating_sub(interval));
-            total.saturating_sub(cadence).max(stall)
+            let stall = elapsed.saturating_sub(stall_cadence.saturating_sub(interval));
+            total.saturating_sub(stall_cadence).max(stall)
         };
         Some(wait)
     }
@@ -158,12 +191,15 @@ impl Queue {
         false
     }
 
-    fn record_grant(&mut self, granted_at: Instant) {
+    fn record_grant(&mut self, granted_at: Instant, held: Duration) {
         if self.waiting == 0 {
             return;
         }
+        let held_secs = held.as_secs_f64();
         let Some((first, last)) = self.grant_bounds else {
             self.grant_bounds = Some((granted_at, granted_at));
+            self.held_sum = held_secs;
+            self.held_weight = 1.0;
             return;
         };
         if granted_at >= last {
@@ -176,6 +212,8 @@ impl Queue {
             self.decayed_grants = self.decayed_grants * decay + 1.0;
             self.gap_sum = self.gap_sum * decay + dt * weight;
             self.gap_weight = self.gap_weight * decay + weight;
+            self.held_sum = self.held_sum * decay + held_secs;
+            self.held_weight = self.held_weight * decay + 1.0;
         } else if granted_at < first {
             let dt = first.saturating_duration_since(granted_at).as_secs_f64();
             let age = last.saturating_duration_since(first).as_secs_f64();
@@ -186,9 +224,15 @@ impl Queue {
             self.decayed_grants += atten;
             self.gap_sum += dt * weight * atten;
             self.gap_weight += weight * atten;
+            let held_atten = (-(age + dt) / PACE_TAU_SECS).exp();
+            self.held_sum += held_secs * held_atten;
+            self.held_weight += held_atten;
         } else {
             let age = last.saturating_duration_since(granted_at).as_secs_f64();
-            self.decayed_grants += (-age / PACE_TAU_SECS).exp();
+            let atten = (-age / PACE_TAU_SECS).exp();
+            self.decayed_grants += atten;
+            self.held_sum += held_secs * atten;
+            self.held_weight += atten;
         }
     }
 }
@@ -229,7 +273,7 @@ impl WaiterQueue {
         if let Some(sample) = sample
             && sample.generation == self.generation
         {
-            self.queue.record_grant(sample.granted_at);
+            self.queue.record_grant(sample.granted_at, sample.held);
         }
     }
 
@@ -337,6 +381,7 @@ impl Drop for WaitGuard<'_> {
                     global,
                     g_prio,
                     g_bytes,
+                    GrantSource::Unblock,
                     self.admission,
                     self.bytes,
                     GrantSource::Transfer(Priority::High, sample),
@@ -569,9 +614,10 @@ fn release_paired(
     global: &DownloadAdmission,
     priority: Priority,
     global_bytes: u64,
+    global_source: GrantSource,
     replica: &DownloadAdmission,
     replica_bytes: u64,
-    source: GrantSource,
+    replica_source: GrantSource,
 ) {
     let mut g = global.state.lock();
     g.release(priority, global_bytes);
@@ -579,14 +625,10 @@ fn release_paired(
         let mut r = replica.state.lock();
         r.release(Priority::High, replica_bytes);
         if r.has_waiters() {
-            grant_replica_waiters(&mut g, global.caps, &mut r, replica.caps, source);
+            grant_replica_waiters(&mut g, global.caps, &mut r, replica.caps, replica_source);
         }
     }
     if g.has_waiters() {
-        let global_source = match source {
-            GrantSource::ActiveRelease => GrantSource::ActiveRelease,
-            GrantSource::Transfer(..) | GrantSource::Unblock => GrantSource::Unblock,
-        };
         g.grant_waiters(global.caps, global_source);
     }
 }
@@ -595,19 +637,24 @@ pub(super) struct DownloadPermit {
     admission: Option<Arc<DownloadAdmission>>,
     priority: Priority,
     bytes: u64,
+    acquired_at: Instant,
 }
 
 impl DownloadPermit {
-    fn into_parts(mut self) -> (Arc<DownloadAdmission>, Priority, u64) {
+    fn into_parts(mut self) -> (Arc<DownloadAdmission>, Priority, u64, Instant) {
         let admission = self.admission.take().expect("permit already consumed");
-        (admission, self.priority, self.bytes)
+        (admission, self.priority, self.bytes, self.acquired_at)
     }
 }
 
 impl Drop for DownloadPermit {
     fn drop(&mut self) {
         if let Some(admission) = self.admission.take() {
-            admission.release(self.priority, self.bytes, GrantSource::ActiveRelease);
+            admission.release(
+                self.priority,
+                self.bytes,
+                GrantSource::ActiveRelease(self.acquired_at),
+            );
         }
     }
 }
@@ -688,6 +735,7 @@ impl DownloadAdmission {
             admission: Some(Arc::clone(self)),
             priority,
             bytes,
+            acquired_at: Instant::now(),
         }
     }
 
@@ -930,16 +978,18 @@ pub(super) struct CopyPermit {
     global: Arc<DownloadAdmission>,
     priority: Priority,
     global_bytes: u64,
-    replica: Option<(Arc<DownloadAdmission>, u64)>,
+    global_acquired_at: Instant,
+    replica: Option<(Arc<DownloadAdmission>, u64, Instant)>,
 }
 
 impl CopyPermit {
     pub(super) fn from_global(permit: DownloadPermit) -> Self {
-        let (global, priority, global_bytes) = permit.into_parts();
+        let (global, priority, global_bytes, global_acquired_at) = permit.into_parts();
         Self {
             global,
             priority,
             global_bytes,
+            global_acquired_at,
             replica: None,
         }
     }
@@ -951,40 +1001,50 @@ impl CopyPermit {
         replica: Arc<DownloadAdmission>,
         replica_bytes: u64,
     ) -> Self {
+        let acquired_at = Instant::now();
         Self {
             global,
             priority,
             global_bytes,
-            replica: Some((replica, replica_bytes)),
+            global_acquired_at: acquired_at,
+            replica: Some((replica, replica_bytes, acquired_at)),
         }
     }
 
     pub(super) fn swap_replica(&mut self, new_replica: Option<DownloadPermit>) {
         let old = self.replica.take();
         self.replica = new_replica.map(|permit| {
-            let (admission, _, bytes) = permit.into_parts();
-            (admission, bytes)
+            let (admission, _, bytes, acquired_at) = permit.into_parts();
+            (admission, bytes, acquired_at)
         });
-        if let Some((old_replica, old_bytes)) = old {
-            old_replica.release(Priority::High, old_bytes, GrantSource::ActiveRelease);
+        if let Some((old_replica, old_bytes, old_acquired_at)) = old {
+            old_replica.release(
+                Priority::High,
+                old_bytes,
+                GrantSource::ActiveRelease(old_acquired_at),
+            );
         }
     }
 }
 
 impl Drop for CopyPermit {
     fn drop(&mut self) {
-        if let Some((replica, replica_bytes)) = self.replica.take() {
+        if let Some((replica, replica_bytes, replica_acquired_at)) = self.replica.take() {
             release_paired(
                 &self.global,
                 self.priority,
                 self.global_bytes,
+                GrantSource::ActiveRelease(self.global_acquired_at),
                 &replica,
                 replica_bytes,
-                GrantSource::ActiveRelease,
+                GrantSource::ActiveRelease(replica_acquired_at),
             );
         } else {
-            self.global
-                .release(self.priority, self.global_bytes, GrantSource::ActiveRelease);
+            self.global.release(
+                self.priority,
+                self.global_bytes,
+                GrantSource::ActiveRelease(self.global_acquired_at),
+            );
         }
     }
 }
@@ -1069,7 +1129,7 @@ fn step_acquire_copy(
     let mut r = replica_budget.state.lock();
     if let Some((global_permit, global_sample)) = queued_global {
         if r.try_reserve(Priority::High, charge, replica_budget.caps) {
-            let (global, priority, global_bytes) = global_permit.into_parts();
+            let (global, priority, global_bytes, _) = global_permit.into_parts();
             g.queues[priority.index()].record_grant(global_sample);
             return Ok(AcquireStep::Acquired(CopyPermit::paired(
                 global,
@@ -1088,7 +1148,7 @@ fn step_acquire_copy(
             None,
             Some((priority, body_bytes)),
         );
-        let (_, g_prio, g_bytes) = global_permit.into_parts();
+        let (_, g_prio, g_bytes, _) = global_permit.into_parts();
         g.release(g_prio, g_bytes);
         drop(r);
         if g.has_waiters() {
@@ -2173,16 +2233,18 @@ mod tests {
             state.queues[Priority::Normal.index()].record_grant(sample);
         };
         state.release(Priority::Normal, 20);
-        state.grant_waiters(caps, GrantSource::ActiveRelease);
+        state.grant_waiters(caps, GrantSource::ActiveRelease(t0));
         consume(&mut state, &mut rxs.remove(0));
+        let t1 = Instant::now();
         sleep(Duration::from_millis(100)).await;
         state.release(Priority::Normal, 20);
-        state.grant_waiters(caps, GrantSource::ActiveRelease);
+        state.grant_waiters(caps, GrantSource::ActiveRelease(t1));
         consume(&mut state, &mut rxs.remove(0));
         drop(rxs.drain(..3).collect::<Vec<_>>());
+        let t2 = Instant::now();
         sleep(Duration::from_millis(100)).await;
         state.release(Priority::Normal, 20);
-        state.grant_waiters(caps, GrantSource::ActiveRelease);
+        state.grant_waiters(caps, GrantSource::ActiveRelease(t2));
         consume(&mut state, &mut rxs.remove(0));
         assert_eq!(
             state.queues[Priority::Normal.index()]
@@ -2197,6 +2259,8 @@ mod tests {
         use super::Queue;
 
         let t0 = Instant::now();
+        let ms100 = Duration::from_millis(100);
+        let ms250 = Duration::from_millis(250);
 
         // Steady-state alternating 1-grant and 9-grant batches every 100 ms (true pace: 20 ms).
         let mut alt = Queue {
@@ -2204,13 +2268,13 @@ mod tests {
             ..Queue::default()
         };
         let mut now = t0;
-        alt.record_grant(now);
+        alt.record_grant(now, ms100);
         for _ in 0..20 {
-            now += Duration::from_millis(100);
-            alt.record_grant(now);
-            now += Duration::from_millis(100);
+            now += ms100;
+            alt.record_grant(now, ms100);
+            now += ms100;
             for _ in 0..9 {
-                alt.record_grant(now);
+                alt.record_grant(now, ms100);
             }
         }
         let alt_interval = alt.interval().expect("steady-state interval");
@@ -2224,15 +2288,12 @@ mod tests {
             waiting: 127,
             ..Queue::default()
         };
-        indiv.record_grant(t0);
+        indiv.record_grant(t0, ms100);
         for _ in 0..64 {
             indiv.leave();
-            indiv.record_grant(t0 + Duration::from_millis(100));
+            indiv.record_grant(t0 + ms100, ms100);
         }
-        assert_eq!(
-            indiv.predicted_wait(t0 + Duration::from_millis(100)),
-            Some(Duration::from_millis(100))
-        );
+        assert_eq!(indiv.predicted_wait(t0 + ms100), Some(ms100));
 
         // 64-slot 250 ms waves across both sides of 1 ms width (1 us = 63 us, 16 us = 1.008 ms).
         for spacing_us in [1u64, 16u64] {
@@ -2246,7 +2307,20 @@ mod tests {
                 for slot in 0..64u64 {
                     now = wave_start + Duration::from_micros(slot * spacing_us);
                     queue.leave();
-                    queue.record_grant(now);
+                    queue.record_grant(now, ms250);
+                }
+                if wave == 0 {
+                    // Before Wave 2 arrives, a 175 ms gap within the 250 ms permit hold time does
+                    // not infer a false stall, while 360 ms (110 ms past hold time) does.
+                    assert_eq!(queue.predicted_wait(now + Duration::from_millis(175)), None);
+                    let first_wave_stall = queue
+                        .predicted_wait(now + Duration::from_millis(360))
+                        .expect("overdue past permit hold time");
+                    assert!(
+                        (Duration::from_millis(110)..=Duration::from_millis(115))
+                            .contains(&first_wave_stall),
+                        "spacing={spacing_us}us: expected ~110 ms stall, got {first_wave_stall:?}"
+                    );
                 }
             }
             // 127 waiting immediately after wave -> ~500 ms (2 waves).
@@ -2289,10 +2363,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_synchronized_wave_does_not_falsely_shed_before_second_wave() {
+        let admission = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 64,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let late = Instant::now() + Duration::from_secs(10);
+        let wave1: Vec<_> = (0..64)
+            .map(|_| admission.try_acquire(Priority::Normal, 1).unwrap())
+            .collect();
+        let wave2_waiters = pin_pending_n(64, |_| {
+            admission.acquire(Priority::Normal, 1, late, UNHURRIED)
+        })
+        .await;
+        let keeper = pin_pending(admission.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
+
+        // Wave 1 completes after 250 ms spread over 63 us while the queue stays nonempty.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        for (i, permit) in wave1.into_iter().enumerate() {
+            if i > 0 {
+                tokio::time::advance(Duration::from_micros(1)).await;
+            }
+            drop(permit);
+        }
+        let wave2: Vec<_> = futures::future::join_all(wave2_waiters)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        // 175 ms into the normal 250 ms cycle (75 ms before Wave 2), an arrival with 100 ms slack
+        // must queue and succeed rather than shedding on a 1 us burst cadence.
+        tokio::time::advance(Duration::from_millis(175)).await;
+        let arrival = pin_pending(admission.acquire(
+            Priority::Normal,
+            1,
+            Instant::now() + Duration::from_millis(100),
+            Some(Duration::from_millis(100)),
+        ))
+        .await;
+
+        tokio::time::advance(Duration::from_millis(75)).await;
+        drop(wave2);
+        let p_keeper = keeper.await.expect("keeper admitted on wave 2");
+        let p_arrival = arrival
+            .await
+            .expect("arrival admitted on wave 2 within 100 ms slack");
+        drop((p_keeper, p_arrival));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn sub_millisecond_pace_handles_reordering_and_stalls() {
         use super::Queue;
 
         let t0 = Instant::now();
+        let us50 = Duration::from_micros(50);
 
         // Fast sub-millisecond pace (11 grants 50 us apart, in forward or reversed consumption
         // order) establishes pace immediately and detects a subsequent 500 ms stall.
@@ -2308,9 +2434,9 @@ mod tests {
             };
             for i in order {
                 fast.leave();
-                fast.record_grant(t0 + Duration::from_micros(i * 50));
+                fast.record_grant(t0 + Duration::from_micros(i * 50), us50);
             }
-            assert_eq!(fast.interval(), Some(Duration::from_micros(50)));
+            assert_eq!(fast.interval(), Some(us50));
             assert_eq!(
                 fast.predicted_wait(t0 + Duration::from_micros(500) + Duration::from_millis(500)),
                 Some(Duration::from_millis(500))
