@@ -179,6 +179,10 @@ async fn run<B: Backend<Request = ()>>(
             )
             .unwrap();
             calibrate(backend, &downloader, &replicas, config).await;
+            let downloader = match scenario.replica_limits() {
+                Some(limits) => downloader.with_replica_limits(limits).unwrap(),
+                None => downloader,
+            };
             let epoch = backend.state.lock().epoch;
             {
                 let mut state = controls.state.lock();
@@ -742,6 +746,17 @@ async fn simulation_rescue_preserves_availability_and_work_under_overload() {
     }
 }
 
+#[test]
+fn simulation_scenarios_are_valid() {
+    let scenarios = model::scenarios();
+    assert!(!scenarios.is_empty());
+    for scenario in scenarios {
+        scenario
+            .validate()
+            .unwrap_or_else(|err| panic!("invalid scenario {}: {err}", scenario.name));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 #[ignore = "explicit simulation campaign; see docs/simulation/README.md"]
 async fn campaign() {
@@ -751,7 +766,7 @@ async fn campaign() {
     let native = std::env::var("CACHEY_SIM_NATIVE_RESERVOIR").is_ok_and(|value| value == "1");
     let trace = std::env::var("CACHEY_SIM_TRACE").is_ok_and(|value| value == "1");
     let mut reports = vec![];
-    for scenario in model::scenarios() {
+    for scenario in model::campaign_scenarios() {
         if filter
             .as_ref()
             .is_some_and(|filter| !filter.split(',').any(|name| name == scenario.name))

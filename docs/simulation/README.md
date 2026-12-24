@@ -23,6 +23,7 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 | Environment variable | Value / default |
 |----------------------|-----------------|
 | `CACHEY_SIM_OUTPUT` | Required output JSON path |
+| `CACHEY_SIM_FIXTURES` | Optional path to a JSON fixture file overriding `replica_reads.json` |
 | `CACHEY_SIM_SCENARIOS` | Comma-separated fixture names; default all |
 | `CACHEY_SIM_SEEDS` | Comma-separated seeds; default `7,42,2026` |
 | `CACHEY_SIM_RATE_MULTIPLIERS` | Comma-separated positive integer load multipliers; default `1` |

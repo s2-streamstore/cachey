@@ -1,7 +1,10 @@
 use bytesize::MIB;
 use serde::{Deserialize, Serialize};
 
-use crate::{object_store::DownloadLimits, service::PAGE_SIZE};
+use crate::{
+    object_store::{DownloadLimits, ReplicaLimits},
+    service::PAGE_SIZE,
+};
 
 const SHORT_BODY_DOMAIN: u64 = 2000;
 const SHORT_BODY_LENGTH_DOMAIN: u64 = 2001;
@@ -166,6 +169,9 @@ pub struct Scenario {
     pub sdk_backoff_ms: u64,
     pub cancellation_lag_ms: u64,
     pub cancel_read_after_ms: Option<u64>,
+    pub replica_max_requests: Option<u32>,
+    pub replica_max_bytes: Option<u64>,
+    pub replica_per_request_overhead_bytes: u64,
 }
 
 impl Default for Scenario {
@@ -204,6 +210,9 @@ impl Default for Scenario {
             sdk_backoff_ms: 10,
             cancellation_lag_ms: 0,
             cancel_read_after_ms: None,
+            replica_max_requests: None,
+            replica_max_bytes: None,
+            replica_per_request_overhead_bytes: 0,
         }
     }
 }
@@ -276,7 +285,20 @@ impl Scenario {
                 .is_none_or(|bytes| bytes >= self.body_bytes as u64 && bytes <= PAGE_SIZE),
             "requested range must cover the response and fit a cache page"
         );
-        self.limits().validate()
+        self.limits().validate()?;
+        if let Some(replica_limits) = self.replica_limits() {
+            replica_limits.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn replica_limits(&self) -> Option<ReplicaLimits> {
+        let limits = ReplicaLimits {
+            max_inflight_requests: self.replica_max_requests,
+            max_inflight_bytes: self.replica_max_bytes,
+            per_request_overhead_bytes: self.replica_per_request_overhead_bytes,
+        };
+        limits.is_enabled().then_some(limits)
     }
 
     pub fn limits(&self) -> DownloadLimits {
@@ -337,6 +359,16 @@ impl Scenario {
 pub fn scenarios() -> Vec<Scenario> {
     serde_json::from_str(include_str!("../../../tests/scenarios/replica_reads.json"))
         .expect("valid checked-in scenarios")
+}
+
+pub fn campaign_scenarios() -> Vec<Scenario> {
+    if let Ok(path) = std::env::var("CACHEY_SIM_FIXTURES") {
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read CACHEY_SIM_FIXTURES={path}: {err}"));
+        return serde_json::from_str(&raw)
+            .unwrap_or_else(|err| panic!("failed to parse CACHEY_SIM_FIXTURES={path}: {err}"));
+    }
+    scenarios()
 }
 
 pub fn mix(mut value: u64) -> u64 {
