@@ -83,32 +83,43 @@ struct Queue {
     last_grant: Option<Instant>,
     avg_elapsed_secs: f64,
     avg_grants: f64,
+    avg_weight: f64,
 }
 
 impl Queue {
-    fn interval(&self) -> Option<Duration> {
-        if self.avg_grants <= 0.0 {
+    /// Returns `(interval, cadence)`: per-grant pace and expected gap between grant waves.
+    fn pace(&self) -> Option<(Duration, Duration)> {
+        if self.avg_grants <= 0.0 || self.avg_weight <= 0.0 {
             return None;
         }
-        Duration::try_from_secs_f64(self.avg_elapsed_secs / self.avg_grants)
+        let interval = Duration::try_from_secs_f64(self.avg_elapsed_secs / self.avg_grants)
             .ok()
-            .filter(|interval| !interval.is_zero())
+            .filter(|interval| !interval.is_zero())?;
+        let cadence = Duration::try_from_secs_f64(self.avg_elapsed_secs / self.avg_weight).ok()?;
+        Some((interval, cadence))
+    }
+
+    #[cfg(test)]
+    fn interval(&self) -> Option<Duration> {
+        self.pace().map(|(interval, _)| interval)
     }
 
     /// Each copy ahead, and then this one, takes an interval to be granted, counting from the
-    /// last sampled grant. Once elapsed time exceeds one interval without another grant, the
-    /// remaining `waiting` intervals still lie ahead and wait is at least the ongoing stall
-    /// `elapsed`.
+    /// last sampled grant. Between normal multi-grant waves (`elapsed <= cadence`), wait holds at
+    /// `interval * waiting`; once `elapsed` outlasts the expected wave `cadence`, the stall term
+    /// `elapsed - (cadence - interval)` grows continuously with overdue time (reducing to
+    /// `elapsed` for single-grant waves where `cadence == interval`).
     fn predicted_wait(&self, now: Instant) -> Option<Duration> {
         let last = self.last_grant?;
-        let interval = self.interval()?;
+        let (interval, cadence) = self.pace()?;
         let elapsed = now.saturating_duration_since(last);
         let wait = if elapsed <= interval {
             interval
                 .saturating_mul(self.waiting + 1)
                 .saturating_sub(elapsed)
         } else {
-            interval.saturating_mul(self.waiting).max(elapsed)
+            let stall = elapsed.saturating_sub(cadence.saturating_sub(interval));
+            interval.saturating_mul(self.waiting).max(stall)
         };
         Some(wait)
     }
@@ -137,13 +148,14 @@ impl Queue {
         let count = self.pending_grants.saturating_add(granted);
         self.window_start = Some(now);
         self.pending_grants = 0;
-        // Smooth elapsed time and grant count separately with the same alpha (zero-init bias
-        // cancels in the ratio) so mixed batch sizes preserve true grants/sec; `PACE_WINDOW`
-        // coalesces sub-millisecond bursts while averaging dampens wider waves.
+        // Smooth elapsed time, grant count, and window weight with the same alpha so zero-init
+        // bias cancels in both `interval = elapsed / grants` and `cadence = elapsed / weight`.
+        // `PACE_WINDOW` coalesces sub-millisecond bursts while averaging dampens wider waves.
         self.avg_elapsed_secs =
             self.avg_elapsed_secs * (1.0 - INTERVAL_ALPHA) + elapsed.as_secs_f64() * INTERVAL_ALPHA;
         self.avg_grants =
             self.avg_grants * (1.0 - INTERVAL_ALPHA) + f64::from(count) * INTERVAL_ALPHA;
+        self.avg_weight = self.avg_weight * (1.0 - INTERVAL_ALPHA) + INTERVAL_ALPHA;
     }
 }
 
@@ -2165,14 +2177,14 @@ mod tests {
             "expected ~20 ms per grant across alternating 1/9 batches, got {wait_per_grant:?}"
         );
 
-        // 64 slots releasing 1 us apart every 100 ms (true pace: 1.5625 ms, 127 waiting -> 200 ms).
+        // 64 slots releasing 1 us apart every 250 ms (pace ~3.9 ms, wave cadence 250 ms).
         let mut queue = Queue {
             waiting: 400,
             ..Queue::default()
         };
         let mut now = t0;
         for wave in 0..4u64 {
-            let wave_start = t0 + Duration::from_millis(wave * 100);
+            let wave_start = t0 + Duration::from_millis(wave * 250);
             for slot in 0..64u64 {
                 now = wave_start + Duration::from_micros(slot);
                 queue.leave();
@@ -2182,8 +2194,25 @@ mod tests {
         queue.waiting = 127;
         let predicted = queue.predicted_wait(now).expect("pace established");
         assert!(
-            (Duration::from_millis(195)..=Duration::from_millis(205)).contains(&predicted),
-            "expected ~200 ms wait for 127 waiters behind 64-slot 100 ms waves, got {predicted:?}"
+            (Duration::from_millis(490)..=Duration::from_millis(510)).contains(&predicted),
+            "expected ~500 ms wait for 127 waiters behind 64-slot 250 ms waves, got {predicted:?}"
+        );
+        // Between normal waves (240 ms < 250 ms cadence), 1 remaining waiter must not be flagged
+        // as stalled; only overdue time past the wave cadence grows the stall estimate.
+        queue.waiting = 1;
+        let between_waves = queue
+            .predicted_wait(now + Duration::from_millis(240))
+            .expect("pace established");
+        assert!(
+            between_waves < Duration::from_millis(10),
+            "normal between-wave gap should not look stalled, got {between_waves:?}"
+        );
+        let stalled = queue
+            .predicted_wait(now + Duration::from_millis(360))
+            .expect("pace established");
+        assert!(
+            (Duration::from_millis(110)..=Duration::from_millis(120)).contains(&stalled),
+            "expected ~114 ms stall wait 110 ms past 250 ms wave cadence, got {stalled:?}"
         );
 
         // Legitimate sub-millisecond pace (50 us/grant) is measured accurately with no floor.
