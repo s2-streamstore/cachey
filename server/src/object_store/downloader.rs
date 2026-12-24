@@ -6543,4 +6543,73 @@ mod tests {
         assert_eq!(out.used_replica_idx, 1);
         drop((p2, keep));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_second_wave_still_spills_to_healthy_peer() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 100), ("z1", 110)],
+            no_hedge_limits(),
+            ReplicaLimits {
+                max_inflight_requests: Some(4),
+                ..ReplicaLimits::default()
+            },
+        );
+        seed_latency(&dl, "z0", 100);
+        seed_latency(&dl, "z1", 110);
+        let z0 = ReplicaName::new("z0").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        for i in 0..48u64 {
+            let (ra, z0) = (Arc::clone(&ra), z0.clone());
+            // The second wave runs 5% longer than the first.
+            let hold = if i < 4 {
+                Duration::from_millis(100) + Duration::from_micros(i)
+            } else {
+                Duration::from_millis(105)
+            };
+            tokio::spawn(async move {
+                let permit = ra.acquire(&z0, 4096, deadline).await.unwrap();
+                sleep(hold).await;
+                drop(permit);
+            });
+            tokio::task::yield_now().await;
+        }
+        sleep(Duration::from_millis(203)).await;
+        let out = read_sized(&dl, &["z0", "z1"], "spilled", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(out.used_replica_idx, 1, "queued behind 40 copies on z0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slower_second_wave_does_not_shed_reads_it_can_admit() {
+        let dl = Downloader::new(
+            ConcurrencyTrackingBackend::new(&[("fast", 20), ("slow", 250)]),
+            DownloadLimits {
+                max_inflight_requests: 8,
+                high_priority_reserve_percent: 0,
+                ..no_hedge_limits()
+            },
+            Arc::default(),
+        )
+        .unwrap();
+        seed_latency(&dl, "fast", 20);
+        seed_latency(&dl, "slow", 250);
+        for i in 0..18u64 {
+            let dl = dl.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(u64::from((4..8).contains(&i)))).await;
+                let replica = if i < 8 { "fast" } else { "slow" };
+                read_sized(&dl, &[replica], format!("w{i}"), 4096, Some(4096)).await
+            });
+            tokio::task::yield_now().await;
+            if i == 7 {
+                sleep(Duration::from_millis(2)).await;
+            }
+        }
+        sleep(Duration::from_millis(240)).await;
+        read_sized(&dl, &["fast"], "arrival", 4096, Some(4096))
+            .await
+            .expect("slots free in 28 ms, within the 100 ms patience");
+    }
 }
