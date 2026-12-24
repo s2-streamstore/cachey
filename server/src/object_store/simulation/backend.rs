@@ -157,7 +157,7 @@ impl SimulatedBackend {
             .enumerate()
             .find_map(|(index, fault)| {
                 let time_ms = if fault.clock_at_arrival {
-                    self.scenario.arrival_ms(read)
+                    self.scenario.arrival_us(self.seed, read) / 1000
                 } else {
                     now_us / 1000
                 };

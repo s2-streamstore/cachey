@@ -1,11 +1,20 @@
+use std::path::Path;
+
 use bytesize::MIB;
+use eyre::WrapErr as _;
 use serde::{Deserialize, Serialize};
 
-use crate::{object_store::DownloadLimits, service::PAGE_SIZE};
+use crate::{
+    object_store::{DownloadLimits, ReplicaLimits},
+    service::PAGE_SIZE,
+};
 
 const SHORT_BODY_DOMAIN: u64 = 2000;
 const SHORT_BODY_LENGTH_DOMAIN: u64 = 2001;
 const OBJECT_AGE_DOMAIN: u64 = 2002;
+const CANCEL_DOMAIN: u64 = 2003;
+const PRIORITY_DOMAIN: u64 = 2004;
+const ARRIVAL_DOMAIN: u64 = 2005;
 const PPM: u32 = 1_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,11 +148,22 @@ pub enum Delivery {
     Buffered,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrivalPattern {
+    #[default]
+    Periodic,
+    /// Independent uniform timestamps in `[0, duration_ms)` per batch (conditioned Poisson
+    /// process with `reads()` total arrivals and exponential inter-batch spacing).
+    Poisson,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
     pub delivery: Delivery,
+    pub arrival_pattern: ArrivalPattern,
     pub duration_ms: u64,
     pub interval_ms: u64,
     /// Reads arriving together at each interval.
@@ -162,10 +182,16 @@ pub struct Scenario {
     pub hedge_percent: u8,
     pub max_inflight_requests: u32,
     pub max_inflight_bytes: u64,
+    pub high_priority_reserve_percent: u8,
+    pub high_priority_ppm: u32,
     pub sdk_attempts: u32,
     pub sdk_backoff_ms: u64,
     pub cancellation_lag_ms: u64,
     pub cancel_read_after_ms: Option<u64>,
+    pub cancel_probability_ppm: u32,
+    pub replica_max_requests: Option<u32>,
+    pub replica_max_bytes: Option<u64>,
+    pub replica_per_request_overhead_bytes: u64,
 }
 
 impl Default for Scenario {
@@ -173,6 +199,7 @@ impl Default for Scenario {
         Self {
             name: String::new(),
             delivery: Delivery::Streaming,
+            arrival_pattern: ArrivalPattern::Periodic,
             duration_ms: 12_000,
             interval_ms: 20,
             burst: 1,
@@ -200,10 +227,16 @@ impl Default for Scenario {
             hedge_percent: 0,
             max_inflight_requests: 1024,
             max_inflight_bytes: 1024 * 1024 * 1024,
+            high_priority_reserve_percent: 0,
+            high_priority_ppm: 0,
             sdk_attempts: 1,
             sdk_backoff_ms: 10,
             cancellation_lag_ms: 0,
             cancel_read_after_ms: None,
+            cancel_probability_ppm: PPM,
+            replica_max_requests: None,
+            replica_max_bytes: None,
+            replica_per_request_overhead_bytes: 0,
         }
     }
 }
@@ -276,7 +309,29 @@ impl Scenario {
                 .is_none_or(|bytes| bytes >= self.body_bytes as u64 && bytes <= PAGE_SIZE),
             "requested range must cover the response and fit a cache page"
         );
-        self.limits().validate()
+        eyre::ensure!(
+            self.cancel_probability_ppm <= PPM && self.high_priority_ppm <= PPM,
+            "probability exceeds 1_000_000 ppm"
+        );
+        let limits = self.limits();
+        limits.validate()?;
+        eyre::ensure!(
+            limits.normal_max_requests() >= 1 && limits.normal_max_bytes() > 0,
+            "normal-priority reserve leaves no capacity for normal traffic"
+        );
+        if let Some(replica_limits) = self.replica_limits() {
+            replica_limits.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn replica_limits(&self) -> Option<ReplicaLimits> {
+        let limits = ReplicaLimits {
+            max_inflight_requests: self.replica_max_requests,
+            max_inflight_bytes: self.replica_max_bytes,
+            per_request_overhead_bytes: self.replica_per_request_overhead_bytes,
+        };
+        limits.is_enabled().then_some(limits)
     }
 
     pub fn limits(&self) -> DownloadLimits {
@@ -286,8 +341,26 @@ impl Scenario {
             hedge_budget_percent: self.hedge_percent,
             max_inflight_requests: self.max_inflight_requests,
             max_inflight_bytes: self.max_inflight_bytes,
-            ..DownloadLimits::default()
+            high_priority_reserve_percent: self.high_priority_reserve_percent,
         }
+    }
+
+    pub fn read_cancel_after_ms(&self, seed: u64, read: u64) -> Option<u64> {
+        self.cancel_read_after_ms.filter(|_| {
+            self.cancel_probability_ppm == PPM
+                || occurs(
+                    draw(seed, read, 0, 0, 0, CANCEL_DOMAIN),
+                    self.cancel_probability_ppm,
+                )
+        })
+    }
+
+    pub fn read_is_high_priority(&self, seed: u64, read: u64) -> bool {
+        self.high_priority_ppm > 0
+            && occurs(
+                draw(seed, read, 0, 0, 0, PRIORITY_DOMAIN),
+                self.high_priority_ppm,
+            )
     }
 
     pub fn read_body_bytes(&self, seed: u64, read: u64) -> usize {
@@ -329,14 +402,33 @@ impl Scenario {
         self.duration_ms.div_ceil(self.interval_ms) as usize * self.burst as usize
     }
 
-    pub fn arrival_ms(&self, read: u64) -> u64 {
-        read / u64::from(self.burst) * self.interval_ms
+    pub fn arrival_us(&self, seed: u64, read: u64) -> u64 {
+        let batch = read / u64::from(self.burst);
+        match self.arrival_pattern {
+            ArrivalPattern::Periodic => batch * self.interval_ms * 1000,
+            ArrivalPattern::Poisson => {
+                let span_us = self.duration_ms.saturating_mul(1000);
+                draw(seed, batch, 0, 0, 0, ARRIVAL_DOMAIN) % span_us
+            }
+        }
     }
 }
 
 pub fn scenarios() -> Vec<Scenario> {
     serde_json::from_str(include_str!("../../../tests/scenarios/replica_reads.json"))
         .expect("valid checked-in scenarios")
+}
+
+pub fn campaign_scenarios() -> eyre::Result<Vec<Scenario>> {
+    match std::env::var("CACHEY_SIM_FIXTURES") {
+        Ok(path) if !path.is_empty() => {
+            let content = std::fs::read_to_string(Path::new(&path))
+                .with_context(|| format!("failed to read CACHEY_SIM_FIXTURES from {path}"))?;
+            serde_json::from_str(&content)
+                .with_context(|| format!("failed to parse CACHEY_SIM_FIXTURES from {path}"))
+        }
+        _ => Ok(scenarios()),
+    }
 }
 
 pub fn mix(mut value: u64) -> u64 {

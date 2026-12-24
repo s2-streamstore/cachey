@@ -14,11 +14,12 @@ use self::{
     report::{Copy, Health, Observations, Read, Report},
 };
 use super::{Backend, DownloadLimits, Downloader, S3RequestConfig};
-use crate::types::{ObjectKey, ReplicaList, ReplicaName};
+use crate::types::{ObjectKey, Priority, ReplicaList, ReplicaName};
 
 struct Controls {
     capacity: Option<usize>,
     seed: u64,
+    replica_overhead_bytes: u64,
     state: Mutex<ControlState>,
 }
 
@@ -30,7 +31,51 @@ struct ControlState {
     peak_copies: usize,
     active_bytes: u64,
     peak_bytes: u64,
+    active_replica_copies: Vec<usize>,
+    peak_replica_copies: Vec<usize>,
+    active_replica_bytes: Vec<u64>,
+    peak_replica_bytes: Vec<u64>,
     completed_reads: usize,
+}
+
+impl Controls {
+    fn new(scenario: &Scenario, seed: u64, native_reservoir: bool) -> Arc<Self> {
+        let replica_count = scenario.replicas.len();
+        Arc::new(Self {
+            capacity: (!native_reservoir)
+                .then_some(scenario.reads() * 2 + scenario.warmup_per_replica as usize + 16),
+            seed,
+            replica_overhead_bytes: if scenario.replica_max_bytes.is_some() {
+                scenario.replica_per_request_overhead_bytes
+            } else {
+                0
+            },
+            state: Mutex::new(ControlState {
+                epoch: Instant::now(),
+                recovery_draw: 0,
+                copies: vec![],
+                active_copies: 0,
+                peak_copies: 0,
+                active_bytes: 0,
+                peak_bytes: 0,
+                active_replica_copies: vec![0; replica_count],
+                peak_replica_copies: vec![0; replica_count],
+                active_replica_bytes: vec![0; replica_count],
+                peak_replica_bytes: vec![0; replica_count],
+                completed_reads: 0,
+            }),
+        })
+    }
+
+    fn reset(&self, epoch: Instant) {
+        let mut state = self.state.lock();
+        state.epoch = epoch;
+        state.copies.clear();
+        state.peak_copies = 0;
+        state.peak_bytes = 0;
+        state.peak_replica_copies.fill(0);
+        state.peak_replica_bytes.fill(0);
+    }
 }
 
 tokio::task_local! { static CONTROLS: Arc<Controls>; }
@@ -56,7 +101,9 @@ pub(super) fn recovery_delay() -> Option<Duration> {
 struct CopyGuard {
     controls: Arc<Controls>,
     index: usize,
+    replica: usize,
     bytes: u64,
+    replica_bytes: u64,
     won: bool,
 }
 
@@ -68,6 +115,8 @@ impl Drop for CopyGuard {
         state.copies[self.index].won = self.won;
         state.active_copies -= 1;
         state.active_bytes -= self.bytes;
+        state.active_replica_copies[self.replica] -= 1;
+        state.active_replica_bytes[self.replica] -= self.replica_bytes;
     }
 }
 
@@ -85,11 +134,12 @@ pub(super) async fn record_copy<T, E>(
             .expect("simulation object")
             .parse()
             .unwrap();
-        let replica = name
+        let replica: usize = name
             .strip_prefix("replica-")
             .expect("simulation replica")
             .parse()
             .unwrap();
+        let replica_bytes = bytes.saturating_add(controls.replica_overhead_bytes);
         let mut state = controls.state.lock();
         let index = state.copies.len();
         let start_us = state.epoch.elapsed().as_micros() as u64;
@@ -97,6 +147,12 @@ pub(super) async fn record_copy<T, E>(
         state.peak_copies = state.peak_copies.max(state.active_copies);
         state.active_bytes += bytes;
         state.peak_bytes = state.peak_bytes.max(state.active_bytes);
+        state.active_replica_copies[replica] += 1;
+        state.peak_replica_copies[replica] =
+            state.peak_replica_copies[replica].max(state.active_replica_copies[replica]);
+        state.active_replica_bytes[replica] += replica_bytes;
+        state.peak_replica_bytes[replica] =
+            state.peak_replica_bytes[replica].max(state.active_replica_bytes[replica]);
         state.copies.push(Copy {
             read,
             replica,
@@ -110,7 +166,9 @@ pub(super) async fn record_copy<T, E>(
         CopyGuard {
             controls: controls.clone(),
             index,
+            replica,
             bytes,
+            replica_bytes,
             won: false,
         }
     }) else {
@@ -155,40 +213,40 @@ async fn run<B: Backend<Request = ()>>(
 ) -> Report {
     let scenario = backend.scenario.as_ref();
     let seed = backend.seed;
-    let controls = Arc::new(Controls {
-        capacity: (!native_reservoir)
-            .then_some(scenario.reads() * 2 + scenario.warmup_per_replica as usize + 16),
-        seed,
-        state: Mutex::new(ControlState {
-            epoch: Instant::now(),
-            recovery_draw: 0,
-            copies: vec![],
-            active_copies: 0,
-            peak_copies: 0,
-            active_bytes: 0,
-            peak_bytes: 0,
-            completed_reads: 0,
-        }),
-    });
+    let controls = Controls::new(scenario, seed, native_reservoir);
     CONTROLS
         .scope(controls.clone(), async {
-            let downloader = Downloader::new(client, scenario.limits(), Arc::default()).unwrap();
+            let downloader =
+                Downloader::new_shared(client, scenario.limits(), Arc::default()).unwrap();
             let replicas = ReplicaList::new(
                 (0..scenario.replicas.len())
                     .map(|index| ReplicaName::new(format!("replica-{index}")).unwrap()),
             )
             .unwrap();
             calibrate(backend, &downloader, &replicas, config).await;
+            let downloader = match scenario.replica_limits() {
+                Some(limits) => downloader.with_replica_limits(limits).unwrap(),
+                None => downloader,
+            };
+            let high_downloader = downloader.with_priority(Priority::High);
             let epoch = backend.state.lock().epoch;
-            {
-                let mut state = controls.state.lock();
-                state.epoch = epoch;
-                state.copies.clear();
-                state.peak_copies = 0;
-                state.peak_bytes = 0;
-            }
+            controls.reset(epoch);
             let reads = futures::future::join_all((0..scenario.reads()).map(|id| {
-                simulate_read(backend, &downloader, &replicas, config, epoch, id as u64)
+                let high_priority = scenario.read_is_high_priority(seed, id as u64);
+                let active_downloader = if high_priority {
+                    &high_downloader
+                } else {
+                    &downloader
+                };
+                simulate_read(
+                    backend,
+                    active_downloader,
+                    &replicas,
+                    config,
+                    epoch,
+                    id as u64,
+                    high_priority,
+                )
             }))
             .await;
             let client_finished_us = epoch.elapsed().as_micros() as u64;
@@ -202,13 +260,17 @@ async fn run<B: Backend<Request = ()>>(
                     "exact-retention histogram evicted samples"
                 );
             }
-            let (copies, peak_copies, peak_bytes) = {
+            let (copies, peak_copies, peak_bytes, peak_replica_copies, peak_replica_bytes) = {
                 let mut state = controls.state.lock();
                 assert_eq!(state.active_copies, 0);
+                assert!(state.active_replica_copies.iter().all(|&count| count == 0));
+                assert!(state.active_replica_bytes.iter().all(|&bytes| bytes == 0));
                 (
                     std::mem::take(&mut state.copies),
                     state.peak_copies,
                     state.peak_bytes,
+                    std::mem::take(&mut state.peak_replica_copies),
+                    std::mem::take(&mut state.peak_replica_bytes),
                 )
             };
             Report::new(
@@ -221,6 +283,8 @@ async fn run<B: Backend<Request = ()>>(
                     copies,
                     peak_copies,
                     peak_bytes,
+                    peak_replica_copies,
+                    peak_replica_bytes,
                     backend: &backend.state.lock(),
                     last_read_us: client_finished_us,
                     histograms,
@@ -279,17 +343,18 @@ async fn simulate_read<B: Backend<Request = ()>>(
     config: &B::Config,
     epoch: Instant,
     id: u64,
+    high_priority: bool,
 ) -> Read {
     let scenario = &backend.scenario;
     let seed = backend.seed;
-    let at_ms = scenario.arrival_ms(id);
-    sleep_until(epoch + Duration::from_millis(at_ms)).await;
+    let at_us = scenario.arrival_us(seed, id);
+    sleep_until(epoch + Duration::from_micros(at_us)).await;
     let object = ObjectKey::new(format!("read-{id}")).unwrap();
     let body_bytes = scenario.read_body_bytes(seed, id);
     let range = 0..scenario.read_request_bytes(seed, id);
     let operation = downloader.download(replicas, object, &range, None, config);
     tokio::pin!(operation);
-    let result = if let Some(cancel_ms) = scenario.cancel_read_after_ms {
+    let result = if let Some(cancel_ms) = scenario.read_cancel_after_ms(seed, id) {
         tokio::select! {
             biased;
             () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
@@ -336,9 +401,10 @@ async fn simulate_read<B: Backend<Request = ()>>(
     health.sort_by_key(|health| health.replica);
     Read {
         id,
+        high_priority,
         body_bytes,
         completion_order,
-        arrival_us: at_ms * 1000,
+        arrival_us: at_us,
         end_us,
         error,
         primary,
@@ -742,6 +808,17 @@ async fn simulation_rescue_preserves_availability_and_work_under_overload() {
     }
 }
 
+#[test]
+fn simulation_scenarios_are_valid() {
+    let scenarios = model::scenarios();
+    assert!(!scenarios.is_empty());
+    for scenario in scenarios {
+        scenario
+            .validate()
+            .unwrap_or_else(|err| panic!("invalid scenario {}: {err}", scenario.name));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 #[ignore = "explicit simulation campaign; see docs/simulation/README.md"]
 async fn campaign() {
@@ -751,7 +828,7 @@ async fn campaign() {
     let native = std::env::var("CACHEY_SIM_NATIVE_RESERVOIR").is_ok_and(|value| value == "1");
     let trace = std::env::var("CACHEY_SIM_TRACE").is_ok_and(|value| value == "1");
     let mut reports = vec![];
-    for scenario in model::scenarios() {
+    for scenario in model::campaign_scenarios().expect("valid campaign scenarios") {
         if filter
             .as_ref()
             .is_some_and(|filter| !filter.split(',').any(|name| name == scenario.name))
@@ -778,10 +855,13 @@ async fn campaign() {
                 }
                 let report = simulate(scenario, seed, native, trace).await;
                 eprintln!(
-                    "{} seed={seed}: {}/{} complete, {} wire attempts, {} us work",
+                    "{} seed={seed}: {}/{} complete ({} shed, {} late_to, {} outside_fault_fail), {} wire attempts, {} us work",
                     report.scenario.name,
                     report.completed,
                     report.arrivals,
+                    report.instant_sheds,
+                    report.late_admission_timeouts,
+                    report.outside_fault_window_failures,
                     report.transport_attempts,
                     report.service_us
                 );

@@ -62,6 +62,8 @@ pub struct Health {
 #[derive(Debug, Clone, Serialize)]
 pub struct Read {
     pub id: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub high_priority: bool,
     pub body_bytes: usize,
     pub completion_order: usize,
     pub arrival_us: u64,
@@ -84,10 +86,10 @@ impl Read {
 #[derive(Debug, Serialize)]
 #[allow(clippy::struct_field_names)]
 pub struct Latency {
-    mean_us: u64,
-    p50_us: u64,
-    p99_us: u64,
-    max_us: u64,
+    pub mean_us: u64,
+    pub p50_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
 }
 
 impl Latency {
@@ -121,6 +123,15 @@ pub struct Recovery {
 }
 
 #[derive(Debug, Serialize)]
+pub struct PrioritySummary {
+    pub arrivals: usize,
+    pub completed: usize,
+    pub instant_sheds: usize,
+    pub late_admission_timeouts: usize,
+    pub success_latency: Latency,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Report {
     pub scenario: Scenario,
     seed: u64,
@@ -130,19 +141,28 @@ pub struct Report {
     pub completed: usize,
     completed_before_deadline: usize,
     pub errors: BTreeMap<String, usize>,
+    pub instant_sheds: usize,
+    pub late_admission_timeouts: usize,
     fault_window_arrivals: usize,
-    fault_window_failures: usize,
-    success_latency: Latency,
+    pub fault_window_failures: usize,
+    pub outside_fault_window_failures: usize,
+    pub admission_wait: Latency,
+    pub success_latency: Latency,
     /// Successful latency of full and short responses, in fixtures with short bodies.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     success_latency_by_response: BTreeMap<&'static str, Latency>,
-    all_arrival_latency: Latency,
+    /// Per-priority breakdown, in fixtures with `high_priority_ppm > 0`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_priority: BTreeMap<&'static str, PrioritySummary>,
+    pub all_arrival_latency: Latency,
     copy_operations: usize,
     pub transport_attempts: usize,
     pub attempts_by_kind: BTreeMap<AttemptKind, AttemptStats>,
     pub sdk_invocations: usize,
     peak_copy_operations: usize,
     peak_copy_bytes: u64,
+    pub peak_copies_by_replica: Vec<usize>,
+    pub peak_bytes_by_replica: Vec<u64>,
     peak_transport_concurrency: usize,
     peak_server_concurrency: usize,
     peak_server_queue: usize,
@@ -159,7 +179,8 @@ pub struct Report {
     pub overlapping_reads: usize,
     /// Early hedges of successful reads by phase, target, and outcome.
     pub hedges: BTreeMap<String, usize>,
-    wins_by_replica: Vec<usize>,
+    pub primary_by_replica: Vec<usize>,
+    pub wins_by_replica: Vec<usize>,
     pub recoveries: Vec<Recovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<Read>>,
@@ -175,6 +196,8 @@ pub struct Observations<'a> {
     pub copies: Vec<Copy>,
     pub peak_copies: usize,
     pub peak_bytes: u64,
+    pub peak_replica_copies: Vec<usize>,
+    pub peak_replica_bytes: Vec<u64>,
     pub backend: &'a State,
     pub last_read_us: u64,
     pub histograms: Vec<(u64, usize)>,
@@ -252,15 +275,26 @@ impl Report {
             mut copies,
             peak_copies,
             peak_bytes,
+            peak_replica_copies,
+            peak_replica_bytes,
             backend: state,
             last_read_us,
             mut histograms,
         } = observed;
         let mut errors = BTreeMap::new();
         let mut wins = vec![0; scenario.replicas.len()];
+        let mut instant_sheds = 0usize;
+        let mut late_admission_timeouts = 0usize;
         for read in &reads {
             if let Some(error) = &read.error {
                 *errors.entry(error.clone()).or_default() += 1;
+                if error == "admission_timeout" {
+                    if read.latency_us() == 0 {
+                        instant_sheds += 1;
+                    } else {
+                        late_admission_timeouts += 1;
+                    }
+                }
             }
             if let Some(winner) = read.winner {
                 wins[winner] += 1;
@@ -269,7 +303,39 @@ impl Report {
         let completed = reads.iter().filter(|read| read.error.is_none()).count();
         assert!(peak_copies <= scenario.max_inflight_requests as usize);
         assert!(peak_bytes <= scenario.max_inflight_bytes);
+        if let Some(max_requests) = scenario.replica_max_requests {
+            assert!(
+                peak_replica_copies
+                    .iter()
+                    .all(|&peak| peak <= max_requests as usize),
+                "per-replica peak copies {peak_replica_copies:?} exceeded limit {max_requests}"
+            );
+        }
+        if let Some(max_bytes) = scenario.replica_max_bytes {
+            assert!(
+                peak_replica_bytes.iter().all(|&peak| peak <= max_bytes),
+                "per-replica peak bytes {peak_replica_bytes:?} exceeded limit {max_bytes}"
+            );
+        }
         let attempts_by_kind = summarize_attempts(&mut reads, &mut copies, &state.transports);
+        let mut primaries = vec![0; scenario.replicas.len()];
+        for read in &reads {
+            if let Some(primary) = read.primary {
+                primaries[primary] += 1;
+            }
+        }
+        let mut first_copy_start = vec![None::<u64>; reads.len()];
+        for copy in &copies {
+            let slot = &mut first_copy_start[copy.read as usize];
+            *slot = Some(slot.map_or(copy.start_us, |prev| prev.min(copy.start_us)));
+        }
+        let admission_waits: Vec<u64> = reads
+            .iter()
+            .zip(first_copy_start)
+            .filter_map(|(read, start)| {
+                start.map(|start_us| start_us.saturating_sub(read.arrival_us))
+            })
+            .collect();
         assert_eq!(
             attempts_by_kind
                 .values()
@@ -315,6 +381,38 @@ impl Report {
                     .push(read.latency_us());
             }
         }
+        let mut by_priority = BTreeMap::new();
+        if scenario.high_priority_ppm > 0 {
+            for (label, is_high) in [("normal", false), ("high", true)] {
+                let mut arrivals = 0usize;
+                let mut prio_completed = 0usize;
+                let mut prio_instant = 0usize;
+                let mut prio_late = 0usize;
+                let mut latencies = Vec::new();
+                for read in reads.iter().filter(|read| read.high_priority == is_high) {
+                    arrivals += 1;
+                    match read.error.as_deref() {
+                        None => {
+                            prio_completed += 1;
+                            latencies.push(read.latency_us());
+                        }
+                        Some("admission_timeout") if read.latency_us() == 0 => prio_instant += 1,
+                        Some("admission_timeout") => prio_late += 1,
+                        Some(_) => {}
+                    }
+                }
+                by_priority.insert(
+                    label,
+                    PrioritySummary {
+                        arrivals,
+                        completed: prio_completed,
+                        instant_sheds: prio_instant,
+                        late_admission_timeouts: prio_late,
+                        success_latency: Latency::new(latencies),
+                    },
+                );
+            }
+        }
         Self {
             seed,
             histogram_mode: if native {
@@ -332,12 +430,19 @@ impl Report {
                 })
                 .count(),
             errors,
+            instant_sheds,
+            late_admission_timeouts,
             fault_window_arrivals: reads.iter().filter(fault_window).count(),
             fault_window_failures: reads
                 .iter()
                 .filter(fault_window)
                 .filter(|read| read.error.is_some())
                 .count(),
+            outside_fault_window_failures: reads
+                .iter()
+                .filter(|read| !fault_window(read) && read.error.is_some())
+                .count(),
+            admission_wait: Latency::new(admission_waits),
             success_latency: Latency::new(
                 reads
                     .iter()
@@ -349,12 +454,15 @@ impl Report {
                 .into_iter()
                 .map(|(response, latencies)| (response, Latency::new(latencies)))
                 .collect(),
+            by_priority,
             all_arrival_latency: Latency::new(reads.iter().map(Read::latency_us).collect()),
             copy_operations: copies.len(),
             transport_attempts: state.transports.len(),
             sdk_invocations: state.sdk_invocations.len(),
             peak_copy_operations: peak_copies,
             peak_copy_bytes: peak_bytes,
+            peak_copies_by_replica: peak_replica_copies,
+            peak_bytes_by_replica: peak_replica_bytes,
             peak_transport_concurrency: state.peak_client,
             peak_server_concurrency: state.peak_server,
             peak_server_queue: state.peak_queued,
@@ -416,6 +524,7 @@ impl Report {
                     hedges
                 },
             ),
+            primary_by_replica: primaries,
             wins_by_replica: wins,
             recoveries,
             scenario,

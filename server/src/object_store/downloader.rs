@@ -713,6 +713,26 @@ impl<B: Backend> Downloader<B> {
     }
 
     #[cfg(test)]
+    pub(super) fn new_shared(
+        backend: B,
+        limits: DownloadLimits,
+        throughput: Arc<Mutex<SlidingThroughput>>,
+    ) -> eyre::Result<Self> {
+        limits.validate()?;
+        Ok(Self {
+            backend: Arc::new(backend),
+            scheduler: DownloadResources::new(limits, throughput)?.scheduler(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_priority(&self, priority: Priority) -> Self {
+        let mut clone = self.clone();
+        clone.scheduler.priority = priority;
+        clone
+    }
+
+    #[cfg(test)]
     pub(super) fn with_test_limits(mut self, mut limits: DownloadLimits) -> eyre::Result<Self> {
         limits.validate()?;
         limits.high_priority_reserve_percent = 0;
@@ -6104,7 +6124,7 @@ mod tests {
         // Single saturated replica sheds right at the 1s cap instead of requeueing for 2s.
         let (dl1, backend1) = capped_downloader(&[("local", 3_000)], no_hedge_limits(), cap_one());
         seed_latency(&dl1, "local", 10);
-        let mut active = Box::pin(read_sized(&dl1, &["local"], "active", 4, Some(4)));
+        let mut active = std::pin::pin!(read_sized(&dl1, &["local"], "active", 4, Some(4)));
         assert!(futures::poll!(active.as_mut()).is_pending());
         let start = tokio::time::Instant::now();
         let err = read_sized(&dl1, &["local"], "queued", 4, Some(4))

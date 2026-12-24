@@ -1627,5 +1627,534 @@
         "duration_ms": 100
       }
     ]
+  },
+  {
+    "name": "s3_standard_admission_blip_load78",
+    "duration_ms": 10000,
+    "interval_ms": 4,
+    "warmup_per_replica": 16,
+    "body_bytes": 16777216,
+    "request_bytes": 16777216,
+    "jitter_percent": 10,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms_per_mib": 11
+      }
+    ],
+    "faults": [
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 3000,
+        "end_ms": 3300,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_admission_recurring_blips_load60",
+    "duration_ms": 10000,
+    "interval_ms": 5,
+    "warmup_per_replica": 16,
+    "body_bytes": 16777216,
+    "request_bytes": 16777216,
+    "jitter_percent": 10,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms_per_mib": 11
+      }
+    ],
+    "faults": [
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 1000,
+        "end_ms": 1300,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 3000,
+        "end_ms": 3300,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 5000,
+        "end_ms": 5300,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 7000,
+        "end_ms": 7300,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 9000,
+        "end_ms": 9300,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_admission_stuck_75pct",
+    "duration_ms": 8000,
+    "interval_ms": 4,
+    "warmup_per_replica": 16,
+    "body_bytes": 16777216,
+    "request_bytes": 16777216,
+    "jitter_percent": 10,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms_per_mib": 11
+      }
+    ],
+    "faults": [
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 2000,
+        "end_ms": 2250,
+        "duration_ms": 4000,
+        "probability_ppm": 750000,
+        "clock_at_arrival": false
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_admission_mixed_32mib",
+    "duration_ms": 12000,
+    "interval_ms": 18,
+    "warmup_per_replica": 16,
+    "body_bytes": 16777216,
+    "short_body": {
+      "bytes": 65536,
+      "max_bytes": 16777216,
+      "log_uniform": true,
+      "probability_ppm": 850000
+    },
+    "jitter_percent": 10,
+    "max_inflight_bytes": 33554432,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms_per_mib": 11
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_admission_mixed_95pct_small",
+    "duration_ms": 1500,
+    "interval_ms": 1,
+    "burst": 7,
+    "warmup_per_replica": 16,
+    "body_bytes": 16777216,
+    "short_body": {
+      "bytes": 65536,
+      "probability_ppm": 950000
+    },
+    "jitter_percent": 10,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms_per_mib": 11
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_replica_limits_steady",
+    "duration_ms": 8000,
+    "interval_ms": 5,
+    "warmup_per_replica": 16,
+    "body_bytes": 4194304,
+    "request_bytes": 4194304,
+    "jitter_percent": 10,
+    "hedge_percent": 5,
+    "replica_max_requests": 8,
+    "replicas": [
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 33,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 36,
+        "body_ms_per_mib": 4
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_replica_limits_blips",
+    "duration_ms": 8000,
+    "interval_ms": 5,
+    "warmup_per_replica": 16,
+    "body_bytes": 4194304,
+    "request_bytes": 4194304,
+    "jitter_percent": 10,
+    "hedge_percent": 5,
+    "replica_max_requests": 8,
+    "replicas": [
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 33,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 36,
+        "body_ms_per_mib": 4
+      }
+    ],
+    "faults": [
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 1000,
+        "end_ms": 1060,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 2500,
+        "end_ms": 2560,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 4000,
+        "end_ms": 4060,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 5500,
+        "end_ms": 5560,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      },
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 7000,
+        "end_ms": 7060,
+        "duration_ms": 1000,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_replica_limits_stuck_75pct",
+    "duration_ms": 8000,
+    "interval_ms": 5,
+    "warmup_per_replica": 16,
+    "body_bytes": 4194304,
+    "request_bytes": 4194304,
+    "jitter_percent": 10,
+    "hedge_percent": 5,
+    "replica_max_requests": 8,
+    "replicas": [
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 33,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 36,
+        "body_ms_per_mib": 4
+      }
+    ],
+    "faults": [
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "header_stall",
+        "start_ms": 1000,
+        "end_ms": 1060,
+        "duration_ms": 4000,
+        "probability_ppm": 750000,
+        "clock_at_arrival": false
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_replica_limits_bytes_mixed",
+    "duration_ms": 8000,
+    "interval_ms": 6,
+    "warmup_per_replica": 16,
+    "body_bytes": 16777216,
+    "short_body": {
+      "bytes": 65536,
+      "max_bytes": 16777216,
+      "log_uniform": true,
+      "probability_ppm": 900000
+    },
+    "jitter_percent": 10,
+    "hedge_percent": 5,
+    "replica_max_bytes": 25165824,
+    "replicas": [
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 33,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 36,
+        "body_ms_per_mib": 4
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_cold_objects_replica_limits",
+    "duration_ms": 10000,
+    "interval_ms": 6,
+    "warmup_per_replica": 64,
+    "body_bytes": 4194304,
+    "short_body": {
+      "bytes": 16384,
+      "max_bytes": 4194304,
+      "log_uniform": true,
+      "probability_ppm": 800000
+    },
+    "object_ages": {
+      "min_ms": 1000,
+      "max_ms": 3600000
+    },
+    "jitter_percent": 10,
+    "hedge_percent": 5,
+    "replica_max_requests": 8,
+    "replicas": [
+      {
+        "headers_ms": 27,
+        "body_ms_per_mib": 6,
+        "hot_cache": {
+          "hot_mib_ms": 50000,
+          "cold_headers_ms": 80
+        }
+      },
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 6,
+        "hot_cache": {
+          "hot_mib_ms": 50000,
+          "cold_headers_ms": 80
+        }
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_admission_uniform_slowdown",
+    "duration_ms": 10000,
+    "interval_ms": 6,
+    "warmup_per_replica": 32,
+    "body_bytes": 65536,
+    "request_bytes": 65536,
+    "jitter_percent": 10,
+    "max_inflight_requests": 8,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms": 5
+      }
+    ],
+    "faults": [
+      {
+        "replicas": [
+          0
+        ],
+        "kind": "slow",
+        "start_ms": 2000,
+        "end_ms": 6000,
+        "duration_ms": 225,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_replica_limits_all_blip",
+    "duration_ms": 8000,
+    "interval_ms": 5,
+    "warmup_per_replica": 16,
+    "body_bytes": 4194304,
+    "request_bytes": 4194304,
+    "jitter_percent": 10,
+    "replica_max_requests": 8,
+    "replicas": [
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 33,
+        "body_ms_per_mib": 4
+      }
+    ],
+    "faults": [
+      {
+        "replicas": [
+          0,
+          1
+        ],
+        "kind": "header_stall",
+        "start_ms": 3000,
+        "end_ms": 3250,
+        "duration_ms": 500,
+        "probability_ppm": 1000000,
+        "clock_at_arrival": false
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_admission_cancel_storm",
+    "duration_ms": 8000,
+    "interval_ms": 8,
+    "warmup_per_replica": 16,
+    "body_bytes": 16777216,
+    "request_bytes": 16777216,
+    "jitter_percent": 10,
+    "max_inflight_requests": 8,
+    "cancel_read_after_ms": 80,
+    "cancel_probability_ppm": 400000,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms_per_mib": 11
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_replica_limits_cancel_storm",
+    "duration_ms": 8000,
+    "interval_ms": 5,
+    "warmup_per_replica": 16,
+    "body_bytes": 4194304,
+    "request_bytes": 4194304,
+    "jitter_percent": 10,
+    "replica_max_requests": 8,
+    "cancel_read_after_ms": 60,
+    "cancel_probability_ppm": 400000,
+    "replicas": [
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 33,
+        "body_ms_per_mib": 4
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_admission_dual_priority",
+    "duration_ms": 8000,
+    "interval_ms": 4,
+    "warmup_per_replica": 16,
+    "body_bytes": 4194304,
+    "request_bytes": 4194304,
+    "jitter_percent": 10,
+    "max_inflight_requests": 16,
+    "high_priority_reserve_percent": 25,
+    "high_priority_ppm": 150000,
+    "replicas": [
+      {
+        "headers_ms": 25,
+        "body_ms_per_mib": 11
+      }
+    ]
+  },
+  {
+    "name": "s3_standard_replica_limits_poisson_bursts",
+    "arrival_pattern": "poisson",
+    "duration_ms": 8000,
+    "interval_ms": 20,
+    "burst": 4,
+    "warmup_per_replica": 16,
+    "body_bytes": 4194304,
+    "request_bytes": 4194304,
+    "jitter_percent": 10,
+    "hedge_percent": 5,
+    "replica_max_requests": 8,
+    "replicas": [
+      {
+        "headers_ms": 30,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 33,
+        "body_ms_per_mib": 4
+      },
+      {
+        "headers_ms": 36,
+        "body_ms_per_mib": 4
+      }
+    ]
   }
 ]

@@ -23,6 +23,7 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 | Environment variable | Value / default |
 |----------------------|-----------------|
 | `CACHEY_SIM_OUTPUT` | Required output JSON path |
+| `CACHEY_SIM_FIXTURES` | Optional path to a JSON fixture file overriding `replica_reads.json` (relative paths resolve from `server/`) |
 | `CACHEY_SIM_SCENARIOS` | Comma-separated fixture names; default all |
 | `CACHEY_SIM_SEEDS` | Comma-separated seeds; default `7,42,2026` |
 | `CACHEY_SIM_RATE_MULTIPLIERS` | Comma-separated positive integer load multipliers; default `1` |
@@ -35,6 +36,17 @@ CACHEY_SIM_OUTPUT=/tmp/cachey-simulation.json \
 resolved configuration, seed, sampling mode, Git revision, and dirty-tree flag.
 
 ## Reading a report
+
+`instant_sheds` and `late_admission_timeouts` split `errors.admission_timeout`
+into copies rejected immediately at arrival (`latency_us == 0`) versus copies
+that waited in an admission queue before timing out (`latency_us > 0`).
+`admission_wait` summarizes queue delay (`first_copy.start_us - read.arrival_us`)
+across admitted reads. `outside_fault_window_failures` complements
+`fault_window_failures` so post-fault poisoning stands out without tracing.
+`peak_copies_by_replica` and `peak_bytes_by_replica` track and assert per-replica
+admission limits, while `primary_by_replica` alongside `wins_by_replica` shows
+initial routing vs winning replicas. Dual-priority fixtures (`high_priority_ppm > 0`)
+also emit a `by_priority` breakdown.
 
 `overlapping_reads` counts reads that had multiple admitted copies in flight
 at once, including failed and cancelled reads. A queued copy or a sequential
@@ -65,7 +77,11 @@ milliseconds times its size in MiB exceeds `hot_mib_ms`, and a cold read adds
 copy's fetch, so a hedge gets headers no sooner. Fixtures with such replicas set
 `object_ages`, sampled log-uniformly per read.
 
-Fixtures cover errors, missing objects, stalls, overload, cancellation, and recovery.
+Fixtures cover errors, missing objects, stalls, overload, cancellation, recovery,
+per-replica limits (`replica_max_requests`, `replica_max_bytes`,
+`replica_per_request_overhead_bytes`), partial caller cancellations
+(`cancel_probability_ppm`), dual-priority admission (`high_priority_reserve_percent`,
+`high_priority_ppm`), and periodic or conditioned-Poisson (`arrival_pattern`) arrivals.
 Warmup reads establish latency history; zero warmup tests cold starts. Admission
 reservations are independent of response size.
 
