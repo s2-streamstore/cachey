@@ -204,9 +204,15 @@ impl LatencyModel {
 
     /// Upper bound on a normal copy's hold duration for admission wait estimation, capped near the
     /// observed median for `requested_bytes` (the size key that trains `request`) so repeated
-    /// stalls do not poison the p99-based `timeout_allowance`.
-    pub fn hold_cap(&self, requested_bytes: u64, unmeasured: Duration) -> Duration {
-        let allowance = self.timeout_allowance(requested_bytes, None, unmeasured);
+    /// stalls do not poison the p99-based `timeout_allowance`. When `request` has no observed
+    /// median at `requested_bytes`, keeps the body-aware `timeout_allowance`.
+    pub fn hold_cap(
+        &self,
+        requested_bytes: u64,
+        announced_body_bytes: Option<u64>,
+        unmeasured: Duration,
+    ) -> Duration {
+        let allowance = self.timeout_allowance(requested_bytes, announced_body_bytes, unmeasured);
         match self.request.median(requested_bytes) {
             Some(Median::Observed(median)) => allowance.min(median.mul_f64(1.25)),
             _ => allowance,
@@ -2316,19 +2322,48 @@ mod tests {
         let model = stats.model(&replica);
         let unmeasured = Duration::from_secs(1);
 
-        // 2% stalls push p99 allowance to 250 ms, while observed median stays 20 ms -> 25 ms cap.
+        // 2% stalls push p99 allowance to 250 ms, while observed median stays 20 ms -> 25 ms cap,
+        // even when an unsized page announces a shorter body length at headers.
         assert_eq!(
             model.timeout_allowance(4096, None, unmeasured),
             Duration::from_millis(250)
         );
-        assert_eq!(model.hold_cap(4096, unmeasured), Duration::from_millis(25));
+        assert_eq!(
+            model.hold_cap(4096, None, unmeasured),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            model.hold_cap(4096, Some(2048), unmeasured),
+            Duration::from_millis(25)
+        );
 
         // Beyond the largest observed size (`Median::Unobserved`), fall back to `timeout_allowance`
         // rather than under-capping large reads at the 4 KiB median.
         let large = 16 * MIB;
         assert_eq!(
-            model.hold_cap(large, unmeasured),
-            model.timeout_allowance(large, None, unmeasured)
+            model.hold_cap(large, Some(large), unmeasured),
+            model.timeout_allowance(large, Some(large), unmeasured)
+        );
+
+        // When only `first_byte` has been trained (e.g. cancelled reads that reached headers),
+        // refreshing `hold_cap` at headers restores the body allowance instead of capping at 20 ms.
+        let fb_only = ReplicaStats::default();
+        for _ in 0..10 {
+            let timeline = RequestTimeline::default();
+            let obs = fb_only.begin(&replica, None, &timeline, large, unmeasured);
+            timeline.start();
+            tokio::time::advance(Duration::from_millis(20)).await;
+            timeline.receive_headers(large);
+            obs.complete(Outcome::Neutral);
+        }
+        let fb_model = fb_only.model(&replica);
+        assert_eq!(
+            fb_model.hold_cap(large, None, unmeasured),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            fb_model.hold_cap(large, Some(large), unmeasured),
+            Duration::from_millis(1_020)
         );
     }
 }

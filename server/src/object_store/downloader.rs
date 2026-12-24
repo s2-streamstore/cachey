@@ -521,7 +521,11 @@ impl ReplicaOperation<'_> {
     }
 
     fn hold_cap(&self) -> Duration {
-        self.model.hold_cap(self.bytes, self.unmeasured)
+        self.model.hold_cap(
+            self.bytes,
+            self.timeline.announced_body_bytes(),
+            self.unmeasured,
+        )
     }
 
     async fn acquire_admission(&self) -> Result<CopyPermit, AcquireError> {
@@ -552,7 +556,7 @@ impl ReplicaOperation<'_> {
             Some(permit) => permit,
             None => self.acquire_admission().await?,
         };
-        admission.set_allowance(self.hold_cap());
+        admission.set_hold_cap(self.hold_cap());
         let now = Instant::now();
         let replica_deadline = self
             .deadline
@@ -588,6 +592,7 @@ impl ReplicaOperation<'_> {
                 () = self.timeline.headers_received(), if !announced => {
                     announced = true;
                     let allowance = self.timeout_allowance();
+                    admission.set_hold_cap(self.hold_cap());
                     observation.expect(allowance);
                 }
             }
@@ -6558,8 +6563,7 @@ mod tests {
     #[rstest]
     #[case::six_of_eight_slots_stuck(8, 6, 8, 160, 275)]
     #[case::mid_wave_four_slots(4, 0, 1, 80, 160)]
-    #[case::mid_wave_eight_slots_early(8, 0, 3, 80, 135)]
-    #[case::mid_wave_eight_slots(8, 0, 3, 80, 145)]
+    #[case::mid_wave_eight_slots(8, 0, 3, 80, 135)]
     #[tokio::test(start_paused = true)]
     async fn saturated_replica_spills_to_comparable_peer(
         #[case] slots: u32,

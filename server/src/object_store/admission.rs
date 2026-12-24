@@ -65,7 +65,7 @@ impl DownloadCaps {
 #[derive(Debug, Clone, Copy)]
 struct PermitRelease {
     acquired_at: Instant,
-    allowance: Option<Duration>,
+    hold_cap: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,20 +158,11 @@ impl ResourcePace {
         let held_dur = Duration::try_from_secs_f64(held).ok()?;
         let slot_interval =
             Duration::try_from_secs_f64(held / f64::from(active_reqs)).unwrap_or_default();
-        let wait = if idle <= held_dur {
-            let remaining = total.saturating_sub(idle);
-            if is_replica && idle >= slot_interval.saturating_mul(2) {
-                remaining.max(held_dur.saturating_sub(idle)).max(idle)
-            } else {
-                remaining
-            }
+        let wait = total.saturating_sub(idle.min(held_dur));
+        let wait = if is_replica && (idle > held_dur || idle >= slot_interval.saturating_mul(2)) {
+            wait.max(held_dur.saturating_sub(idle)).max(idle)
         } else {
-            let behind_active = total.saturating_sub(held_dur);
-            if is_replica {
-                behind_active.max(idle)
-            } else {
-                behind_active
-            }
+            wait
         };
         Some(wait)
     }
@@ -195,7 +186,7 @@ impl Queue {
         &mut self,
         now: Instant,
         held_secs: f64,
-        allowance: Option<Duration>,
+        hold_cap: Option<Duration>,
         req_share: f64,
         byte_share: f64,
     ) {
@@ -204,9 +195,7 @@ impl Queue {
         }
         let dt_secs = self.last_release.map(|last| {
             let raw_dt = now.saturating_duration_since(last);
-            allowance
-                .map_or(raw_dt, |cap| raw_dt.min(cap))
-                .as_secs_f64()
+            hold_cap.map_or(raw_dt, |cap| raw_dt.min(cap)).as_secs_f64()
         });
         self.requests_pace.record(held_secs, dt_secs, req_share);
         self.bytes_pace.record(held_secs, dt_secs, byte_share);
@@ -515,10 +504,9 @@ impl BudgetState {
         let active_byte_share = caps.byte_share(priority, active_bytes);
         let head_bytes = self.queues[Priority::High.index()]
             .front()
-            .or_else(|| {
-                (priority == Priority::Normal)
-                    .then(|| self.queues[Priority::Normal.index()].front())
-                    .flatten()
+            .or_else(|| match priority {
+                Priority::Normal => self.queues[Priority::Normal.index()].front(),
+                Priority::High => None,
             })
             .map_or(0, |waiter| waiter.bytes);
         let min_byte_share = (active_byte_share / f64::from(active_reqs)).max(
@@ -545,12 +533,12 @@ impl BudgetState {
         caps: DownloadCaps,
         priority: Priority,
         bytes: u64,
+        now: Instant,
         latest_start: Instant,
         expected: Option<Duration>,
         paired_global: Option<(Priority, u64)>,
         is_replica: bool,
     ) -> Result<(u64, oneshot::Receiver<WaitGrant>, Instant), DownloadError> {
-        let now = Instant::now();
         let predicted_wait = self
             .predicted_wait(priority, bytes, caps, now, is_replica)
             .unwrap_or_default();
@@ -598,26 +586,22 @@ impl BudgetState {
             let now = Instant::now();
             let raw_held = now.saturating_duration_since(release.acquired_at);
             let held = release
-                .allowance
+                .hold_cap
                 .map_or(raw_held, |cap| raw_held.min(cap))
                 .as_secs_f64();
-            if update_high {
-                self.queues[Priority::High.index()].queue.record_release(
-                    now,
-                    held,
-                    release.allowance,
-                    caps.request_share(Priority::High, 1),
-                    caps.byte_share(Priority::High, bytes),
-                );
-            }
-            if update_normal {
-                self.queues[Priority::Normal.index()].queue.record_release(
-                    now,
-                    held,
-                    release.allowance,
-                    caps.request_share(Priority::Normal, 1),
-                    caps.byte_share(Priority::Normal, bytes),
-                );
+            for (queue_priority, update) in [
+                (Priority::High, update_high),
+                (Priority::Normal, update_normal),
+            ] {
+                if update {
+                    self.queues[queue_priority.index()].queue.record_release(
+                        now,
+                        held,
+                        release.hold_cap,
+                        caps.request_share(queue_priority, 1),
+                        caps.byte_share(queue_priority, bytes),
+                    );
+                }
             }
         }
     }
@@ -737,7 +721,7 @@ impl Drop for DownloadPermit {
                 self.bytes,
                 Some(PermitRelease {
                     acquired_at: self.acquired_at,
-                    allowance: None,
+                    hold_cap: None,
                 }),
             );
         }
@@ -881,6 +865,7 @@ impl DownloadAdmission {
                 self.caps,
                 priority,
                 bytes,
+                Instant::now(),
                 latest_start,
                 expected,
                 None,
@@ -1075,12 +1060,12 @@ pub(super) struct CopyPermit {
     replica: Option<(Arc<DownloadAdmission>, u64, Instant)>,
     /// Caps the recorded hold and drain intervals so transient stalled copies do not poison
     /// wait predictions during recovery.
-    allowance: Option<Duration>,
+    hold_cap: Option<Duration>,
 }
 
 impl CopyPermit {
-    pub(super) fn set_allowance(&mut self, allowance: Duration) {
-        self.allowance = Some(allowance);
+    pub(super) fn set_hold_cap(&mut self, hold_cap: Duration) {
+        self.hold_cap = Some(hold_cap);
     }
 
     pub(super) fn from_global(permit: DownloadPermit) -> Self {
@@ -1091,7 +1076,7 @@ impl CopyPermit {
             global_bytes,
             global_acquired_at,
             replica: None,
-            allowance: None,
+            hold_cap: None,
         }
     }
 
@@ -1109,7 +1094,7 @@ impl CopyPermit {
             global_bytes,
             global_acquired_at: acquired_at,
             replica: Some((replica, replica_bytes, acquired_at)),
-            allowance: None,
+            hold_cap: None,
         }
     }
 
@@ -1125,7 +1110,7 @@ impl CopyPermit {
                 old_bytes,
                 Some(PermitRelease {
                     acquired_at: old_acquired_at,
-                    allowance: self.allowance,
+                    hold_cap: self.hold_cap,
                 }),
             );
         }
@@ -1136,7 +1121,7 @@ impl Drop for CopyPermit {
     fn drop(&mut self) {
         let global_release = Some(PermitRelease {
             acquired_at: self.global_acquired_at,
-            allowance: self.allowance,
+            hold_cap: self.hold_cap,
         });
         if let Some((replica, replica_bytes, replica_acquired_at)) = self.replica.take() {
             release_paired(
@@ -1148,7 +1133,7 @@ impl Drop for CopyPermit {
                 replica_bytes,
                 Some(PermitRelease {
                     acquired_at: replica_acquired_at,
-                    allowance: self.allowance,
+                    hold_cap: self.hold_cap,
                 }),
             );
         } else {
@@ -1247,12 +1232,13 @@ fn step_acquire_copy(
                 charge,
             )));
         }
-        let queued_at = Instant::now();
-        let replica_latest_start = replica_wait_deadline(queued_at, latest_start, replica_patience);
+        let now = Instant::now();
+        let replica_latest_start = replica_wait_deadline(now, latest_start, replica_patience);
         let enqueued = r.try_enqueue_waiter(
             replica_budget.caps,
             Priority::High,
             charge,
+            now,
             replica_latest_start,
             None,
             Some((priority, body_bytes)),
@@ -1280,13 +1266,14 @@ fn step_acquire_copy(
                 charge,
             )));
         }
-        let queued_at = Instant::now();
-        let replica_latest_start = replica_wait_deadline(queued_at, latest_start, replica_patience);
+        let now = Instant::now();
+        let replica_latest_start = replica_wait_deadline(now, latest_start, replica_patience);
         let (id, rx, deadline) = r
             .try_enqueue_waiter(
                 replica_budget.caps,
                 Priority::High,
                 charge,
+                now,
                 replica_latest_start,
                 None,
                 Some((priority, body_bytes)),
@@ -1301,6 +1288,7 @@ fn step_acquire_copy(
             global.caps,
             priority,
             body_bytes,
+            Instant::now(),
             latest_start,
             Some(allowance),
             None,
@@ -2339,7 +2327,7 @@ mod tests {
             caps,
             Some(PermitRelease {
                 acquired_at: t0,
-                allowance: None,
+                hold_cap: None,
             }),
         );
         state.grant_waiters(caps);
@@ -2353,7 +2341,7 @@ mod tests {
             caps,
             Some(PermitRelease {
                 acquired_at: t1,
-                allowance: None,
+                hold_cap: None,
             }),
         );
         state.grant_waiters(caps);
@@ -2981,53 +2969,30 @@ mod tests {
         drop((copy, p_r0, w2));
 
         // Fast High traffic inside High's exclusive reserve does not pollute Normal's hold time
-        // when Normal is at its own cap.
-        let reserved = reserved_admission();
-        let n1 = reserved.try_acquire(Priority::Normal, 50).unwrap();
-        let n2 = reserved.try_acquire(Priority::Normal, 25).unwrap();
-        let n_wait = pin_pending(reserved.acquire(Priority::Normal, 25, late, UNHURRIED)).await;
-        let n_tail = pin_pending(reserved.acquire(Priority::Normal, 75, late, UNHURRIED)).await;
-        sleep(Duration::from_millis(200)).await;
-        drop(n2);
-        let n2 = n_wait.await.unwrap();
-        for _ in 0..10 {
-            let h = reserved.try_acquire(Priority::High, 25).unwrap();
-            sleep(Duration::from_millis(5)).await;
-            drop(h);
+        // when Normal is at or blocked just below its own cap (75 B and 70 B reserved).
+        for first_normal_bytes in [50, 45] {
+            let reserved = reserved_admission();
+            let n1 = reserved
+                .try_acquire(Priority::Normal, first_normal_bytes)
+                .unwrap();
+            let n2 = reserved.try_acquire(Priority::Normal, 25).unwrap();
+            let n_wait = pin_pending(reserved.acquire(Priority::Normal, 25, late, UNHURRIED)).await;
+            let n_tail = pin_pending(reserved.acquire(Priority::Normal, 75, late, UNHURRIED)).await;
+            sleep(Duration::from_millis(200)).await;
+            drop(n2);
+            let n2 = n_wait.await.unwrap();
+            for _ in 0..10 {
+                let h = reserved.try_acquire(Priority::High, 25).unwrap();
+                sleep(Duration::from_millis(5)).await;
+                drop(h);
+            }
+            let predicted = reserved.headroom(Priority::Normal, 75).predicted_wait;
+            assert!(
+                predicted >= Some(Duration::from_millis(350)),
+                "High releases cannot admit a 75 B Normal waiter (n1={first_normal_bytes}), got {predicted:?}"
+            );
+            drop((n1, n2, n_tail));
         }
-        // Normal held 200 ms with 50 ms idle and 150/75 = 2.0 turns ahead -> 350 ms, unaffected by
-        // the ten 5 ms High completions in High's exclusive 25 B reserve.
-        assert_eq!(
-            reserved.headroom(Priority::Normal, 75).predicted_wait,
-            Some(Duration::from_millis(350))
-        );
-        drop((n1, n2, n_tail));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn high_releases_do_not_skew_normal_blocked_just_below_its_cap() {
-        let late = Instant::now() + Duration::from_secs(10);
-        let reserved = reserved_admission();
-        let n1 = reserved.try_acquire(Priority::Normal, 45).unwrap();
-        let n2 = reserved.try_acquire(Priority::Normal, 25).unwrap();
-        let n_wait = pin_pending(reserved.acquire(Priority::Normal, 25, late, UNHURRIED)).await;
-        let n_tail = pin_pending(reserved.acquire(Priority::Normal, 75, late, UNHURRIED)).await;
-        sleep(Duration::from_millis(200)).await;
-        drop(n2);
-        let n2 = n_wait.await.unwrap();
-        for _ in 0..10 {
-            let h = reserved.try_acquire(Priority::High, 25).unwrap();
-            sleep(Duration::from_millis(5)).await;
-            drop(h);
-        }
-        // 70 B Normal active, 150 B ahead -> 150/70 * 200 ms - 50 ms idle ≈ 378 ms, unaffected by
-        // High releases.
-        let predicted = reserved.headroom(Priority::Normal, 75).predicted_wait;
-        assert!(
-            predicted >= Some(Duration::from_millis(350)),
-            "High releases cannot admit a 75 B Normal waiter, got {predicted:?}"
-        );
-        drop((n1, n2, n_tail));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3214,7 +3179,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn allowance_dt_cap_scarcer_resource_and_replica_only_idle_floor() {
+    async fn hold_cap_dt_scarcer_resource_and_replica_only_idle_floor() {
         use super::CopyPermit;
 
         let late = Instant::now() + Duration::from_secs(60);
@@ -3276,7 +3241,7 @@ mod tests {
         });
         let p_a = CopyPermit::from_global(capped.try_acquire(Priority::Normal, 1).unwrap());
         let mut p_b = CopyPermit::from_global(capped.try_acquire(Priority::Normal, 1).unwrap());
-        p_b.set_allowance(Duration::from_millis(100));
+        p_b.set_hold_cap(Duration::from_millis(100));
         let w1 = pin_pending(capped.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
         let w2 = pin_pending(capped.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
         let w3 = pin_pending(capped.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
