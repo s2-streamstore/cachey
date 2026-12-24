@@ -822,6 +822,24 @@ async fn simulation_admission_handles_blips_stuck_slots_and_mixed_sizes() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn simulation_admission_handles_repeated_blips_on_unsized_page_reads() {
+    let mut scenario = scenario_named("s3_standard_admission_blip_load78");
+    scenario.body_bytes = 15 << 20;
+    let mut second = scenario.faults[0].clone();
+    second.start_ms = 5000;
+    second.end_ms = 5300;
+    scenario.faults.push(second);
+    let report = simulate(scenario, 7, false, false).await;
+    assert!(
+        report.completed >= 2300,
+        "completed {} of {} reads: {:?}",
+        report.completed,
+        report.arrivals,
+        report.errors
+    );
+}
+
 #[test]
 fn simulation_scenarios_are_valid() {
     let scenarios = model::scenarios();

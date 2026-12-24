@@ -521,11 +521,7 @@ impl ReplicaOperation<'_> {
     }
 
     fn hold_cap(&self) -> Duration {
-        self.model.hold_cap(
-            self.bytes,
-            self.timeline.announced_body_bytes(),
-            self.unmeasured,
-        )
+        self.model.hold_cap(self.bytes, self.unmeasured)
     }
 
     async fn acquire_admission(&self) -> Result<CopyPermit, AcquireError> {
@@ -592,7 +588,6 @@ impl ReplicaOperation<'_> {
                 () = self.timeline.headers_received(), if !announced => {
                     announced = true;
                     let allowance = self.timeout_allowance();
-                    admission.set_allowance(self.hold_cap());
                     observation.expect(allowance);
                 }
             }

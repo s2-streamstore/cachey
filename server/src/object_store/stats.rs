@@ -203,19 +203,12 @@ impl LatencyModel {
     }
 
     /// Upper bound on a normal copy's hold duration for admission wait estimation, capped near the
-    /// observed median so repeated stalls do not poison the p99-based `timeout_allowance`.
-    pub fn hold_cap(
-        &self,
-        requested_bytes: u64,
-        announced_body_bytes: Option<u64>,
-        unmeasured: Duration,
-    ) -> Duration {
-        let allowance = self.timeout_allowance(requested_bytes, announced_body_bytes, unmeasured);
-        let bytes = announced_body_bytes.unwrap_or(requested_bytes);
-        match self.request.median(bytes) {
-            Some(Median::Observed(median)) if !median.is_zero() => {
-                allowance.min(median.mul_f64(1.25))
-            }
+    /// observed median for `requested_bytes` (the size key that trains `request`) so repeated
+    /// stalls do not poison the p99-based `timeout_allowance`.
+    pub fn hold_cap(&self, requested_bytes: u64, unmeasured: Duration) -> Duration {
+        let allowance = self.timeout_allowance(requested_bytes, None, unmeasured);
+        match self.request.median(requested_bytes) {
+            Some(Median::Observed(median)) => allowance.min(median.mul_f64(1.25)),
             _ => allowance,
         }
     }
@@ -2310,5 +2303,32 @@ mod tests {
             };
             follow_latency(backend, events).await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_cap_uses_observed_median_and_falls_back_when_unobserved() {
+        let stats = ReplicaStats::default();
+        let replica = ReplicaName::new("local").unwrap();
+        for i in 0..100 {
+            let ms = if i % 50 == 25 { 250 } else { 20 };
+            stats.seed(&replica, Sample::from_millis(ms, 4096, 0));
+        }
+        let model = stats.model(&replica);
+        let unmeasured = Duration::from_secs(1);
+
+        // 2% stalls push p99 allowance to 250 ms, while observed median stays 20 ms -> 25 ms cap.
+        assert_eq!(
+            model.timeout_allowance(4096, None, unmeasured),
+            Duration::from_millis(250)
+        );
+        assert_eq!(model.hold_cap(4096, unmeasured), Duration::from_millis(25));
+
+        // Beyond the largest observed size (`Median::Unobserved`), fall back to `timeout_allowance`
+        // rather than under-capping large reads at the 4 KiB median.
+        let large = 16 * MIB;
+        assert_eq!(
+            model.hold_cap(large, unmeasured),
+            model.timeout_allowance(large, None, unmeasured)
+        );
     }
 }

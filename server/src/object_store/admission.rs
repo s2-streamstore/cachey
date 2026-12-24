@@ -161,15 +161,14 @@ impl ResourcePace {
         let wait = if idle <= held_dur {
             let remaining = total.saturating_sub(idle);
             if is_replica && idle >= slot_interval.saturating_mul(2) {
-                remaining.max(held_dur.saturating_sub(idle))
+                remaining.max(held_dur.saturating_sub(idle)).max(idle)
             } else {
                 remaining
             }
         } else {
             let behind_active = total.saturating_sub(held_dur);
             if is_replica {
-                let stall = idle.saturating_sub(held_dur.saturating_sub(slot_interval));
-                behind_active.max(stall)
+                behind_active.max(idle)
             } else {
                 behind_active
             }
@@ -499,10 +498,10 @@ impl BudgetState {
         }
         let (ahead_reqs, ahead_bytes) = self.ahead_for(priority, bytes);
         let needed_reqs = ahead_reqs.saturating_sub(self.free_requests(priority, caps));
-        let needed_bytes = if ahead_bytes > self.free_bytes(priority, caps) {
+        let needed_bytes = if ahead_bytes > caps.limit_bytes(priority) {
             ahead_bytes
         } else {
-            0
+            ahead_bytes.saturating_sub(self.free_bytes(priority, caps))
         };
         let active_req_share = caps.request_share(priority, active_reqs);
         let req_wait = queue.requests_pace.predicted_wait(
@@ -2606,8 +2605,8 @@ mod tests {
             "249 ms ({at_249:?}) > 251 ms ({at_251:?})"
         );
         assert!(
-            (Duration::from_millis(110)..=Duration::from_millis(116)).contains(&at_360),
-            "expected ~114 ms stall at 360 ms, got {at_360:?}"
+            (Duration::from_millis(355)..=Duration::from_millis(365)).contains(&at_360),
+            "expected ~360 ms stall at 360 ms, got {at_360:?}"
         );
         drop((active2, waiters));
     }
@@ -3035,6 +3034,25 @@ mod tests {
     async fn byte_blocked_mixed_sizes_and_small_reads_preserve_byte_wait() {
         let late = Instant::now() + Duration::from_secs(10);
 
+        // 40 B active + 60 B free behind a 70 B head waiter: a 10 B arrival fits in the remaining
+        // 30 B once the 40 B copy finishes (100 ms), rather than charging two turnovers (200 ms).
+        let free_cap = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: 100,
+            max_inflight_requests: 10,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let p0 = free_cap.try_acquire(Priority::Normal, 40).unwrap();
+        let p1 = free_cap.try_acquire(Priority::Normal, 40).unwrap();
+        let w_big = pin_pending(free_cap.acquire(Priority::Normal, 70, late, UNHURRIED)).await;
+        sleep(Duration::from_millis(100)).await;
+        drop(p0);
+        assert_eq!(
+            free_cap.headroom(Priority::Normal, 10).predicted_wait,
+            Some(Duration::from_millis(100))
+        );
+        drop((p1, w_big));
+
         // On a 24 MiB byte-capped replica with 1 × 16 MiB + 10 × 64 KiB active, a 16 MiB head
         // waiter requires a 16 MiB release (~100 ms), not the average 1.5 MiB permit size.
         let ra = ReplicaAdmission::new(
@@ -3112,9 +3130,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn drain_rate_readiness_dt_cap_and_scarcer_resource_selection() {
-        use super::CopyPermit;
-
+    async fn drain_rate_readiness_and_decay_track_stuck_slots() {
         let late = Instant::now() + Duration::from_secs(60);
 
         // Global queue requires `drain_secs >= held` before engaging drain-rate inflation, whereas
@@ -3172,7 +3188,84 @@ mod tests {
             g_stuck_wait >= Duration::from_millis(150),
             "sustained global stuck slots should engage drain rate, got {g_stuck_wait:?}"
         );
-        drop((g_stuck, g_fast, g_waiters, r_stuck, r_fast, r_waiters));
+
+        // Once the 3 stuck slots recover and full 4-slot turnovers resume, drain-rate time decay
+        // brings predictions back down toward the normal ~100 ms hold pace.
+        let mut g_active = g_stuck;
+        g_active.push(g_fast);
+        for _ in 0..5 {
+            g_waiters.extend(
+                pin_pending_n(4, |_| global.acquire(Priority::Normal, 1, late, UNHURRIED)).await,
+            );
+            sleep(Duration::from_millis(100)).await;
+            drop(g_active);
+            g_active = futures::future::join_all(g_waiters.drain(..4))
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        }
+        let g_recovered = global.headroom(Priority::Normal, 1).predicted_wait.unwrap();
+        assert!(
+            g_recovered <= Duration::from_millis(115),
+            "drain rate should decay back to ~100 ms after stuck slots recover, got {g_recovered:?}"
+        );
+        drop((g_active, g_waiters, r_stuck, r_fast, r_waiters));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allowance_dt_cap_scarcer_resource_and_replica_only_idle_floor() {
+        use super::CopyPermit;
+
+        let late = Instant::now() + Duration::from_secs(60);
+        let r0 = ReplicaName::new("r0").unwrap();
+
+        // Mid-wave / idle floor applies only to per-replica queues, never to global shedding.
+        let g_wave = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 4,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let r_wave = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(4),
+                ..ReplicaLimits::default()
+            },
+            None,
+        );
+        let gw1: Vec<_> = (0..4)
+            .map(|_| g_wave.try_acquire(Priority::Normal, 1).unwrap())
+            .collect();
+        let rw1: Vec<_> = (0..4)
+            .map(|_| r_wave.try_acquire(&r0, 1).unwrap())
+            .collect();
+        let gw2_waiters =
+            pin_pending_n(4, |_| g_wave.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
+        let rw2_waiters = pin_pending_n(4, |_| r_wave.acquire(&r0, 1, late)).await;
+        let g_keep = pin_pending(g_wave.acquire(Priority::Normal, 1, late, UNHURRIED)).await;
+        let r_keep = pin_pending(r_wave.acquire(&r0, 1, late)).await;
+        sleep(Duration::from_millis(100)).await;
+        drop((gw1, rw1));
+        let gw2: Vec<_> = futures::future::join_all(gw2_waiters)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let rw2: Vec<_> = futures::future::join_all(rw2_waiters)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            g_wave.headroom(Priority::Normal, 1).predicted_wait,
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            r_wave.headroom(&r0, 1).predicted_wait,
+            Some(Duration::from_millis(60))
+        );
+        drop((gw2, rw2, g_keep, r_keep));
 
         // Allowance caps `dt` as well as `held`, preventing a 1 s stalled release from inflating
         // `drain_secs` past the copy's cap.
