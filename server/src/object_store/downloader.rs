@@ -6503,4 +6503,44 @@ mod tests {
         let out = out.expect("hedges back to freed z0 after requeued final timeout");
         assert_eq!((out.hedged, out.used_replica_idx), (true, 0));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn clustered_cancellations_preserve_spill_routing_to_healthy_peer() {
+        let (dl, _) = capped_downloader(&[("z0", 100), ("z1", 130)], no_hedge_limits(), cap_one());
+        seed_latency(&dl, "z0", 100);
+        seed_latency(&dl, "z1", 130);
+        let z0 = ReplicaName::new("z0").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+        let p0 = ra.try_acquire(&z0, 4096).unwrap();
+        let mut w1 = Box::pin(ra.acquire(&z0, 4096, deadline));
+        let mut w2 = Box::pin(ra.acquire(&z0, 4096, deadline));
+        let mut cancels: Vec<_> = (0..20)
+            .map(|_| Box::pin(ra.acquire(&z0, 4096, deadline)))
+            .collect();
+        let mut keep = Box::pin(ra.acquire(&z0, 4096, deadline));
+        for w in [&mut w1, &mut w2]
+            .into_iter()
+            .chain(cancels.iter_mut())
+            .chain([&mut keep])
+        {
+            assert!(futures::poll!(w.as_mut()).is_pending());
+        }
+
+        // Establish 100 ms grant pace on z0, then cancel 20 queued waiters leaving 1 waiter
+        // (`predicted_wait = 200 ms`, effective latency 300 ms > z1's 195 ms locality-adjusted).
+        drop(p0);
+        let p1 = w1.await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        drop(p1);
+        let p2 = w2.await.unwrap();
+        drop(cancels);
+
+        let out = read_sized(&dl, &["z0", "z1"], "spilled", 4096, Some(4096))
+            .await
+            .expect("spills to z1 instead of queueing on saturated z0");
+        assert_eq!(out.used_replica_idx, 1);
+        drop((p2, keep));
+    }
 }
