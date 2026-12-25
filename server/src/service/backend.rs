@@ -92,6 +92,23 @@ impl RegisteredBackend {
         self
     }
 
+    /// Set the minimum latency margin a non-preferred replica (after the first) must beat the
+    /// preferred replica by before Cachey shifts primary routing or admission spillover away from
+    /// the preferred replica.
+    ///
+    /// Non-preferred replicas are evaluated with a locality penalty of
+    /// `max(latency / 2, margin)`. Defaults to
+    /// [`DEFAULT_REPLICA_LOCALITY_MARGIN`](crate::object_store::DEFAULT_REPLICA_LOCALITY_MARGIN)
+    /// (3 ms), which preserves pure 1.5× routing above 6 ms while preventing minor jitter on
+    /// low-latency stores from drifting reads cross-AZ. Raise the margin for stricter locality or
+    /// set [`Duration::ZERO`] for pure 1.5× relative preference; errors, overload, infeasibility,
+    /// deadline rescues, and sustained local saturation still fail over promptly.
+    #[must_use]
+    pub fn with_replica_locality_margin(mut self, margin: Duration) -> Self {
+        self.download_policy.replica_locality_margin = Some(margin);
+        self
+    }
+
     /// Set optional per-replica concurrency and byte admission limits for this backend.
     ///
     /// Copies wait for per-replica capacity before replica deadlines, latency observation, and

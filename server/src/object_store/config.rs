@@ -4,6 +4,14 @@ use aws_sdk_s3::config::{retry::RetryConfig, timeout::TimeoutConfig};
 
 use crate::types::{DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT, normal_priority_cap};
 
+/// Default minimum latency margin applied to non-preferred replicas (after the first).
+///
+/// Peers are evaluated with a locality penalty of `max(latency / 2, margin)`. At 3 ms this
+/// preserves pure 1.5× routing for peers above 6 ms (such as S3 Standard and typical S3 Express
+/// reads) while preventing minor sub-millisecond or low-millisecond jitter from drifting reads
+/// cross-AZ on fast stores.
+pub const DEFAULT_REPLICA_LOCALITY_MARGIN: Duration = Duration::from_millis(3);
+
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadLimits {
     /// Shared timeout for a download's copies to one replica, from first admission through
@@ -41,6 +49,7 @@ pub(crate) struct DownloadPolicy {
     pub replica_timeout: Duration,
     pub download_timeout: Duration,
     pub hedge_budget_percent: u8,
+    pub replica_locality_margin: Duration,
 }
 
 impl Default for DownloadPolicy {
@@ -145,6 +154,7 @@ pub(crate) struct DownloadPolicyOverrides {
     pub replica_timeout: Option<Duration>,
     pub download_timeout: Option<Duration>,
     pub hedge_budget_percent: Option<u8>,
+    pub replica_locality_margin: Option<Duration>,
     pub replica_limits: Option<ReplicaLimits>,
 }
 
@@ -156,6 +166,9 @@ impl DownloadPolicyOverrides {
             hedge_budget_percent: self
                 .hedge_budget_percent
                 .unwrap_or(base.hedge_budget_percent),
+            replica_locality_margin: self
+                .replica_locality_margin
+                .unwrap_or(base.replica_locality_margin),
         }
     }
 }
@@ -166,6 +179,7 @@ impl DownloadLimits {
             replica_timeout: self.replica_timeout,
             download_timeout: self.download_timeout,
             hedge_budget_percent: self.hedge_budget_percent,
+            replica_locality_margin: DEFAULT_REPLICA_LOCALITY_MARGIN,
         }
     }
 
@@ -505,6 +519,31 @@ mod tests {
                 .merged_retry_config(None)
                 .expect("retry overrides are set");
             assert_eq!(merged.max_attempts(), expected, "{requested}");
+        }
+    }
+
+    #[test]
+    fn download_policy_overrides_apply_replica_locality_margin() {
+        let base = super::DownloadPolicy::default();
+        assert_eq!(
+            base.replica_locality_margin,
+            super::DEFAULT_REPLICA_LOCALITY_MARGIN
+        );
+
+        let inherited = super::DownloadPolicyOverrides::default().apply(base);
+        assert_eq!(inherited, base);
+
+        for margin in [Duration::ZERO, Duration::from_millis(10), Duration::MAX] {
+            let overridden = super::DownloadPolicyOverrides {
+                replica_locality_margin: Some(margin),
+                ..super::DownloadPolicyOverrides::default()
+            }
+            .apply(base);
+            assert_eq!(overridden.replica_locality_margin, margin);
+            assert_eq!(overridden.replica_timeout, base.replica_timeout);
+            assert_eq!(overridden.download_timeout, base.download_timeout);
+            assert_eq!(overridden.hedge_budget_percent, base.hedge_budget_percent);
+            overridden.validate().expect("valid overridden policy");
         }
     }
 }

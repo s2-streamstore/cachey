@@ -98,6 +98,7 @@ async fn serve(local: impl cachey::object_store::Backend) -> eyre::Result<()> {
     let low_latency = RegisteredBackend::new("local", local)
         .with_replica_timeout(Duration::from_millis(250))
         .with_download_timeout(Duration::from_secs(2))
+        .with_replica_locality_margin(Duration::from_millis(10))
         .with_replica_limits(ReplicaLimits {
             max_inflight_requests: Some(64),
             max_inflight_bytes: Some(128 * 1024 * 1024),
@@ -109,6 +110,7 @@ async fn serve(local: impl cachey::object_store::Backend) -> eyre::Result<()> {
 }
 ```
 
+- `with_replica_locality_margin(Duration)` overrides the minimum latency penalty (`max(latency / 2, margin)`, default `3 ms` via `DEFAULT_REPLICA_LOCALITY_MARGIN`) applied to non-preferred replicas (after the first) during primary routing, admission spillover, and peer recovery probing. Raise it for stricter AZ stickiness on low-latency stores or set `Duration::ZERO` for pure 1.5× routing; errors, overload, infeasibility, deadline rescues, and sustained local queues still fail over promptly.
 - `with_replica_limits(ReplicaLimits)` caps active copies and reserved bytes (expected body bytes plus `per_request_overhead_bytes`) per replica independently of the shared global `DownloadLimits`. Queueing runs before replica deadlines, latency observation, and hedging start, and saturated replicas steer bursts to healthy feasible peers with headroom. Note: paged reads omitting `C0-Object-Size` are admitted at `PAGE_SIZE` (16 MiB), so backends setting `max_inflight_bytes < PAGE_SIZE + per_request_overhead_bytes` must require a bounded `C0-Object-Size` in `prepare_request`.
 
 - `with_cache_tier(CacheTier::MemoryOnly)` keeps reads in memory only: misses skip disk and evicted entries are dropped. Set this for low-latency or short-lived backends such as S3 Express.
