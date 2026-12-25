@@ -92,6 +92,21 @@ impl RegisteredBackend {
         self
     }
 
+    /// Set the minimum latency margin a non-preferred replica (after the first) must beat the
+    /// preferred replica by before Cachey shifts primary routing or admission spillover away from
+    /// the preferred replica.
+    ///
+    /// Non-preferred replicas are evaluated with a locality penalty of
+    /// `max(latency / 2, margin)`. Defaults to [`Duration::ZERO`] (pure 1.5× relative preference).
+    /// Low-latency backends (such as sub-millisecond local stores) can set a floor to avoid
+    /// cross-AZ drift from minor latency jitter while still failing over immediately on errors,
+    /// overload, infeasibility, or sustained local saturation.
+    #[must_use]
+    pub fn with_replica_locality_margin(mut self, margin: Duration) -> Self {
+        self.download_policy.replica_locality_margin = Some(margin);
+        self
+    }
+
     /// Set optional per-replica concurrency and byte admission limits for this backend.
     ///
     /// Copies wait for per-replica capacity before replica deadlines, latency observation, and

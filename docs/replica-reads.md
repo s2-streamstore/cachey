@@ -10,7 +10,7 @@ Cachey compares replicas in this order.
 
 1. **Feasibility** depends on whether the predicted request p99 at the requested size fits within both the remaining download time and `replica_timeout`. Replicas without measurements count as feasible.
 2. **Health** favors healthy replicas. Among deprioritized replicas, the lower `error_rate` wins.
-3. **Routing latency** favors the lowest effective latency estimate after a 1.5× locality adjustment for peers after the first replica. When [`ReplicaLimits`](../server/src/object_store/config.rs) is configured and a replica is at capacity, Cachey adds its [spill wait estimate](#queueing-policy)—or `max(raw_latency × (waiting + 1) / max(active, 1), oldest_waiter_age)` before timing is observed—so microbursts stay local while sustained queues and stalled replicas spill promptly to comparable peers without routing to a much slower replica. Ties (including cold starts) favor immediate headroom and shorter queue depth.
+3. **Routing latency** favors the lowest effective latency estimate after a locality penalty of `max(latency / 2, replica_locality_margin)` for peers after the first replica (default `replica_locality_margin` is `0`, giving a pure 1.5× multiplier; backends can raise the minimum margin via `RegisteredBackend::with_replica_locality_margin`). When [`ReplicaLimits`](../server/src/object_store/config.rs) is configured and a replica is at capacity, Cachey adds its [spill wait estimate](#queueing-policy)—or `max(raw_latency × (waiting + 1) / max(active, 1), oldest_waiter_age)` before timing is observed—so microbursts stay local while sustained queues and stalled replicas spill promptly to comparable peers without routing to a much slower replica. Ties (including cold starts between equally ranked replicas) favor immediate headroom and shorter queue depth.
 4. **Client order** breaks ties.
 
 All supplied replicas remain eligible for fallback.
@@ -108,7 +108,7 @@ Hedges and retries use separate budgets shared across all registered clients and
 | `--high-priority-reserve-percent` | 25% reserved for `Priority::High` backends when both priority classes are registered |
 | `--hedge-budget-percent` | 5% |
 
-Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_replica_limits`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
+Rust callers configure service defaults and shared admission limits through `DownloadLimits` and `ResponseLimits`, and can configure per-backend overrides via `RegisteredBackend::with_replica_timeout`, `RegisteredBackend::with_download_timeout`, `RegisteredBackend::with_hedge_budget_percent`, `RegisteredBackend::with_replica_locality_margin`, `RegisteredBackend::with_replica_limits`, `RegisteredBackend::with_cache_tier`, and `RegisteredBackend::with_priority`.
 
 ### Capacity reservations
 

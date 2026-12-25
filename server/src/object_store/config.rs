@@ -41,6 +41,7 @@ pub(crate) struct DownloadPolicy {
     pub replica_timeout: Duration,
     pub download_timeout: Duration,
     pub hedge_budget_percent: u8,
+    pub replica_locality_margin: Duration,
 }
 
 impl Default for DownloadPolicy {
@@ -145,6 +146,7 @@ pub(crate) struct DownloadPolicyOverrides {
     pub replica_timeout: Option<Duration>,
     pub download_timeout: Option<Duration>,
     pub hedge_budget_percent: Option<u8>,
+    pub replica_locality_margin: Option<Duration>,
     pub replica_limits: Option<ReplicaLimits>,
 }
 
@@ -156,6 +158,9 @@ impl DownloadPolicyOverrides {
             hedge_budget_percent: self
                 .hedge_budget_percent
                 .unwrap_or(base.hedge_budget_percent),
+            replica_locality_margin: self
+                .replica_locality_margin
+                .unwrap_or(base.replica_locality_margin),
         }
     }
 }
@@ -166,6 +171,7 @@ impl DownloadLimits {
             replica_timeout: self.replica_timeout,
             download_timeout: self.download_timeout,
             hedge_budget_percent: self.hedge_budget_percent,
+            replica_locality_margin: Duration::ZERO,
         }
     }
 
@@ -506,5 +512,37 @@ mod tests {
                 .expect("retry overrides are set");
             assert_eq!(merged.max_attempts(), expected, "{requested}");
         }
+    }
+
+    #[test]
+    fn download_policy_overrides_apply_replica_locality_margin() {
+        let base = super::DownloadPolicy::default();
+        assert_eq!(base.replica_locality_margin, Duration::ZERO);
+
+        let inherited = super::DownloadPolicyOverrides::default().apply(base);
+        assert_eq!(inherited, base);
+
+        let overridden = super::DownloadPolicyOverrides {
+            replica_locality_margin: Some(Duration::from_millis(10)),
+            ..super::DownloadPolicyOverrides::default()
+        }
+        .apply(base);
+        assert_eq!(
+            overridden.replica_locality_margin,
+            Duration::from_millis(10)
+        );
+        assert_eq!(overridden.replica_timeout, base.replica_timeout);
+        assert_eq!(overridden.download_timeout, base.download_timeout);
+        assert_eq!(overridden.hedge_budget_percent, base.hedge_budget_percent);
+        overridden.validate().expect("valid overridden policy");
+
+        let max_margin = super::DownloadPolicyOverrides {
+            replica_locality_margin: Some(Duration::MAX),
+            ..super::DownloadPolicyOverrides::default()
+        }
+        .apply(base);
+        max_margin
+            .validate()
+            .expect("Duration::MAX locality margin is valid");
     }
 }

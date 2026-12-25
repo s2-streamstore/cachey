@@ -239,7 +239,10 @@ async fn run<B: Backend<Request = ()>>(
             let downloader = match scenario.replica_limits() {
                 Some(limits) => downloader.with_replica_limits(limits).unwrap(),
                 None => downloader,
-            };
+            }
+            .with_replica_locality_margin(Duration::from_millis(
+                scenario.replica_locality_margin_ms,
+            ));
             let high_downloader = downloader.with_priority(Priority::High);
             let epoch = backend.state.lock().epoch;
             controls.reset(epoch);
@@ -1066,6 +1069,76 @@ async fn simulation_records_retry_global_then_global_shed_as_queued_timeout() {
     assert!(
         queued_timeout,
         "RetryGlobal bounce followed by global shed must record queued_admission_timeout"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_replica_locality_margin_eliminates_low_latency_drift_while_preserving_failover()
+{
+    let base = Scenario {
+        name: "low_latency_local_preference".to_owned(),
+        delivery: model::Delivery::Buffered,
+        duration_ms: 4_000,
+        interval_ms: 20,
+        burst: 2,
+        warmup_per_replica: 16,
+        body_bytes: 128 * 1024,
+        jitter_percent: 20,
+        replicas: vec![
+            model::Replica {
+                headers_ms: 2,
+                ..model::Replica::default()
+            },
+            model::Replica {
+                headers_ms: 1,
+                ..model::Replica::default()
+            },
+        ],
+        replica_timeout_ms: 250,
+        download_timeout_ms: 2_000,
+        hedge_percent: 0,
+        ..Scenario::default()
+    };
+
+    // Without a locality floor, 1 ms peer (1.5 ms adjusted) displaces 2 ms healthy local.
+    let without_margin = simulate(base.clone(), 7, false, false).await;
+    assert_eq!(without_margin.completed, without_margin.arrivals);
+    assert!(
+        without_margin.primary_by_replica[1] > without_margin.arrivals / 2,
+        "expected cross-AZ drift without locality margin: {without_margin:?}"
+    );
+
+    // With a 10 ms locality margin, healthy reads stay 100% local on replica-0.
+    let with_margin = Scenario {
+        replica_locality_margin_ms: 10,
+        ..base.clone()
+    };
+    let healthy_report = simulate(with_margin.clone(), 7, false, false).await;
+    assert_eq!(healthy_report.completed, healthy_report.arrivals);
+    assert_eq!(
+        healthy_report.primary_by_replica[0],
+        healthy_report.arrivals
+    );
+    assert_eq!(healthy_report.wins_by_replica[1], 0);
+
+    // A genuine slowdown on replica-0 (> peer + margin) still shifts primary reads to replica-1.
+    let degraded = Scenario {
+        faults: vec![model::Fault {
+            start_ms: 1_000,
+            end_ms: 3_500,
+            replicas: vec![0],
+            kind: model::FaultKind::Slow,
+            probability_ppm: 1_000_000,
+            duration_ms: 25,
+            ..model::Fault::default()
+        }],
+        ..with_margin
+    };
+    let degraded_report = simulate(degraded, 7, false, false).await;
+    assert_eq!(degraded_report.completed, degraded_report.arrivals);
+    assert!(
+        degraded_report.wins_by_replica[1] > 100,
+        "expected failover to replica-1 during genuine local slowdown: {degraded_report:?}"
     );
 }
 

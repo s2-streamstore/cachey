@@ -2408,9 +2408,11 @@ mod tests {
             RegisteredBackend::new("tight", TestBackend::default())
                 .with_replica_timeout(Duration::from_millis(1))
                 .with_download_timeout(Duration::from_millis(1))
-                .with_hedge_budget_percent(0),
+                .with_hedge_budget_percent(0)
+                .with_replica_locality_margin(Duration::ZERO),
             RegisteredBackend::new("full_hedge", TestBackend::default())
-                .with_hedge_budget_percent(100),
+                .with_hedge_budget_percent(100)
+                .with_replica_locality_margin(Duration::MAX),
         ] {
             service_with_backends(ByteSize::mib(16), vec![backend]).expect("valid boundary limits");
         }
@@ -2763,6 +2765,120 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{backend}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_backend_replica_locality_margin_is_isolated() {
+        #[derive(Debug)]
+        struct DynamicDelayBackend {
+            delays: Arc<parking_lot::Mutex<std::collections::HashMap<String, Duration>>>,
+        }
+
+        impl Backend for DynamicDelayBackend {
+            type Config = ();
+            type Replica = ();
+            type Request = ();
+
+            fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+                self.delays.lock().contains_key(name.as_ref()).then_some(())
+            }
+
+            fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+                Ok(())
+            }
+
+            async fn read(
+                &self,
+                request: ReadRequest<'_, Self>,
+            ) -> Result<ObjectPiece, DownloadError> {
+                let delay = self.delays.lock()[request.replica_name.as_ref()];
+                tokio::time::sleep(delay).await;
+                Ok(ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
+            }
+        }
+
+        let delays = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
+            ("az5".to_owned(), Duration::from_millis(2)),
+            ("az6".to_owned(), Duration::from_millis(1)),
+        ])));
+        let service = CacheyService::new(
+            ServiceConfig {
+                backends: vec![
+                    RegisteredBackend::new(
+                        "s3",
+                        DynamicDelayBackend {
+                            delays: Arc::clone(&delays),
+                        },
+                    )
+                    .with_hedge_budget_percent(0),
+                    RegisteredBackend::new(
+                        "native",
+                        DynamicDelayBackend {
+                            delays: Arc::clone(&delays),
+                        },
+                    )
+                    .with_hedge_budget_percent(0)
+                    .with_replica_locality_margin(Duration::from_millis(10)),
+                ],
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(16),
+                    ..CacheConfig::default()
+                },
+                download_limits: DownloadLimits::default(),
+                response_limits: ResponseLimits::default(),
+            },
+            axum_server::Handle::new(),
+        )
+        .unwrap();
+
+        let fetch = |backend: &'static str, key: &str, replicas: &[&str]| {
+            let service = service.clone();
+            let req = exact_fetch_request(Some(backend), "locality-isolation", key, replicas);
+            async move {
+                let chunks = service
+                    .get(req, NonZeroUsize::MIN)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                chunks[0].replica.to_string()
+            }
+        };
+
+        // Warm both replicas on both backends.
+        for backend in ["s3", "native"] {
+            assert_eq!(
+                fetch(backend, &format!("{backend}-warm-az5"), &["az5"]).await,
+                "az5"
+            );
+            assert_eq!(
+                fetch(backend, &format!("{backend}-warm-az6"), &["az6"]).await,
+                "az6"
+            );
+        }
+
+        // Default backend flips to faster peer (1 ms * 1.5 = 1.5 ms < 2 ms); native stays local
+        // because 1 ms + 10 ms = 11 ms > 2 ms.
+        assert_eq!(fetch("s3", "s3-probe", &["az5", "az6"]).await, "az6");
+        assert_eq!(
+            fetch("native", "native-probe", &["az5", "az6"]).await,
+            "az5"
+        );
+
+        // Once az5 genuinely degrades past az6 + margin (20 ms > 11 ms), native shifts to az6.
+        delays
+            .lock()
+            .insert("az5".to_owned(), Duration::from_millis(20));
+        let mut shifted = false;
+        for i in 0..32 {
+            if fetch("native", &format!("native-degraded-{i}"), &["az5", "az6"]).await == "az6" {
+                shifted = true;
+                break;
+            }
+        }
+        assert!(
+            shifted,
+            "native backend must shift to az6 when az5 degrades"
+        );
     }
 
     #[test]

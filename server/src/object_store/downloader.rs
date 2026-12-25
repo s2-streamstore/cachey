@@ -701,6 +701,17 @@ impl<B: Backend> Downloader<B> {
             .await
     }
 
+    /// Set the minimum latency margin a non-preferred replica (after the first) must beat the
+    /// preferred replica by before routing switches away on latency or admission queue wait.
+    ///
+    /// Peers after the first replica are penalized by `max(latency / 2, margin)`. Defaults to
+    /// [`Duration::ZERO`] (pure 1.5× relative preference).
+    #[must_use]
+    pub fn with_replica_locality_margin(mut self, margin: Duration) -> Self {
+        self.scheduler.policy.replica_locality_margin = margin;
+        self
+    }
+
     /// Configure optional per-replica concurrency and byte admission limits on this downloader.
     pub fn with_replica_limits(mut self, limits: ReplicaLimits) -> eyre::Result<Self> {
         limits.validate()?;
@@ -739,8 +750,12 @@ impl<B: Backend> Downloader<B> {
     pub(super) fn with_test_limits(mut self, mut limits: DownloadLimits) -> eyre::Result<Self> {
         limits.validate()?;
         limits.high_priority_reserve_percent = 0;
+        let replica_locality_margin = self.scheduler.policy.replica_locality_margin;
         let resources = DownloadResources::new(limits, self.scheduler.shared.throughput.clone())?;
-        self.scheduler.policy = resources.default_policy;
+        self.scheduler.policy = DownloadPolicy {
+            replica_locality_margin,
+            ..resources.default_policy
+        };
         self.scheduler.attempt_budget = resources.attempt_budget.clone();
         self.scheduler.shared = resources;
         Ok(self)
@@ -2314,6 +2329,7 @@ mod tests {
                 replica_timeout: Some(Duration::from_millis(250)),
                 download_timeout: native_download_timeout,
                 hedge_budget_percent: None,
+                replica_locality_margin: None,
                 replica_limits: None,
             };
             let native = Downloader {
@@ -5965,6 +5981,133 @@ mod tests {
             w.abort();
         }
         drop(holds);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_locality_margin_retains_local_reads_and_spills_deep_queue_or_failure() {
+        let margin = Duration::from_millis(10);
+        let (dl, backend) = capped_downloader(
+            &[("z0", 2), ("z1", 1)],
+            no_hedge_limits(),
+            ReplicaLimits {
+                max_inflight_requests: Some(8),
+                ..ReplicaLimits::default()
+            },
+        );
+        let dl = dl.with_replica_locality_margin(margin);
+        read_sized(&dl, &["z0"], "warm-lm-z0", 4096, Some(4096))
+            .await
+            .unwrap();
+        read_sized(&dl, &["z1"], "warm-lm-z1", 4096, Some(4096))
+            .await
+            .unwrap();
+
+        // Healthy local (2 ms) stays primary despite faster remote peer (1 ms -> 11 ms adjusted).
+        let z1_before = backend.calls("z1");
+        for i in 0..8 {
+            let out = read_sized(&dl, &["z0", "z1"], format!("local-{i}"), 4096, Some(4096))
+                .await
+                .unwrap();
+            assert_eq!((out.primary_replica_idx, out.used_replica_idx), (0, 0));
+        }
+        assert_eq!(backend.calls("z1"), z1_before);
+
+        // Brief microburst when z0 is full (estimated wait 2 ms / 8 = 0.25 ms < 9 ms remaining
+        // locality margin) stays local.
+        let z0 = ReplicaName::new("z0").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let mut holds: Vec<_> = (0..8).map(|_| ra.try_acquire(&z0, 4096).unwrap()).collect();
+        let hold_to_drop = holds.pop().unwrap();
+        let (micro, ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "lm-microburst", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(1)).await;
+                drop(hold_to_drop);
+            }
+        );
+        assert_eq!(
+            (micro.unwrap().used_replica_idx, backend.calls("z1")),
+            (0, z1_before)
+        );
+
+        // Deep queue exceeding the locality margin (wait = 2 ms * 48 / 8 = 12 ms -> 14 ms > 11 ms)
+        // spills immediately to z1.
+        holds.push(ra.try_acquire(&z0, 4096).unwrap());
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let waiters: Vec<_> = (0..47)
+            .map(|_| {
+                let (ra, z0) = (Arc::clone(&ra), z0.clone());
+                tokio::spawn(async move { ra.acquire(&z0, 4096, wait_deadline).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let spilled = read_sized(&dl, &["z0", "z1"], "lm-deep-queue", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(
+            (spilled.primary_replica_idx, spilled.used_replica_idx),
+            (1, 1)
+        );
+        for w in waiters {
+            w.abort();
+            let _ = w.await;
+        }
+        drop(holds);
+
+        // Backend failure on z0 immediately fails over to z1 and deprioritizes z0.
+        backend.set_fail(Some("z0"));
+        let failed_over = read_sized(&dl, &["z0", "z1"], "lm-fail-1", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                failed_over.primary_replica_idx,
+                failed_over.used_replica_idx
+            ),
+            (0, 1)
+        );
+        let next = read_sized(&dl, &["z0", "z1"], "lm-fail-2", 4096, Some(4096))
+            .await
+            .unwrap();
+        assert_eq!((next.primary_replica_idx, next.used_replica_idx), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_locality_margin_does_not_delay_early_hedging_on_stalled_local() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 200), ("z1", 1)],
+            DownloadLimits {
+                replica_timeout: Duration::from_millis(250),
+                download_timeout: Duration::from_secs(2),
+                hedge_budget_percent: 100,
+                ..DownloadLimits::default()
+            },
+            ReplicaLimits::default(),
+        );
+        let dl = dl.with_replica_locality_margin(Duration::from_millis(10));
+        seed_latency(&dl, "z0", 2);
+        seed_latency(&dl, "z1", 1);
+
+        // z0 stays primary (1 ms + 10 ms > 2 ms), but when z0 stalls, early hedging fires at
+        // z0's 2 ms first-byte hedge delay and completes via z1 well before the 10 ms margin.
+        let rescued = read_sized(&dl, &["z0", "z1"], "stalled", 4, Some(4))
+            .await
+            .unwrap();
+        assert_eq!(
+            (rescued.primary_replica_idx, rescued.used_replica_idx),
+            (0, 1)
+        );
+        assert!(rescued.hedged);
+        assert!(
+            rescued
+                .hedge
+                .is_some_and(|hedge| !hedge.same_replica && hedge.won)
+        );
+        assert!(
+            rescued.latency < Duration::from_millis(10),
+            "early hedge should rescue stalled local well before locality margin: {:?}",
+            rescued.latency
+        );
     }
 
     #[tokio::test(start_paused = true)]

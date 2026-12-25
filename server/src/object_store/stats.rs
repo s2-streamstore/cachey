@@ -599,6 +599,26 @@ pub struct ReplicaStats {
     by_replica: Arc<DashMap<ReplicaName, Arc<Mutex<ReplicaHistory>>>>,
 }
 
+/// Locality-adjusted routing cost in nanoseconds. Stored as `u128` so even `Duration::MAX`
+/// locality margins never saturate and always preserve latency ordering among non-preferred peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RoutingCost(u128);
+
+impl RoutingCost {
+    fn locality_adjusted(latency: Duration, index: usize, min_margin: Duration) -> Self {
+        let nanos = latency.as_nanos();
+        if index == 0 {
+            Self(nanos)
+        } else {
+            Self(nanos + (nanos / 2).max(min_margin.as_nanos()))
+        }
+    }
+
+    fn add_duration(self, duration: Duration) -> Self {
+        Self(self.0 + duration.as_nanos())
+    }
+}
+
 struct ReplicaSnapshot {
     stats: Arc<Mutex<ReplicaHistory>>,
     model: LatencyModel,
@@ -609,7 +629,7 @@ struct ReplicaSnapshot {
     tail: Option<Duration>,
     /// Pre-locality routing latency estimate (used to estimate queue wait when saturated).
     raw_latency: Duration,
-    latency: Duration,
+    routing_cost: RoutingCost,
     deprioritized: bool,
     error_rate: f64,
     overloaded: bool,
@@ -655,7 +675,7 @@ impl RoutingSnapshot {
         let left_stats = &self.replicas[left];
         let right_stats = &self.replicas[right];
         self.compare_base(left, right, remaining)
-            .then_with(|| (left_stats.latency, left).cmp(&(right_stats.latency, right)))
+            .then_with(|| (left_stats.routing_cost, left).cmp(&(right_stats.routing_cost, right)))
     }
 
     fn estimated_wait(raw_latency: Duration, headroom: ReplicaHeadroom) -> Duration {
@@ -666,14 +686,14 @@ impl RoutingSnapshot {
         })
     }
 
-    fn effective_latency(&self, index: usize) -> Duration {
+    fn effective_cost(&self, index: usize) -> RoutingCost {
         let stats = &self.replicas[index];
         if stats.headroom.has_headroom {
-            return stats.latency;
+            return stats.routing_cost;
         }
         stats
-            .latency
-            .saturating_add(Self::estimated_wait(stats.raw_latency, stats.headroom))
+            .routing_cost
+            .add_duration(Self::estimated_wait(stats.raw_latency, stats.headroom))
     }
 
     /// Whether spilling to `candidate` is preferable to queuing on `full_primary` given its
@@ -687,14 +707,17 @@ impl RoutingSnapshot {
         if full_headroom.has_headroom {
             return false;
         }
-        let candidate_cost = self.effective_latency(candidate);
+        let candidate_cost = self.effective_cost(candidate);
         let primary = &self.replicas[full_primary];
-        let wait_cost = primary
-            .latency
-            .saturating_add(Self::estimated_wait(primary.raw_latency, full_headroom));
-        // At cold start (`wait_cost == 0`, `candidate_cost == 0`), spill to an unmeasured peer
-        // rather than piling onto one replica.
-        candidate_cost < wait_cost || (wait_cost.is_zero() && candidate_cost.is_zero())
+        let wait = Self::estimated_wait(primary.raw_latency, full_headroom);
+        let wait_cost = primary.routing_cost.add_duration(wait);
+        // At cold start (unmeasured peers with no observed wait yet and equal locality-adjusted
+        // cost), spill to an unmeasured peer rather than piling onto one replica.
+        candidate_cost < wait_cost
+            || (wait.is_zero()
+                && primary.raw_latency.is_zero()
+                && self.replicas[candidate].raw_latency.is_zero()
+                && candidate_cost == wait_cost)
     }
 
     fn compare(&self, left: usize, right: usize, remaining: Duration) -> std::cmp::Ordering {
@@ -702,17 +725,17 @@ impl RoutingSnapshot {
         let right_stats = &self.replicas[right];
         self.compare_base(left, right, remaining).then_with(|| {
             (
-                self.effective_latency(left),
+                self.effective_cost(left),
                 !left_stats.headroom.has_headroom,
                 left_stats.headroom.waiting,
-                left_stats.latency,
+                left_stats.routing_cost,
                 left,
             )
                 .cmp(&(
-                    self.effective_latency(right),
+                    self.effective_cost(right),
                     !right_stats.headroom.has_headroom,
                     right_stats.headroom.waiting,
-                    right_stats.latency,
+                    right_stats.routing_cost,
                     right,
                 ))
         })
@@ -881,7 +904,11 @@ impl RoutingSnapshot {
                 && stats.active == 0
                 && now >= stats.probe_after
                 && (index == 0
-                    || locality_adjusted(snapshot.median.unwrap_or_default(), index) < best.latency)
+                    || RoutingCost::locality_adjusted(
+                        snapshot.median.unwrap_or_default(),
+                        index,
+                        self.policy.replica_locality_margin,
+                    ) < best.routing_cost)
             {
                 stats.probing = true;
                 return (
@@ -1001,7 +1028,11 @@ impl ReplicaStats {
                         median: median.map(Median::value),
                         tail,
                         raw_latency: latency,
-                        latency: locality_adjusted(latency, index),
+                        routing_cost: RoutingCost::locality_adjusted(
+                            latency,
+                            index,
+                            policy.replica_locality_margin,
+                        ),
                         deprioritized: stats.deprioritized,
                         error_rate: stats.error_rate(now),
                         overloaded: now < stats.overload_until,
@@ -1081,14 +1112,6 @@ impl ReplicaStats {
     }
 }
 
-fn locality_adjusted(latency: Duration, index: usize) -> Duration {
-    if index == 0 {
-        latency
-    } else {
-        latency.saturating_add(latency / 2)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1151,8 +1174,33 @@ mod tests {
         stats.snapshot(replicas, 4, DownloadPolicy::default(), None)
     }
 
+    fn snapshot_with_margin(
+        stats: &ReplicaStats,
+        replicas: &ReplicaList,
+        margin: Duration,
+    ) -> RoutingSnapshot {
+        stats.snapshot(
+            replicas,
+            4,
+            DownloadPolicy {
+                replica_locality_margin: margin,
+                ..DownloadPolicy::default()
+            },
+            None,
+        )
+    }
+
     fn best(stats: &ReplicaStats, replicas: &ReplicaList, remaining: Duration) -> Option<usize> {
         snapshot(stats, replicas).best(|_| true, remaining)
+    }
+
+    fn best_with_margin(
+        stats: &ReplicaStats,
+        replicas: &ReplicaList,
+        margin: Duration,
+        remaining: Duration,
+    ) -> Option<usize> {
+        snapshot_with_margin(stats, replicas, margin).best(|_| true, remaining)
     }
 
     fn best_at(stats: &ReplicaStats, replicas: &ReplicaList, bytes: u64) -> Option<usize> {
@@ -1179,6 +1227,237 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_locality_margin_protects_low_latency_local_and_preserves_relative_factor() {
+        let replicas = replicas();
+        let margin = Duration::from_millis(10);
+
+        // Sub-ms / low-ms Capacitor-like jitter (1.6 ms local vs 1.05 ms peer):
+        // default 1.5x flips to peer (1.05 * 1.5 = 1.575 < 1.6), while a 10 ms floor stays local.
+        let stats = ReplicaStats::default();
+        stats.seed(
+            &replicas[0],
+            Sample {
+                requested_bytes: 4,
+                first_byte: Duration::from_micros(1_600),
+                body_bytes: 4,
+                body: Some(Duration::ZERO),
+            },
+        );
+        stats.seed(
+            &replicas[1],
+            Sample {
+                requested_bytes: 4,
+                first_byte: Duration::from_micros(1_050),
+                body_bytes: 4,
+                body: Some(Duration::ZERO),
+            },
+        );
+        stats.seed_latency(&replicas[2], 3);
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
+        assert_eq!(
+            best_with_margin(&stats, &replicas, margin, Duration::from_secs(1)),
+            Some(0)
+        );
+
+        // With margin = 10 ms, local wins up to peer + 10 ms, loses once genuinely slower, and
+        // slower latencies (> 2 * margin) still govern via the 1.5x relative factor.
+        for (latencies, expected) in [
+            ([5, 1, 2], 0),
+            ([11, 1, 2], 0),
+            ([12, 1, 2], 1),
+            ([12, 3, 1], 2),
+            ([55, 40, 50], 0),
+            ([65, 40, 50], 1),
+        ] {
+            let stats = ReplicaStats::default();
+            for (replica, millis) in replicas.iter().zip(latencies) {
+                stats.seed_latency(replica, millis);
+            }
+            assert_eq!(
+                best_with_margin(&stats, &replicas, margin, Duration::from_secs(1)),
+                Some(expected),
+                "latencies={latencies:?}"
+            );
+        }
+
+        // Even Duration::MAX never saturates peer-vs-peer ordering when index 0 is unavailable.
+        let stats = ReplicaStats::default();
+        for (replica, millis) in replicas.iter().zip([500, 50, 5]) {
+            stats.seed_latency(replica, millis);
+        }
+        assert_eq!(
+            best_with_margin(&stats, &replicas, Duration::MAX, Duration::from_secs(1)),
+            Some(0)
+        );
+        assert_eq!(
+            best_with_margin(&stats, &replicas, Duration::MAX, Duration::from_millis(100)),
+            Some(2)
+        );
+        let timeline = RequestTimeline::default();
+        begin(&stats, &replicas[0], None, &timeline).complete(Outcome::Failure);
+        assert_eq!(
+            best_with_margin(&stats, &replicas, Duration::MAX, Duration::from_secs(1)),
+            Some(2)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_locality_margin_preserves_failover_stalls_unmeasured_clamping_and_rescues() {
+        let replicas = replicas();
+        let margin = Duration::from_millis(10);
+
+        // Unmeasured peer never displaces healthy local, but rescues a stalled local replica once
+        // the third overdue copy outlasts preferred + margin.
+        let stats = ReplicaStats::default();
+        stats.seed_latency(&replicas[0], 2);
+        assert_eq!(
+            best_with_margin(&stats, &replicas, margin, Duration::from_secs(1)),
+            Some(0)
+        );
+        let timeline = RequestTimeline::default();
+        let active: Vec<_> = (0..3)
+            .map(|_| begin(&stats, &replicas[0], None, &timeline))
+            .collect();
+        advance(Duration::from_millis(10)).await;
+        assert_eq!(
+            best_with_margin(&stats, &replicas, margin, Duration::from_secs(1)),
+            Some(0)
+        );
+        advance(Duration::from_millis(5)).await;
+        assert_eq!(
+            best_with_margin(&stats, &replicas, margin, Duration::from_secs(1)),
+            Some(1)
+        );
+        drop(active);
+
+        // Failure and overload bypass the locality margin immediately.
+        for outcome in [Outcome::Failure, Outcome::Overload] {
+            let stats = ReplicaStats::default();
+            for (replica, millis) in replicas.iter().zip([2, 1, 3]) {
+                stats.seed_latency(replica, millis);
+            }
+            begin(&stats, &replicas[0], None, &timeline).complete(outcome);
+            assert_eq!(
+                best_with_margin(&stats, &replicas, margin, Duration::from_secs(1)),
+                Some(1)
+            );
+        }
+
+        // Deadline rescue schedules are unaffected by replica_locality_margin.
+        let stats = ReplicaStats::default();
+        for (replica, millis) in replicas.iter().zip([2, 1, 3]) {
+            stats.seed_latency(replica, millis);
+        }
+        let baseline = snapshot(&stats, &replicas).rescue_schedule(0, false);
+        assert_eq!(
+            snapshot_with_margin(&stats, &replicas, margin).rescue_schedule(0, false),
+            baseline
+        );
+        assert_eq!(
+            snapshot_with_margin(&stats, &replicas, Duration::MAX).rescue_schedule(0, false),
+            baseline
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_locality_margin_governs_recovery_probes() {
+        let replicas = replicas();
+        let margin = Duration::from_millis(10);
+        let timeline = RequestTimeline::default();
+
+        // A deprioritized peer whose median + margin cannot beat healthy local is not probed.
+        let stats = ReplicaStats::default();
+        for (replica, millis) in replicas.iter().zip([2, 1, 3]) {
+            stats.seed_latency(replica, millis);
+        }
+        begin(&stats, &replicas[1], None, &timeline).complete(Outcome::Failure);
+        advance(Duration::from_secs(40)).await;
+        let (index, probe) =
+            snapshot_with_margin(&stats, &replicas, margin).primary(Duration::from_secs(1));
+        assert_eq!(index, 0);
+        assert!(probe.is_none());
+
+        // Once local degrades past peer + margin, the deprioritized peer becomes probe-eligible.
+        for _ in 0..32 {
+            stats.seed_latency(&replicas[0], 20);
+        }
+        let (index, probe) =
+            snapshot_with_margin(&stats, &replicas, margin).primary(Duration::from_secs(1));
+        assert_eq!(index, 1);
+        assert!(probe.is_some());
+        drop(probe);
+
+        // Deprioritized index 0 is always probed once eligible, even under Duration::MAX margin.
+        let stats = ReplicaStats::default();
+        for (replica, millis) in replicas.iter().zip([2, 1, 3]) {
+            stats.seed_latency(replica, millis);
+        }
+        begin(&stats, &replicas[0], None, &timeline).complete(Outcome::Failure);
+        advance(Duration::from_secs(40)).await;
+        let (index, probe) =
+            snapshot_with_margin(&stats, &replicas, Duration::MAX).primary(Duration::from_secs(1));
+        assert_eq!(index, 0);
+        assert!(probe.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_locality_margin_governs_should_spill() {
+        let replicas = replicas();
+        let margin = Duration::from_millis(10);
+
+        let stats = ReplicaStats::default();
+        stats.seed_latency(&replicas[0], 1);
+        stats.seed_latency(&replicas[1], 1);
+        let routing = snapshot_with_margin(&stats, &replicas, margin);
+
+        // Peer cost is 11 ms; local wait of 5 ms (total 6 ms) stays local, 12 ms (total 13 ms)
+        // spills.
+        assert!(!routing.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                has_headroom: false,
+                active: 64,
+                waiting: 4,
+                predicted_wait: Some(Duration::from_millis(5)),
+                head_wait: Duration::from_millis(1),
+            }
+        ));
+        assert!(routing.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                has_headroom: false,
+                active: 64,
+                waiting: 64,
+                predicted_wait: Some(Duration::from_millis(12)),
+                head_wait: Duration::from_millis(8),
+            }
+        ));
+
+        // Cold start: index 0 retains microbursts until wait exceeds margin, while equal
+        // non-preferred peers (1 -> 2) still spill immediately.
+        let cold = snapshot_with_margin(&ReplicaStats::default(), &replicas, margin);
+        let full_zero_wait = ReplicaHeadroom {
+            has_headroom: false,
+            active: 64,
+            waiting: 0,
+            predicted_wait: None,
+            head_wait: Duration::ZERO,
+        };
+        assert!(!cold.should_spill(1, 0, full_zero_wait));
+        assert!(cold.should_spill(2, 1, full_zero_wait));
+        assert!(cold.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                head_wait: Duration::from_millis(11),
+                ..full_zero_wait
+            }
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1419,7 +1698,7 @@ mod tests {
             } else {
                 observation.complete(Outcome::Failure);
             }
-            let latency = snapshot(&stats, &replicas).replicas[0].latency;
+            let latency = snapshot(&stats, &replicas).replicas[0].raw_latency;
             assert_eq!(
                 latency.abs_diff(Duration::from_millis(3)) < Duration::from_micros(1),
                 probe_succeeds,
@@ -1533,9 +1812,9 @@ mod tests {
             advance(LATENCY_SNAPSHOT_INTERVAL).await;
             let routing = stats.snapshot(&replicas, 4096, DownloadPolicy::default(), None);
             assert!(
-                routing.replicas[0].latency < Duration::from_millis(20),
+                routing.replicas[0].raw_latency < Duration::from_millis(20),
                 "{slow_large_reads}: {:?}",
-                routing.replicas[0].latency
+                routing.replicas[0].raw_latency
             );
         }
     }
@@ -2119,7 +2398,7 @@ mod tests {
                 None,
             )
             .replicas[0]
-            .latency
+            .raw_latency
     }
 
     fn record_success(stats: &Mutex<ReplicaHistory>, bytes: u64, latency: Duration, probe: bool) {
