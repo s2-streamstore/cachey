@@ -894,24 +894,26 @@ impl RoutingSnapshot {
         }
         let now = Instant::now();
         for (index, snapshot) in self.replicas.iter().enumerate() {
-            if index == winner || !snapshot.headroom.has_headroom {
+            // Probe peers only when they could beat the primary. Always reconsider the first
+            // replica. Check before locking so healthy local reads skip peer mutexes.
+            if index == winner
+                || !snapshot.headroom.has_headroom
+                || (index > 0
+                    && RoutingCost::locality_adjusted(
+                        snapshot.median.unwrap_or_default(),
+                        index,
+                        self.policy.replica_locality_margin,
+                    ) >= best.routing_cost)
+            {
                 continue;
             }
             let mut stats = snapshot.stats.lock();
-            // Probe peers only when they could beat the primary. Always reconsider the first
-            // replica.
             let stale = (index == 0 || snapshot.median.is_some())
                 && now.duration_since(stats.last_outcome) >= RECOVERY_INTERVAL;
             if (stats.deprioritized || stale)
                 && !stats.probing
                 && stats.active == 0
                 && now >= stats.probe_after
-                && (index == 0
-                    || RoutingCost::locality_adjusted(
-                        snapshot.median.unwrap_or_default(),
-                        index,
-                        self.policy.replica_locality_margin,
-                    ) < best.routing_cost)
             {
                 stats.probing = true;
                 return (
