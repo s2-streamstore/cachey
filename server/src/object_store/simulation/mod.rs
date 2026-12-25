@@ -2,8 +2,15 @@ mod backend;
 mod model;
 mod report;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
+use eyre::WrapErr as _;
 use parking_lot::Mutex;
 use tokio::time::{Instant, sleep_until};
 
@@ -14,11 +21,12 @@ use self::{
     report::{Copy, Health, Observations, Read, Report},
 };
 use super::{Backend, DownloadLimits, Downloader, S3RequestConfig};
-use crate::types::{ObjectKey, ReplicaList, ReplicaName};
+use crate::types::{ObjectKey, Priority, ReplicaList, ReplicaName};
 
 struct Controls {
     capacity: Option<usize>,
     seed: u64,
+    replica_overhead_bytes: u64,
     state: Mutex<ControlState>,
 }
 
@@ -30,11 +38,60 @@ struct ControlState {
     peak_copies: usize,
     active_bytes: u64,
     peak_bytes: u64,
+    active_replica_copies: Vec<usize>,
+    peak_replica_copies: Vec<usize>,
+    active_replica_bytes: Vec<u64>,
+    peak_replica_bytes: Vec<u64>,
     completed_reads: usize,
+}
+
+impl Controls {
+    fn new(scenario: &Scenario, seed: u64, native_reservoir: bool) -> Arc<Self> {
+        let replica_count = scenario.replicas.len();
+        Arc::new(Self {
+            capacity: (!native_reservoir)
+                .then_some(scenario.reads() * 2 + scenario.warmup_per_replica as usize + 16),
+            seed,
+            replica_overhead_bytes: if scenario.replica_max_bytes.is_some() {
+                scenario.replica_per_request_overhead_bytes
+            } else {
+                0
+            },
+            state: Mutex::new(ControlState {
+                epoch: Instant::now(),
+                recovery_draw: 0,
+                copies: vec![],
+                active_copies: 0,
+                peak_copies: 0,
+                active_bytes: 0,
+                peak_bytes: 0,
+                active_replica_copies: vec![0; replica_count],
+                peak_replica_copies: vec![0; replica_count],
+                active_replica_bytes: vec![0; replica_count],
+                peak_replica_bytes: vec![0; replica_count],
+                completed_reads: 0,
+            }),
+        })
+    }
+
+    fn reset(&self, epoch: Instant) {
+        let mut state = self.state.lock();
+        state.epoch = epoch;
+        state.copies.clear();
+        state.peak_copies = 0;
+        state.peak_bytes = 0;
+        state.peak_replica_copies.fill(0);
+        state.peak_replica_bytes.fill(0);
+    }
 }
 
 tokio::task_local! { static CONTROLS: Arc<Controls>; }
 tokio::task_local! { static COPY_INDEX: usize; }
+tokio::task_local! { static QUEUED_ADMISSION_TIMEOUT: AtomicBool; }
+
+pub(super) fn record_queued_admission_timeout() {
+    let _ = QUEUED_ADMISSION_TIMEOUT.try_with(|flag| flag.store(true, Ordering::Relaxed));
+}
 
 pub(super) fn histogram_capacity() -> Option<usize> {
     CONTROLS
@@ -56,7 +113,9 @@ pub(super) fn recovery_delay() -> Option<Duration> {
 struct CopyGuard {
     controls: Arc<Controls>,
     index: usize,
+    replica: usize,
     bytes: u64,
+    replica_bytes: u64,
     won: bool,
 }
 
@@ -68,6 +127,8 @@ impl Drop for CopyGuard {
         state.copies[self.index].won = self.won;
         state.active_copies -= 1;
         state.active_bytes -= self.bytes;
+        state.active_replica_copies[self.replica] -= 1;
+        state.active_replica_bytes[self.replica] -= self.replica_bytes;
     }
 }
 
@@ -85,11 +146,12 @@ pub(super) async fn record_copy<T, E>(
             .expect("simulation object")
             .parse()
             .unwrap();
-        let replica = name
+        let replica: usize = name
             .strip_prefix("replica-")
             .expect("simulation replica")
             .parse()
             .unwrap();
+        let replica_bytes = bytes.saturating_add(controls.replica_overhead_bytes);
         let mut state = controls.state.lock();
         let index = state.copies.len();
         let start_us = state.epoch.elapsed().as_micros() as u64;
@@ -97,6 +159,12 @@ pub(super) async fn record_copy<T, E>(
         state.peak_copies = state.peak_copies.max(state.active_copies);
         state.active_bytes += bytes;
         state.peak_bytes = state.peak_bytes.max(state.active_bytes);
+        state.active_replica_copies[replica] += 1;
+        state.peak_replica_copies[replica] =
+            state.peak_replica_copies[replica].max(state.active_replica_copies[replica]);
+        state.active_replica_bytes[replica] += replica_bytes;
+        state.peak_replica_bytes[replica] =
+            state.peak_replica_bytes[replica].max(state.active_replica_bytes[replica]);
         state.copies.push(Copy {
             read,
             replica,
@@ -110,7 +178,9 @@ pub(super) async fn record_copy<T, E>(
         CopyGuard {
             controls: controls.clone(),
             index,
+            replica,
             bytes,
+            replica_bytes,
             won: false,
         }
     }) else {
@@ -155,40 +225,40 @@ async fn run<B: Backend<Request = ()>>(
 ) -> Report {
     let scenario = backend.scenario.as_ref();
     let seed = backend.seed;
-    let controls = Arc::new(Controls {
-        capacity: (!native_reservoir)
-            .then_some(scenario.reads() * 2 + scenario.warmup_per_replica as usize + 16),
-        seed,
-        state: Mutex::new(ControlState {
-            epoch: Instant::now(),
-            recovery_draw: 0,
-            copies: vec![],
-            active_copies: 0,
-            peak_copies: 0,
-            active_bytes: 0,
-            peak_bytes: 0,
-            completed_reads: 0,
-        }),
-    });
+    let controls = Controls::new(scenario, seed, native_reservoir);
     CONTROLS
         .scope(controls.clone(), async {
-            let downloader = Downloader::new(client, scenario.limits(), Arc::default()).unwrap();
+            let downloader =
+                Downloader::new_shared(client, scenario.limits(), Arc::default()).unwrap();
             let replicas = ReplicaList::new(
                 (0..scenario.replicas.len())
                     .map(|index| ReplicaName::new(format!("replica-{index}")).unwrap()),
             )
             .unwrap();
             calibrate(backend, &downloader, &replicas, config).await;
+            let downloader = match scenario.replica_limits() {
+                Some(limits) => downloader.with_replica_limits(limits).unwrap(),
+                None => downloader,
+            };
+            let high_downloader = downloader.with_priority(Priority::High);
             let epoch = backend.state.lock().epoch;
-            {
-                let mut state = controls.state.lock();
-                state.epoch = epoch;
-                state.copies.clear();
-                state.peak_copies = 0;
-                state.peak_bytes = 0;
-            }
+            controls.reset(epoch);
             let reads = futures::future::join_all((0..scenario.reads()).map(|id| {
-                simulate_read(backend, &downloader, &replicas, config, epoch, id as u64)
+                let high_priority = scenario.read_is_high_priority(seed, id as u64);
+                let active_downloader = if high_priority {
+                    &high_downloader
+                } else {
+                    &downloader
+                };
+                simulate_read(
+                    backend,
+                    active_downloader,
+                    &replicas,
+                    config,
+                    epoch,
+                    id as u64,
+                    high_priority,
+                )
             }))
             .await;
             let client_finished_us = epoch.elapsed().as_micros() as u64;
@@ -202,13 +272,17 @@ async fn run<B: Backend<Request = ()>>(
                     "exact-retention histogram evicted samples"
                 );
             }
-            let (copies, peak_copies, peak_bytes) = {
+            let (copies, peak_copies, peak_bytes, peak_replica_copies, peak_replica_bytes) = {
                 let mut state = controls.state.lock();
                 assert_eq!(state.active_copies, 0);
+                assert!(state.active_replica_copies.iter().all(|&count| count == 0));
+                assert!(state.active_replica_bytes.iter().all(|&bytes| bytes == 0));
                 (
                     std::mem::take(&mut state.copies),
                     state.peak_copies,
                     state.peak_bytes,
+                    std::mem::take(&mut state.peak_replica_copies),
+                    std::mem::take(&mut state.peak_replica_bytes),
                 )
             };
             Report::new(
@@ -221,6 +295,8 @@ async fn run<B: Backend<Request = ()>>(
                     copies,
                     peak_copies,
                     peak_bytes,
+                    peak_replica_copies,
+                    peak_replica_bytes,
                     backend: &backend.state.lock(),
                     last_read_us: client_finished_us,
                     histograms,
@@ -279,25 +355,33 @@ async fn simulate_read<B: Backend<Request = ()>>(
     config: &B::Config,
     epoch: Instant,
     id: u64,
+    high_priority: bool,
 ) -> Read {
     let scenario = &backend.scenario;
     let seed = backend.seed;
-    let at_ms = scenario.arrival_ms(id);
-    sleep_until(epoch + Duration::from_millis(at_ms)).await;
+    let at_us = scenario.arrival_us(seed, id);
+    sleep_until(epoch + Duration::from_micros(at_us)).await;
+    let started_us = epoch.elapsed().as_micros() as u64;
     let object = ObjectKey::new(format!("read-{id}")).unwrap();
     let body_bytes = scenario.read_body_bytes(seed, id);
     let range = 0..scenario.read_request_bytes(seed, id);
-    let operation = downloader.download(replicas, object, &range, None, config);
-    tokio::pin!(operation);
-    let result = if let Some(cancel_ms) = scenario.cancel_read_after_ms {
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
-            result = &mut operation => Some(result),
-        }
-    } else {
-        Some(operation.await)
-    };
+    let (result, queued_admission_timeout) = QUEUED_ADMISSION_TIMEOUT
+        .scope(AtomicBool::new(false), async {
+            let operation = downloader.download(replicas, object, &range, None, config);
+            tokio::pin!(operation);
+            let result = if let Some(cancel_ms) = scenario.read_cancel_after_ms(seed, id) {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
+                    result = &mut operation => Some(result),
+                }
+            } else {
+                Some(operation.await)
+            };
+            let queued = QUEUED_ADMISSION_TIMEOUT.with(|flag| flag.load(Ordering::Relaxed));
+            (result, queued)
+        })
+        .await;
     let end_us = epoch.elapsed().as_micros() as u64;
     let completion_order = CONTROLS.with(|controls| {
         let mut state = controls.state.lock();
@@ -336,10 +420,13 @@ async fn simulate_read<B: Backend<Request = ()>>(
     health.sort_by_key(|health| health.replica);
     Read {
         id,
+        high_priority,
         body_bytes,
         completion_order,
-        arrival_us: at_ms * 1000,
+        arrival_us: at_us,
+        started_us,
         end_us,
+        queued_admission_timeout,
         error,
         primary,
         winner,
@@ -743,15 +830,266 @@ async fn simulation_rescue_preserves_availability_and_work_under_overload() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn simulation_admission_handles_blips_stuck_slots_and_mixed_sizes() {
+    // Repeated blips on both exact 16 MiB and unsized 15 MiB-in-16 MiB page reads recover
+    // cleanly without post-blip poisoning.
+    for body_bytes in [16 * 1024 * 1024, 15 * 1024 * 1024] {
+        let mut scenario = scenario_named("s3_standard_admission_blip_load78");
+        scenario.body_bytes = body_bytes;
+        scenario.duration_ms = 6_000;
+        let report = simulate(scenario, 7, false, true).await;
+        assert!(report.completed >= 1200, "body={body_bytes}: {report:?}");
+        assert!(
+            report.late_admission_timeouts <= 10,
+            "body={body_bytes}: too many late timeouts {}",
+            report.late_admission_timeouts
+        );
+        let post_blip_failures = report
+            .reads
+            .as_deref()
+            .unwrap()
+            .iter()
+            .filter(|read| read.arrival_us >= 4_500_000 && read.error.is_some())
+            .count();
+        assert_eq!(
+            post_blip_failures, 0,
+            "body={body_bytes}: post-blip poisoning detected"
+        );
+    }
+
+    // Per-replica partial stuck slots (75% stuck on r0) spill promptly to healthy peers.
+    let mut stuck = scenario_named("s3_standard_replica_limits_stuck_75pct");
+    stuck.duration_ms = 4_000;
+    let stuck_report = simulate(stuck, 7, false, false).await;
+    assert_eq!(stuck_report.completed, stuck_report.arrivals);
+    assert!(stuck_report.wins_by_replica[1] > 0);
+    assert!(
+        stuck_report.success_latency.p99_us <= 120_000,
+        "p99={}",
+        stuck_report.success_latency.p99_us
+    );
+
+    // Mixed-size byte-capped saturation completes steadily without excessive late timeouts.
+    let mut mixed = scenario_named("s3_standard_admission_mixed_32mib");
+    mixed.duration_ms = 5_000;
+    let mixed_report = simulate(mixed, 7, false, false).await;
+    assert!(mixed_report.completed >= 140, "{mixed_report:?}");
+    assert!(
+        mixed_report.late_admission_timeouts <= 40,
+        "late={}",
+        mixed_report.late_admission_timeouts
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priority_and_poisson() {
+    // Bimodal warm/cold S3 Standard under ReplicaLimits saturation completes with zero sheds.
+    let mut bimodal = scenario_named("s3_standard_cold_objects_replica_limits");
+    bimodal.duration_ms = 3_000;
+    let bimodal_report = simulate(bimodal, 7, false, false).await;
+    assert_eq!(bimodal_report.completed, bimodal_report.arrivals);
+    assert_eq!(bimodal_report.instant_sheds, 0);
+
+    // Sustained uniform slowdown (30 ms -> 250 ms -> 30 ms) sheds excess and recovers cleanly.
+    let slowdown = scenario_named("s3_standard_admission_uniform_slowdown");
+    let slowdown_report = simulate(slowdown, 7, false, false).await;
+    assert!(slowdown_report.instant_sheds >= 150, "{slowdown_report:?}");
+    assert!(
+        slowdown_report.outside_fault_window_failures <= 10,
+        "post-slowdown failures={}",
+        slowdown_report.outside_fault_window_failures
+    );
+
+    // Final-replica blip across all replicas uses blip-first HardShed (0 false 503s).
+    let mut all_blip = scenario_named("s3_standard_replica_limits_all_blip");
+    all_blip.duration_ms = 5_000;
+    let all_blip_report = simulate(all_blip, 7, false, false).await;
+    assert_eq!(all_blip_report.completed, all_blip_report.arrivals);
+    assert_eq!(all_blip_report.instant_sheds, 0);
+    assert_eq!(all_blip_report.late_admission_timeouts, 0);
+
+    // Partial caller-cancellation storm does not collapse wait prediction (Bug #286).
+    let mut cancel_global = scenario_named("s3_standard_admission_cancel_storm");
+    cancel_global.duration_ms = 3_000;
+    let cancel_report = simulate(cancel_global, 7, false, false).await;
+    assert_eq!(
+        cancel_report.late_admission_timeouts, 0,
+        "{cancel_report:?}"
+    );
+    assert!(cancel_report.instant_sheds > 100);
+
+    let mut cancel_replica = scenario_named("s3_standard_replica_limits_cancel_storm");
+    cancel_replica.duration_ms = 3_000;
+    let cancel_replica_report = simulate(cancel_replica, 7, false, false).await;
+    assert!(cancel_replica_report.wins_by_replica[1] > 0);
+    assert_eq!(cancel_replica_report.late_admission_timeouts, 0);
+
+    let mut dual = scenario_named("s3_standard_admission_dual_priority");
+    dual.duration_ms = 3_000;
+    let dual_report = simulate(dual, 7, false, false).await;
+    let high = &dual_report.by_priority["high"];
+    let normal = &dual_report.by_priority["normal"];
+    assert_eq!(high.completed, high.arrivals, "{dual_report:?}");
+    assert_eq!(high.instant_sheds, 0);
+    assert!(normal.instant_sheds > 0);
+
+    // Non-periodic Poisson bursty arrivals under ReplicaLimits complete cleanly.
+    let mut poisson = scenario_named("s3_standard_replica_limits_poisson_bursts");
+    poisson.duration_ms = 3_000;
+    let poisson_report = simulate(poisson, 7, false, false).await;
+    assert_eq!(poisson_report.completed, poisson_report.arrivals);
+    assert!(
+        poisson_report.success_latency.p99_us <= 150_000,
+        "p99={}",
+        poisson_report.success_latency.p99_us
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_classifies_poisson_instant_sheds_without_timer_rounding() {
+    let mut immediate = scenario_named("s3_standard_replica_limits_poisson_bursts");
+    immediate.duration_ms = 500;
+    immediate.interval_ms = 50;
+    immediate.warmup_per_replica = 10;
+    immediate.replica_max_requests = None;
+    immediate.replica_max_bytes = None;
+    immediate.max_inflight_requests = 64;
+    let imm_report = simulate(immediate, 7, false, false).await;
+    assert_eq!(imm_report.completed, imm_report.arrivals);
+    assert_eq!(
+        imm_report.admission_wait.max_us, 0,
+        "immediately admitted Poisson reads must not leak timer rounding into admission_wait"
+    );
+
+    let mut shed = scenario_named("s3_standard_replica_limits_poisson_bursts");
+    shed.duration_ms = 500;
+    shed.interval_ms = 5;
+    shed.warmup_per_replica = 10;
+    shed.replica_max_requests = None;
+    shed.replica_max_bytes = None;
+    shed.max_inflight_requests = 1;
+    shed.download_timeout_ms = 80;
+    shed.replica_timeout_ms = 50;
+    let shed_report = simulate(shed, 7, false, false).await;
+    assert!(
+        shed_report.instant_sheds > 0,
+        "sub-millisecond Poisson rejections must classify as instant_sheds, got sheds={} late={}",
+        shed_report.instant_sheds,
+        shed_report.late_admission_timeouts
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulation_records_retry_global_then_global_shed_as_queued_timeout() {
+    let global = super::admission::DownloadAdmission::new(DownloadLimits {
+        max_inflight_requests: 3,
+        high_priority_reserve_percent: 0,
+        ..DownloadLimits::default()
+    });
+    let ra = super::admission::ReplicaAdmission::new(
+        super::ReplicaLimits {
+            max_inflight_requests: Some(1),
+            ..super::ReplicaLimits::default()
+        },
+        Some(Arc::clone(&global)),
+    );
+    let r0 = ReplicaName::new("r0").unwrap();
+    let replica_timing = Some(super::admission::PermitTiming {
+        expected_hold: Duration::from_millis(100),
+        overdue_after: Duration::from_secs(2),
+    });
+    let slow_global = Some(super::admission::PermitTiming {
+        expected_hold: Duration::from_secs(3),
+        overdue_after: Duration::from_secs(10),
+    });
+    // Fill r0 (1 slot) while global still has headroom so `bounce` queues on r0 first.
+    let r_hold = super::admission::try_acquire_copy(
+        &global,
+        Priority::Normal,
+        Some(&ra),
+        &r0,
+        10,
+        replica_timing,
+    )
+    .into_permit()
+    .unwrap();
+    let (res, queued_timeout) = QUEUED_ADMISSION_TIMEOUT
+        .scope(AtomicBool::new(false), async {
+            let now = Instant::now();
+            let mut bounce = std::pin::pin!(super::admission::acquire_copy(
+                &global,
+                Priority::Normal,
+                Some(&ra),
+                &r0,
+                10,
+                now + Duration::from_millis(500),
+                Duration::from_millis(200),
+                replica_timing,
+                false,
+            ));
+            assert!(futures::poll!(bounce.as_mut()).is_pending());
+
+            // Now saturate global with slow 3 s holds and queue a High waiter ahead of Normal
+            // `bounce`. Releasing r_hold wakes High g_steal (keeping global full at 3 s/3 = 1 s
+            // predicted wait) and sends RetryGlobal to `bounce`, which then immediately sheds on
+            // global HardShed (1 s >= 500 ms).
+            let g_fill_1 = global
+                .try_acquire_with_timing(Priority::Normal, 10, slow_global)
+                .unwrap();
+            let g_fill_2 = global
+                .try_acquire_with_timing(Priority::Normal, 10, slow_global)
+                .unwrap();
+            let mut g_steal = std::pin::pin!(global.acquire_with_timing(
+                Priority::High,
+                10,
+                now + Duration::from_secs(5),
+                None,
+                slow_global,
+                super::admission::WaitPolicy::HardShed,
+            ));
+            assert!(futures::poll!(g_steal.as_mut()).is_pending());
+
+            drop(r_hold);
+            let stolen = g_steal.await.unwrap();
+            let res = bounce.await;
+            drop((stolen, g_fill_1, g_fill_2));
+            let flag = QUEUED_ADMISSION_TIMEOUT.with(|f| f.load(Ordering::Relaxed));
+            (res, flag)
+        })
+        .await;
+    assert!(matches!(
+        res,
+        Err(super::admission::AcquireError::Download(
+            super::DownloadError::AdmissionTimeout
+        ))
+    ));
+    assert!(
+        queued_timeout,
+        "RetryGlobal bounce followed by global shed must record queued_admission_timeout"
+    );
+}
+
+#[test]
+fn simulation_scenarios_are_valid() {
+    let scenarios = model::scenarios();
+    assert!(!scenarios.is_empty());
+    for scenario in scenarios {
+        scenario
+            .validate()
+            .unwrap_or_else(|err| panic!("invalid scenario {}: {err}", scenario.name));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 #[ignore = "explicit simulation campaign; see docs/simulation/README.md"]
-async fn campaign() {
+async fn campaign() -> eyre::Result<()> {
     let seeds = std::env::var("CACHEY_SIM_SEEDS").unwrap_or_else(|_| "7,42,2026".to_owned());
     let filter = std::env::var("CACHEY_SIM_SCENARIOS").ok();
     let rates = std::env::var("CACHEY_SIM_RATE_MULTIPLIERS").unwrap_or_else(|_| "1".to_owned());
     let native = std::env::var("CACHEY_SIM_NATIVE_RESERVOIR").is_ok_and(|value| value == "1");
     let trace = std::env::var("CACHEY_SIM_TRACE").is_ok_and(|value| value == "1");
     let mut reports = vec![];
-    for scenario in model::scenarios() {
+    for scenario in model::campaign_scenarios()? {
         if filter
             .as_ref()
             .is_some_and(|filter| !filter.split(',').any(|name| name == scenario.name))
@@ -776,12 +1114,18 @@ async fn campaign() {
                 if let Ok(limit) = std::env::var("CACHEY_SIM_REQUEST_LIMIT") {
                     scenario.max_inflight_requests = limit.parse().expect("request limit");
                 }
+                scenario
+                    .validate()
+                    .wrap_err_with(|| format!("invalid scenario {}", scenario.name))?;
                 let report = simulate(scenario, seed, native, trace).await;
                 eprintln!(
-                    "{} seed={seed}: {}/{} complete, {} wire attempts, {} us work",
+                    "{} seed={seed}: {}/{} complete ({} shed, {} late_to, {} outside_fault_fail), {} wire attempts, {} us work",
                     report.scenario.name,
                     report.completed,
                     report.arrivals,
+                    report.instant_sheds,
+                    report.late_admission_timeouts,
+                    report.outside_fault_window_failures,
                     report.transport_attempts,
                     report.service_us
                 );
@@ -805,4 +1149,5 @@ async fn campaign() {
         "clock": "paused Tokio, millisecond timers, current-thread scheduler", "reports": reports });
     std::fs::write(output, serde_json::to_vec_pretty(&envelope).unwrap())
         .expect("write campaign report");
+    Ok(())
 }

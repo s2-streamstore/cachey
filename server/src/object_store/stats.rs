@@ -16,7 +16,7 @@ use self::model::{Median, SizeHistogram, SizeModel, TIMER_RESOLUTION};
 use crate::{
     object_store::{
         DownloadPolicy,
-        admission::{ReplicaAdmission, ReplicaHeadroom},
+        admission::{PermitTiming, ReplicaAdmission, ReplicaHeadroom},
     },
     types::{ReplicaList, ReplicaName},
 };
@@ -200,6 +200,19 @@ impl LatencyModel {
                 .or_else(|| self.request.tail(requested_bytes))
                 .map_or(reached, |tail| tail.max(reached)),
         }
+    }
+
+    /// Expected hold duration (`Median::Observed`) and overdue threshold (`hedge_delay`) for an
+    /// active admission permit at `requested_bytes`. Returns `None` outside observed sizes.
+    pub fn permit_timing(&self, requested_bytes: u64) -> Option<PermitTiming> {
+        let Median::Observed(expected_hold) = self.request.median(requested_bytes)? else {
+            return None;
+        };
+        let overdue_after = self.request.hedge_delay(requested_bytes)?;
+        Some(PermitTiming {
+            expected_hold,
+            overdue_after: overdue_after.max(expected_hold),
+        })
     }
 }
 
@@ -647,7 +660,9 @@ impl RoutingSnapshot {
 
     fn estimated_wait(raw_latency: Duration, headroom: ReplicaHeadroom) -> Duration {
         headroom.predicted_wait.unwrap_or_else(|| {
-            raw_latency.saturating_mul(headroom.waiting.saturating_add(1)) / headroom.active.max(1)
+            (raw_latency.saturating_mul(headroom.waiting.saturating_add(1))
+                / headroom.active.max(1))
+            .max(headroom.head_wait)
         })
     }
 
@@ -1970,6 +1985,7 @@ mod tests {
                 active: 0,
                 waiting: 0,
                 predicted_wait: None,
+                head_wait: Duration::ZERO,
             }
         ));
         assert!(routing.should_spill(
@@ -1980,6 +1996,7 @@ mod tests {
                 active: 1,
                 waiting: 0,
                 predicted_wait: None,
+                head_wait: Duration::ZERO,
             }
         ));
         assert!(!routing.should_spill(
@@ -1990,8 +2007,51 @@ mod tests {
                 active: 64,
                 waiting: 0,
                 predicted_wait: None,
+                head_wait: Duration::ZERO,
             }
         ));
+        assert!(routing.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                has_headroom: false,
+                active: 64,
+                waiting: 1,
+                predicted_wait: None,
+                head_wait: Duration::from_millis(10),
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permit_timing_uses_observed_median_and_hedge_delay() {
+        let stats = ReplicaStats::default();
+        let replica = ReplicaName::new("s3").unwrap();
+        assert!(stats.model(&replica).permit_timing(4096).is_none());
+
+        // Bimodal warm (30 ms, 60%) / cold (110 ms, 40%) at 1 MiB.
+        for _ in 0..60 {
+            stats.seed(&replica, Sample::from_millis(30, MIB, 0));
+        }
+        for _ in 0..40 {
+            stats.seed(&replica, Sample::from_millis(110, MIB, 0));
+        }
+        let model = stats.model(&replica);
+        assert!(model.permit_timing(4096).is_none());
+        let timing = model.permit_timing(MIB).expect("observed at 1 MiB");
+        assert_eq!(timing.expected_hold, Duration::from_millis(30));
+        // Overdue threshold waits past normal cold mode (>= 110 ms) without false-triggering.
+        assert!(timing.overdue_after >= Duration::from_millis(110));
+
+        // 2% 1000 ms blips stay capped at 5x median (150 ms).
+        let blip_replica = ReplicaName::new("blip").unwrap();
+        for i in 0..100 {
+            let ms = if i % 50 == 0 { 1000 } else { 30 };
+            stats.seed(&blip_replica, Sample::from_millis(ms, MIB, 0));
+        }
+        let blip_timing = stats.model(&blip_replica).permit_timing(MIB).unwrap();
+        assert_eq!(blip_timing.expected_hold, Duration::from_millis(30));
+        assert!(blip_timing.overdue_after <= Duration::from_millis(150));
     }
 
     /// Sizes in distinct bands, from small reads to whole pages.

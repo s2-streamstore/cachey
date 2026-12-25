@@ -534,6 +534,7 @@ impl ReplicaOperation<'_> {
             self.bytes,
             latest_start,
             allowance,
+            self.model.permit_timing(self.bytes),
             self.has_escape_peers,
         )
         .await
@@ -544,7 +545,7 @@ impl ReplicaOperation<'_> {
         admission: Option<CopyPermit>,
         fetch: impl AsyncFnOnce(Instant) -> Result<(ObjectPiece, Instant), DownloadError>,
     ) -> Result<ObjectPiece, AcquireError> {
-        let _admission = match admission {
+        let mut admission = match admission {
             Some(permit) => permit,
             None => self.acquire_admission().await?,
         };
@@ -559,6 +560,7 @@ impl ReplicaOperation<'_> {
                 timeout: budget,
             }));
         }
+        admission.activate(self.model.permit_timing(self.bytes));
         let mut observation = self.scheduler.stats.begin(
             self.replica,
             self.probe.take(),
@@ -588,6 +590,7 @@ impl ReplicaOperation<'_> {
         };
         let error = match result {
             Ok((piece, completed_at)) => {
+                admission.mark_completed();
                 observation.complete(Outcome::Success {
                     bytes: piece.data.len() as u64,
                     completed_at,
@@ -710,6 +713,26 @@ impl<B: Backend> Downloader<B> {
 
     pub fn observe_replica_metrics(&self, f: impl FnMut(&ReplicaName, &ReplicaMetrics)) {
         self.scheduler.observe_replica_metrics(f);
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_shared(
+        backend: B,
+        limits: DownloadLimits,
+        throughput: Arc<Mutex<SlidingThroughput>>,
+    ) -> eyre::Result<Self> {
+        limits.validate()?;
+        Ok(Self {
+            backend: Arc::new(backend),
+            scheduler: DownloadResources::new(limits, throughput)?.scheduler(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_priority(&self, priority: Priority) -> Self {
+        let mut clone = self.clone();
+        clone.scheduler.priority = priority;
+        clone
     }
 
     #[cfg(test)]
@@ -3835,11 +3858,35 @@ mod tests {
             for replica in ["bucket", "peer"] {
                 seed_latency(&downloader, replica, latency);
             }
-            let _held = downloader
+            let held = downloader
                 .admission()
                 .try_acquire(Priority::Normal, 4)
                 .unwrap();
             let far = tokio::time::Instant::now() + Duration::from_secs(60);
+            // Hand off once at 50 ms so the queue stands continuously for BURST_WINDOW (100 ms)
+            // while head_wait stays 50 ms (< MIN_WAIT), verifying the standing-queue wait cap.
+            let mut w1 = std::pin::pin!(async {
+                let _p = downloader
+                    .admission()
+                    .acquire(Priority::Normal, 4, far, Some(Duration::from_secs(60)))
+                    .await
+                    .unwrap();
+                sleep(Duration::from_secs(60)).await;
+            });
+            let mut w2 = std::pin::pin!(async {
+                sleep(Duration::from_millis(50)).await;
+                let _p = downloader
+                    .admission()
+                    .acquire(Priority::Normal, 4, far, Some(Duration::from_secs(60)))
+                    .await
+                    .unwrap();
+                sleep(Duration::from_secs(60)).await;
+            });
+            let releaser = async {
+                sleep(Duration::from_millis(50)).await;
+                drop(held);
+                std::future::pending::<()>().await;
+            };
             let read = async {
                 sleep(Duration::from_millis(100)).await;
                 let start = tokio::time::Instant::now();
@@ -3854,9 +3901,9 @@ mod tests {
             let (result, elapsed) = tokio::select! {
                 biased;
                 read = read => read,
-                _ = downloader.admission().acquire(Priority::Normal, 4, far, Some(Duration::from_secs(60))) => {
-                    unreachable!("the only slot stays held")
-                }
+                () = &mut w1 => unreachable!("slot stays held"),
+                () = &mut w2 => unreachable!("slot stays held"),
+                () = releaser => unreachable!(),
             };
             assert!(matches!(result, Err(DownloadError::AdmissionTimeout)));
             assert_eq!(elapsed, waited, "{latency}ms");
@@ -6104,7 +6151,7 @@ mod tests {
         // Single saturated replica sheds right at the 1s cap instead of requeueing for 2s.
         let (dl1, backend1) = capped_downloader(&[("local", 3_000)], no_hedge_limits(), cap_one());
         seed_latency(&dl1, "local", 10);
-        let mut active = Box::pin(read_sized(&dl1, &["local"], "active", 4, Some(4)));
+        let mut active = std::pin::pin!(read_sized(&dl1, &["local"], "active", 4, Some(4)));
         assert!(futures::poll!(active.as_mut()).is_pending());
         let start = tokio::time::Instant::now();
         let err = read_sized(&dl1, &["local"], "queued", 4, Some(4))
@@ -6330,26 +6377,45 @@ mod tests {
                 Sample::from_millis(ms, 4096, 0),
             );
         }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z1 = ReplicaName::new("z1").unwrap();
+        let z1_timing = dl.scheduler.stats.model(&z1).permit_timing(4096);
+        let _hold_z1 = ra.try_acquire_with_timing(&z1, 4096, z1_timing).unwrap();
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+        // Queue 3 waiters on z1 so predicted wait (4 * 400 ms = 1600 ms) exceeds final cap (1 s).
+        let z1_waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let (ra, z1) = (Arc::clone(&ra), z1.clone());
+                tokio::spawn(async move {
+                    let _ = ra
+                        .acquire_with_timing(
+                            &z1,
+                            4096,
+                            far,
+                            z1_timing,
+                            crate::object_store::admission::WaitPolicy::Spill,
+                        )
+                        .await;
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
         let mut bg = tokio::task::JoinSet::new();
-        for i in 0..8 {
-            let dl = dl.clone();
-            bg.spawn(async move {
-                let _ = read_sized(&dl, &["z1"], format!("z1-{i}"), 4096, Some(4096)).await;
-            });
-        }
-        sleep(Duration::from_millis(700)).await;
-        for i in 0..8 {
+        for i in 0..5 {
             let dl = dl.clone();
             bg.spawn(async move {
                 let _ = read_sized(&dl, &["z0"], format!("z0-{i}"), 4096, Some(4096)).await;
             });
         }
-        sleep(Duration::from_millis(155)).await;
+        tokio::task::yield_now().await;
         let out = read_sized(&dl, &["z0", "z1"], "short-q", 4096, Some(4096))
             .await
             .expect("z0 drains within 1s after z1 unqueued rejection");
         assert_eq!(out.used_replica_idx, 0);
         bg.abort_all();
+        for w in z1_waiters {
+            w.abort();
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6376,6 +6442,7 @@ mod tests {
             dl.scheduler.replica_admission.as_deref(),
             &local,
             4,
+            None,
         )
         .into_permit()
         .unwrap();
@@ -6473,18 +6540,19 @@ mod tests {
             .try_acquire(&ReplicaName::new("z0").unwrap(), 4096)
             .unwrap();
         let z1 = ReplicaName::new("z1").unwrap();
+        // Establish a 400 ms pace on z1 via a real hold so 4 queued waiters predict > 1 s wait
+        // and z1 initially rejects even a final wait.
+        let seed_z1 = ra.try_acquire(&z1, 4096).unwrap();
+        sleep(Duration::from_millis(400)).await;
+        drop(seed_z1);
         let hold_z1 = ra.try_acquire(&z1, 4096).unwrap();
         let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut waiters: Vec<_> = (0..6)
+        let mut waiters: Vec<_> = (0..4)
             .map(|_| Box::pin(ra.acquire(&z1, 4096, wait_deadline)))
             .collect();
         for w in &mut waiters {
             assert!(futures::poll!(w.as_mut()).is_pending());
         }
-        // Establish a 400 ms departure interval so z1 initially rejects even a final wait.
-        drop(waiters.pop());
-        sleep(Duration::from_millis(400)).await;
-        drop(waiters.pop());
         let (out, (), ()) = tokio::join!(
             read_sized(&dl, &["z0", "z1"], "available", 4096, Some(4096)),
             async {
@@ -6500,5 +6568,379 @@ mod tests {
         );
         let out = out.expect("hedges back to freed z0 after requeued final timeout");
         assert_eq!((out.hedged, out.used_replica_idx), (true, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clustered_cancellations_on_saturated_primary_still_spill_to_peer() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 100), ("z1", 110)],
+            no_hedge_limits(),
+            ReplicaLimits {
+                max_inflight_requests: Some(2),
+                ..ReplicaLimits::default()
+            },
+        );
+        for (name, ms) in [("z0", 100), ("z1", 110)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z0 = ReplicaName::new("z0").unwrap();
+        let timing = dl.scheduler.stats.model(&z0).permit_timing(4096);
+        let _active: Vec<_> = (0..2)
+            .map(|_| ra.try_acquire_with_timing(&z0, 4096, timing).unwrap())
+            .collect();
+        let far = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut waiters: Vec<_> = (0..8)
+            .map(|_| {
+                Box::pin(ra.acquire_with_timing(
+                    &z0,
+                    4096,
+                    far,
+                    timing,
+                    crate::object_store::admission::WaitPolicy::Spill,
+                ))
+            })
+            .collect();
+        for w in &mut waiters {
+            assert!(futures::poll!(w.as_mut()).is_pending());
+        }
+        // Cancel 6 queued waiters in a burst; remaining 2 waiters + 1 arrival across 2 active
+        // 100 ms permits still predict 150 ms wait (250 ms > 165 ms peer) -> spills to z1.
+        waiters.drain(2..);
+        let out = read_sized(&dl, &["z0", "z1"], "after-cancels", 4096, Some(4096))
+            .await
+            .expect("spills to peer z1");
+        assert_eq!(out.used_replica_idx, 1);
+        drop(waiters);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_recovery_probe_does_not_mark_idle_backup_replica_overdue() {
+        // z0 runs a 35 ms probe that fails while z1 holds the pre-reserved backup (20 ms median,
+        // 20 ms overdue threshold, 40 ms rescue grace). At +30 ms (past z1's overdue threshold,
+        // before probe failure or rescue), the idle backup on z1 must not flip overdue; when z0
+        // fails at +35 ms and fallback retargets to z2, both replica and global permits activate
+        // fresh with z2's 60 ms timing.
+        let (dl, backend) = capped_downloader(
+            &[("z0", 35), ("z1", 20), ("z2", 60)],
+            DownloadLimits {
+                max_inflight_requests: 2,
+                high_priority_reserve_percent: 0,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        for (name, ms) in [("z0", 35), ("z1", 20), ("z2", 60)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        deprioritize_replica(&dl, &backend, "z0").await;
+        sleep(Duration::from_secs(60)).await;
+
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z1 = ReplicaName::new("z1").unwrap();
+        let z2 = ReplicaName::new("z2").unwrap();
+        let probe_read = read_sized(&dl, &["z0", "z1", "z2"], "slow-probe", 4096, Some(4096));
+        let inspector = async {
+            // At +30 ms: past z1's 20 ms overdue_after, before z0 fails at 35 ms.
+            sleep(Duration::from_millis(30)).await;
+            let hr = ra.headroom(&z1, 4096);
+            assert!(!hr.has_headroom, "backup still holds z1 slot");
+            assert_eq!(
+                hr.predicted_wait, None,
+                "idle standby backup must not age into an overdue stall on z1"
+            );
+
+            // Deprioritize z1 before z0 fails at +35 ms so fallback retargets to z2.
+            let timeline = RequestTimeline::default();
+            dl.scheduler
+                .stats
+                .begin(&z1, None, &timeline, 4096, Duration::from_millis(50))
+                .complete(Outcome::Failure);
+
+            // After z0 fails at +35 ms, fail z1 so z2 (started at +35 ms) completes the read.
+            sleep(Duration::from_millis(6)).await;
+            backend.set_fail(Some("z1"));
+
+            // At +39 ms (4 ms after z2 activates, before z1's 40 ms rescue): z1 is free, z2 has
+            // 56 ms left on its fresh 60 ms timing, and global combines two healthy 60 ms permits
+            // (30 ms, not overdue).
+            sleep(Duration::from_millis(3)).await;
+            assert!(ra.headroom(&z1, 4096).has_headroom);
+            assert_eq!(
+                ra.headroom(&z2, 4096).predicted_wait,
+                Some(Duration::from_millis(56)),
+                "retargeted backup should start z2 timing fresh at execution start"
+            );
+            let z2_timing = dl.scheduler.stats.model(&z2).permit_timing(4096);
+            let fill_global = dl
+                .admission()
+                .try_acquire_with_timing(Priority::Normal, 4096, z2_timing)
+                .unwrap();
+            assert_eq!(
+                dl.admission()
+                    .headroom(Priority::Normal, 4096)
+                    .predicted_wait,
+                Some(Duration::from_millis(30)),
+                "global backup permit should carry fresh z2 timing, not aged z1 timing"
+            );
+            drop(fill_global);
+        };
+        let (out, ()) = tokio::join!(probe_read, inspector);
+        let out = out.expect("retargeted z2 backup completes");
+        assert_eq!((out.primary_replica_idx, out.used_replica_idx), (0, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_unmeasured_copy_and_denied_hedge_credit_do_not_poison_baseline() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 100), ("z1", 100)],
+            DownloadLimits {
+                max_inflight_requests: 2,
+                high_priority_reserve_percent: 0,
+                hedge_budget_percent: 100,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+
+        // Establish 100 ms untimed baseline_hold on global and z1 via one completed read.
+        read_sized(&dl, &["z1"], "seed-baseline", 4096, Some(4096))
+            .await
+            .unwrap();
+        // Cancel an unmeasured 64 KiB read on z1 after 2 ms; incomplete release must not shrink
+        // baseline_hold.
+        {
+            let mut cancelled = Box::pin(read_sized(
+                &dl,
+                &["z1"],
+                "cancel-fast",
+                65_536,
+                Some(65_536),
+            ));
+            assert!(futures::poll!(cancelled.as_mut()).is_pending());
+            sleep(Duration::from_millis(2)).await;
+            drop(cancelled);
+        }
+
+        // Drain hedge credits, then let a measured 64 KiB read on z0 trigger a header hedge
+        // targeting unmeasured z1 that gets denied credit after reserving capacity.
+        dl.scheduler
+            .stats
+            .seed(&z0, Sample::from_millis(10, 65_536, 0));
+        while let Some(permit) = dl.scheduler.attempt_budget.try_hedge(&z1) {
+            drop(permit.start());
+        }
+        read_sized(&dl, &["z0", "z1"], "denied-hedge", 65_536, Some(65_536))
+            .await
+            .unwrap();
+
+        // An active untimed hold on z1 must still inherit the full 100 ms baseline_hold (not shrunk
+        // toward 2 ms or 0 ms by the cancelled copy or credit-denied hedge).
+        let hold = ra.try_acquire(&z1, 65_536).unwrap();
+        assert_eq!(
+            ra.headroom(&z1, 65_536).predicted_wait,
+            Some(Duration::from_millis(100))
+        );
+        drop(hold);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_wait_does_not_burn_final_replica_wait() {
+        let (dl, backend) = capped_downloader(
+            &[("z0", 50), ("z1", 50)],
+            DownloadLimits {
+                max_inflight_requests: 1,
+                high_priority_reserve_percent: 0,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        for name in ["z0", "z1"] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(50, 4096, 0),
+            );
+        }
+        deprioritize_replica(&dl, &backend, "z1").await;
+        backend.set_fail(None);
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let seed = ra.try_acquire(&z0, 4096).unwrap();
+        sleep(Duration::from_millis(400)).await;
+        drop(seed);
+        let _hold_z0 = ra.try_acquire(&z0, 4096).unwrap();
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut waiters: Vec<_> = (0..4)
+            .map(|_| Box::pin(ra.acquire(&z0, 4096, far)))
+            .collect();
+        for waiter in &mut waiters {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        let hold_z1 = ra.try_acquire(&z1, 4096).unwrap();
+
+        let global = Arc::clone(dl.admission());
+        let g_hold = global.try_acquire(Priority::Normal, 4096).unwrap();
+        let (out, (), ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "global-then-reject", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(10)).await;
+                drop(g_hold);
+            },
+            async {
+                sleep(Duration::from_millis(100)).await;
+                drop(hold_z1);
+            }
+        );
+        let out =
+            out.expect("z0 rejected the copy without queueing it, so z1's final wait is unspent");
+        assert_eq!(out.used_replica_idx, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_replica_overload_queues_on_best_local_replica_instead_of_worst_remote() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 50), ("z1", 60), ("z2", 120)],
+            no_hedge_limits(),
+            cap_one(),
+        );
+        for (name, ms) in [("z0", 50), ("z1", 60), ("z2", 120)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let z2 = ReplicaName::new("z2").unwrap();
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+
+        let block_replica = |replica: &ReplicaName, queued_count: usize| {
+            let dl = dl.clone();
+            let ra = Arc::clone(&ra);
+            let replica = replica.clone();
+            async move {
+                let timing = dl.scheduler.stats.model(&replica).permit_timing(4096);
+                let hold = ra.try_acquire_with_timing(&replica, 4096, timing).unwrap();
+                let mut waiters: Vec<_> = (0..queued_count)
+                    .map(|_| {
+                        let ra = Arc::clone(&ra);
+                        let replica = replica.clone();
+                        Box::pin(async move {
+                            ra.acquire_with_timing(
+                                &replica,
+                                4096,
+                                far,
+                                timing,
+                                crate::object_store::admission::WaitPolicy::HardShed,
+                            )
+                            .await
+                        })
+                    })
+                    .collect();
+                for waiter in &mut waiters {
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+                }
+                (hold, waiters)
+            }
+        };
+
+        // All three replicas exceed the 100 ms Spill threshold: z0 (~200 ms local), z1 (~300 ms
+        // remote), z2 (~720 ms remote). Pass 1 must escape all three under Spill and Pass 2 must
+        // place the HardShed wait on local z0 rather than worst remote z2.
+        let (hold_z0, waiters_z0) = block_replica(&z0, 3).await;
+        let (_hold_z1, _waiters_z1) = block_replica(&z1, 4).await;
+        let (_hold_z2, _waiters_z2) = block_replica(&z2, 5).await;
+
+        let (out, ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1", "z2"], "best-overload", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(20)).await;
+                assert_eq!(ra.headroom(&z0, 4096).waiting, 4, "must queue on local z0");
+                assert_eq!(
+                    ra.headroom(&z2, 4096).waiting,
+                    5,
+                    "must not queue on worst z2"
+                );
+                drop(waiters_z0);
+                drop(hold_z0);
+            }
+        );
+        let out = out.expect("completes on best local replica z0");
+        assert_eq!(out.used_replica_idx, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_primary_and_busy_peer_queues_on_healthy_peer_under_hard_shed() {
+        let (dl, _) = capped_downloader(&[("z0", 50), ("z1", 50)], no_hedge_limits(), cap_one());
+        for name in ["z0", "z1"] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(50, 4096, 0),
+            );
+        }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let timing = dl.scheduler.stats.model(&z0).permit_timing(4096);
+
+        // Stall z0 for 500 ms so its Spill wait (500 ms) exceeds healthy z1's busy queue (250 ms),
+        // even though z0's blip-first HardShed wait would be only 50 ms.
+        let _stalled_z0 = ra.try_acquire_with_timing(&z0, 4096, timing).unwrap();
+        sleep(Duration::from_millis(500)).await;
+
+        let hold_z1 = ra.try_acquire_with_timing(&z1, 4096, timing).unwrap();
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut waiters_z1: Vec<_> = (0..4)
+            .map(|_| {
+                Box::pin(ra.acquire_with_timing(
+                    &z1,
+                    4096,
+                    far,
+                    timing,
+                    crate::object_store::admission::WaitPolicy::HardShed,
+                ))
+            })
+            .collect();
+        for waiter in &mut waiters_z1 {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+
+        let (out, ()) = tokio::join!(
+            read_sized(
+                &dl,
+                &["z0", "z1"],
+                "healthy-peer-hard-shed",
+                4096,
+                Some(4096)
+            ),
+            async {
+                sleep(Duration::from_millis(20)).await;
+                assert_eq!(
+                    ra.headroom(&z1, 4096).waiting,
+                    5,
+                    "must requeue on healthy z1"
+                );
+                assert_eq!(
+                    ra.headroom(&z0, 4096).waiting,
+                    0,
+                    "must not queue on stalled z0"
+                );
+                drop(waiters_z1);
+                drop(hold_z1);
+            }
+        );
+        let out = out.expect("completes on healthy peer z1 instead of getting stuck behind z0");
+        assert_eq!(out.used_replica_idx, 1);
     }
 }

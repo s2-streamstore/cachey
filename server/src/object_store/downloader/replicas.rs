@@ -24,7 +24,7 @@ use super::{
 use crate::object_store::simulation::{self, AttemptKind};
 use crate::{
     object_store::{
-        admission::{AcquireError, CopyPermit, TryAcquireCopy, try_acquire_copy},
+        admission::{AcquireError, CopyPermit, TryAcquireCopy, try_reserve_copy},
         budget::{HedgePermit, RetryPermit},
         stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
     },
@@ -591,9 +591,10 @@ impl Followups<'_> {
                         return Some((index, retrying, None));
                     }
                     Some(replica_admission) => {
-                        if let Some(new_replica) = replica_admission
-                            .try_acquire(&self.request.download.replicas[index], self.request.bytes)
-                        {
+                        if let Some(new_replica) = replica_admission.try_reserve_standby(
+                            &self.request.download.replicas[index],
+                            self.request.bytes,
+                        ) {
                             backup.permit.swap_replica(Some(new_replica));
                             backup.replica_idx = index;
                             return Some((index, retrying, None));
@@ -632,7 +633,7 @@ impl Followups<'_> {
                 return Some((index, retrying, None));
             }
             match scheduler
-                .try_acquire_copy(&self.request.download.replicas[index], self.request.bytes)
+                .try_reserve_copy(&self.request.download.replicas[index], self.request.bytes)
             {
                 TryAcquireCopy::Acquired(permit) => return Some((index, retrying, Some(permit))),
                 TryAcquireCopy::ReplicaFull => {
@@ -654,9 +655,30 @@ impl Followups<'_> {
         }
     }
 
+    fn has_escape_peers(
+        &self,
+        routing: &RoutingSnapshot,
+        index: usize,
+        remaining: Duration,
+    ) -> bool {
+        self.states.replicas[index].local_queue != LocalQueue::Requeued
+            && self
+                .states
+                .replicas
+                .iter()
+                .enumerate()
+                .any(|(peer, replica)| {
+                    peer != index
+                        && (!replica.tried
+                            || (!self.final_queue_exhausted
+                                && replica.local_queue == LocalQueue::TimedOut))
+                        && routing.worth_escaping_to(peer, remaining)
+                })
+    }
+
     /// Prefer untried replicas. Retry a failed body only after other copies finish,
     /// at most once per download and within the retry budget.
-    fn next(&mut self, trigger: Trigger, idle: bool) -> Option<CopyAttempt> {
+    fn next(&mut self, trigger: Trigger, idle: bool) -> Option<(CopyAttempt, RoutingSnapshot)> {
         if let Trigger::Rescue(rescue) = trigger
             && self.states.replicas[rescue.index].tried
             && !self.states.replicas[rescue.index]
@@ -733,16 +755,8 @@ impl Followups<'_> {
         self.retried |= retrying;
         let permits = admission.map(|admission| AttemptPermits { admission, credit });
         self.started(index);
-        let has_escape_peers = self.states.replicas[index].local_queue != LocalQueue::Requeued
-            && self
-                .states
-                .replicas
-                .iter()
-                .enumerate()
-                .any(|(peer, replica)| {
-                    !replica.tried && routing.worth_escaping_to(peer, remaining)
-                });
-        Some(CopyAttempt {
+        let has_escape_peers = self.has_escape_peers(&routing, index, remaining);
+        let copy = CopyAttempt {
             index,
             model: routing.model(index).clone(),
             is_primary: false,
@@ -756,13 +770,14 @@ impl Followups<'_> {
             },
             probe: None,
             permits,
-        })
+        };
+        Some((copy, routing))
     }
 }
 
 impl DownloadScheduler {
-    fn try_acquire_copy(&self, replica: &ReplicaName, bytes: u64) -> TryAcquireCopy {
-        try_acquire_copy(
+    fn try_reserve_copy(&self, replica: &ReplicaName, bytes: u64) -> TryAcquireCopy {
+        try_reserve_copy(
             &self.shared.admission,
             self.priority,
             self.replica_admission.as_deref(),
@@ -902,7 +917,7 @@ impl DownloadScheduler {
                 phase = hedge.due() => Trigger::Hedge(phase),
             };
             if active.len() < MAX_CONCURRENT_COPIES
-                && let Some(mut copy) = followups.next(trigger, active.is_empty())
+                && let Some((mut copy, routing)) = followups.next(trigger, active.is_empty())
             {
                 if take_over_primary {
                     copy.is_primary = true;
@@ -913,13 +928,7 @@ impl DownloadScheduler {
                         request.bytes,
                         self.policy.hedge_budget_percent > 0 && !probing,
                     );
-                    let fresh = self.stats.snapshot(
-                        request.download.replicas,
-                        request.bytes,
-                        self.policy,
-                        self.replica_admission.as_deref(),
-                    );
-                    rescues = fresh.rescue_schedule(copy.index, probing);
+                    rescues = routing.rescue_schedule(copy.index, probing);
                 }
                 if matches!(trigger, Trigger::Hedge(_)) {
                     hedge.disarm();
@@ -941,10 +950,10 @@ impl DownloadScheduler {
         let mut index = match routing.primary_with_backup(remaining) {
             (backup_idx, Some((probe_idx, probe))) => {
                 let reservations = self
-                    .try_acquire_copy(&replicas[probe_idx], bytes)
+                    .try_reserve_copy(&replicas[probe_idx], bytes)
                     .into_permit()
                     .and_then(|probe_permit| {
-                        match self.try_acquire_copy(&replicas[backup_idx], bytes) {
+                        match self.try_reserve_copy(&replicas[backup_idx], bytes) {
                             TryAcquireCopy::Acquired(permit) => Some((
                                 probe_permit,
                                 Some(BackupPermit {
@@ -996,7 +1005,7 @@ impl DownloadScheduler {
             let mut candidate = Some(index);
             while let Some(current) = candidate {
                 visited.insert(current);
-                match self.try_acquire_copy(&replicas[current], bytes) {
+                match self.try_reserve_copy(&replicas[current], bytes) {
                     TryAcquireCopy::Acquired(admission) => {
                         index = current;
                         permits = Some(AttemptPermits {
