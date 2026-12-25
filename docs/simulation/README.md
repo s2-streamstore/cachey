@@ -42,7 +42,7 @@ into reads rejected immediately versus reads that failed after entering an
 admission queue. `admission_wait` summarizes queue delay
 (`first_copy.start_us - read.started_us`) across admitted reads.
 `outside_fault_window_failures` complements `fault_window_failures` to surface
-failures outside fault windows without tracing. `peak_copies_by_replica` and
+non-cancelled failures outside fault windows without tracing. `peak_copies_by_replica` and
 `peak_bytes_by_replica` record per-replica admission peaks, while
 `primary_by_replica` alongside `wins_by_replica` compares initial routing
 against winning replicas. Dual-priority fixtures (`high_priority_ppm > 0`)

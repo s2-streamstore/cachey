@@ -422,6 +422,11 @@ impl Report {
                 );
             }
         }
+        let is_failure = |read: &&Read| {
+            read.error
+                .as_deref()
+                .is_some_and(|err| err != "caller_cancelled")
+        };
         Self {
             seed,
             histogram_mode: if native {
@@ -442,14 +447,11 @@ impl Report {
             instant_sheds,
             late_admission_timeouts,
             fault_window_arrivals: reads.iter().filter(fault_window).count(),
-            fault_window_failures: reads
-                .iter()
-                .filter(fault_window)
-                .filter(|read| read.error.is_some())
-                .count(),
+            fault_window_failures: reads.iter().filter(fault_window).filter(is_failure).count(),
             outside_fault_window_failures: reads
                 .iter()
-                .filter(|read| !fault_window(read) && read.error.is_some())
+                .filter(|read| !fault_window(read))
+                .filter(is_failure)
                 .count(),
             admission_wait: Latency::new(admission_waits),
             success_latency: Latency::new(
