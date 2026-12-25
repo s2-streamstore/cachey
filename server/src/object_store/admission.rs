@@ -91,7 +91,7 @@ pub(super) const MIN_WAIT: Duration = Duration::from_millis(100);
 /// absorbed without building multi-second queues under sustained overload.
 const FINAL_REPLICA_WAIT_CAP: Duration = Duration::from_secs(1);
 
-/// Neutral, domain-free admission core.
+/// Policy-neutral admission core.
 mod core {
     use std::{
         collections::{BTreeMap, VecDeque},
@@ -192,10 +192,13 @@ mod core {
     }
 
     /// Waiter wakeups collected under mutexes, to be delivered after releasing all locks.
-    /// Dropping without calling [`Self::deliver`] still delivers remaining outcomes under
-    /// `catch_unwind` so a panicking waker cannot strand unrelated waiters.
+    /// Stores the common single-waiter handoff inline to avoid heap allocation under locks, and
+    /// spills to a `VecDeque` only for additional wakeups. Dropping without calling
+    /// [`Self::deliver`] still delivers remaining outcomes under `catch_unwind` so a panicking
+    /// waker cannot strand unrelated waiters.
     #[must_use = "pending admission wakeups must be delivered outside locks"]
     pub(super) struct PendingWakes<W> {
+        first: Option<(oneshot::Sender<W>, W)>,
         wakes: VecDeque<(oneshot::Sender<W>, W)>,
         dropped: VecDeque<oneshot::Sender<W>>,
     }
@@ -203,13 +206,18 @@ mod core {
     impl<W> PendingWakes<W> {
         pub(super) fn new() -> Self {
             Self {
+                first: None,
                 wakes: VecDeque::new(),
                 dropped: VecDeque::new(),
             }
         }
 
         pub(super) fn push(&mut self, tx: oneshot::Sender<W>, outcome: W) {
-            self.wakes.push_back((tx, outcome));
+            if self.first.is_none() && self.wakes.is_empty() {
+                self.first = Some((tx, outcome));
+            } else {
+                self.wakes.push_back((tx, outcome));
+            }
         }
 
         pub(super) fn push_dropped(&mut self, tx: oneshot::Sender<W>) {
@@ -217,6 +225,9 @@ mod core {
         }
 
         pub(super) fn deliver(mut self) {
+            if let Some((tx, outcome)) = self.first.take() {
+                let _ = tx.send(outcome);
+            }
             while let Some((tx, outcome)) = self.wakes.pop_front() {
                 let _ = tx.send(outcome);
             }
@@ -228,6 +239,11 @@ mod core {
 
     impl<W> Drop for PendingWakes<W> {
         fn drop(&mut self) {
+            if let Some((tx, outcome)) = self.first.take() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = tx.send(outcome);
+                }));
+            }
             while let Some((tx, outcome)) = self.wakes.pop_front() {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = tx.send(outcome);
@@ -471,8 +487,6 @@ mod core {
         overdue_byte_rate: f64,
         untimed_reqs: u32,
         untimed_bytes: u64,
-        other_reqs: u32,
-        other_bytes: u64,
     }
 
     fn rate_wait(needed_reqs: u64, req_rate: f64, needed_bytes: u64, byte_rate: f64) -> Duration {
@@ -799,7 +813,9 @@ mod core {
                     }
                 }
             }
-            if self.total_reserved_requests() == 0 && !self.has_waiters() {
+            let no_overdue = self.overdue_count[Priority::High.index()] == 0
+                && self.overdue_count[Priority::Normal.index()] == 0;
+            if no_overdue || (self.total_reserved_requests() == 0 && !self.has_waiters()) {
                 self.queues[Priority::High.index()].clear_expired_sojourn();
                 self.queues[Priority::Normal.index()].clear_expired_sojourn();
             }
@@ -843,18 +859,14 @@ mod core {
                 rates.overdue_count += self.overdue_count[i];
                 rates.overdue_req_rate += self.overdue_req_rate[i];
                 rates.overdue_byte_rate += self.overdue_byte_rate[i];
-                let untimed_reqs = self.reserved_requests[i]
+                rates.untimed_reqs += self.reserved_requests[i]
                     - self.healthy_count[i]
                     - self.overdue_count[i]
                     - self.standby_requests[i];
-                let untimed_bytes = self.reserved_bytes[i]
+                rates.untimed_bytes += self.reserved_bytes[i]
                     - self.healthy_bytes[i]
                     - self.overdue_bytes[i]
                     - self.standby_bytes[i];
-                rates.untimed_reqs += untimed_reqs;
-                rates.untimed_bytes += untimed_bytes;
-                rates.other_reqs += untimed_reqs + self.standby_requests[i];
-                rates.other_bytes += untimed_bytes + self.standby_bytes[i];
             }
             if let Some(base) = self.baseline_hold
                 && rates.untimed_reqs > 0
@@ -888,8 +900,8 @@ mod core {
                     needed_bytes,
                     rates.healthy_byte_rate,
                 );
-                let lone_permit_required =
-                    u64::from(rates.other_reqs) < needed_reqs || rates.other_bytes < needed_bytes;
+                let lone_permit_required = u64::from(rates.untimed_reqs) < needed_reqs
+                    || rates.untimed_bytes < needed_bytes;
                 if rates.healthy_count == 1
                     && lone_permit_required
                     && let Some(active) = self.lone_healthy_permit(normal_only)
@@ -3823,6 +3835,117 @@ mod tests {
         );
         drop((unmeasured_hold, timed_hold));
         mixed.state.lock().assert_invariants(mixed.caps);
+
+        // Idle standby reservations (e.g. a 1 MiB recovery backup) must NOT suppress the lone
+        // healthy permit's residual floor for a 64 KiB arrival.
+        let timed_hold = mixed
+            .try_acquire_with_timing(Priority::Normal, 16 * MIB, timing)
+            .unwrap();
+        let standby_backup = try_reserve_copy(
+            &mixed,
+            Priority::Normal,
+            None,
+            &ReplicaName::new("r0").unwrap(),
+            MIB,
+        )
+        .into_permit()
+        .unwrap();
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            mixed.headroom(Priority::Normal, 64 * KIB).predicted_wait,
+            Some(Duration::from_millis(190)),
+            "standby backup must not suppress lone timed permit residual floor"
+        );
+        drop((standby_backup, timed_hold));
+        mixed.state.lock().assert_invariants(mixed.caps);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_last_overdue_permit_clears_expired_sojourn_before_later_stall() {
+        const MIB: u64 = 1024 * 1024;
+        let admission = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: 16 * MIB,
+            max_inflight_requests: 8,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let r0 = ReplicaName::new("r0").unwrap();
+        let timing_a = Some(PermitTiming {
+            expected_hold: Duration::from_millis(20),
+            overdue_after: Duration::from_millis(50),
+        });
+        let timing_b = Some(PermitTiming {
+            expected_hold: Duration::from_millis(50),
+            overdue_after: Duration::from_millis(500),
+        });
+
+        let mut permit_a = try_reserve_copy(&admission, Priority::Normal, None, &r0, 8 * MIB)
+            .into_permit()
+            .unwrap();
+        permit_a.activate(timing_a);
+        let mut permit_b = try_reserve_copy(&admission, Priority::Normal, None, &r0, 8 * MIB)
+            .into_permit()
+            .unwrap();
+        permit_b.activate(timing_b);
+
+        // Advance until A is overdue while B is still healthy, then let a 16 MiB waiter expire
+        // after 200 ms.
+        sleep(Duration::from_millis(60)).await;
+        let patience = Duration::from_millis(200);
+        let mut expired = std::pin::pin!(admission.acquire_with_timing(
+            Priority::Normal,
+            16 * MIB,
+            Instant::now() + patience,
+            Some(patience),
+            timing_b,
+            WaitPolicy::HardShed,
+        ));
+        assert!(futures::poll!(expired.as_mut()).is_pending());
+        sleep(patience).await;
+        assert!(matches!(
+            expired.await,
+            Err(DownloadError::AdmissionTimeout)
+        ));
+        assert_eq!(
+            admission
+                .state
+                .lock()
+                .queue(Priority::Normal)
+                .expired_sojourn(),
+            Some(patience)
+        );
+
+        // Cancel A (incomplete release) while B stays healthy: no overdue permits remain, so A's
+        // old 200 ms sojourn clears even though the budget is not idle.
+        drop(permit_a);
+        assert_eq!(
+            admission
+                .state
+                .lock()
+                .queue(Priority::Normal)
+                .expired_sojourn(),
+            None
+        );
+
+        // Later B crosses its own 500 ms overdue threshold; a new 16 MiB read with 100 ms slack
+        // must queue (not immediately shed on A's old 200 ms sojourn).
+        sleep(Duration::from_millis(260)).await;
+        let mut later = std::pin::pin!(admission.acquire_with_timing(
+            Priority::Normal,
+            16 * MIB,
+            Instant::now() + Duration::from_millis(100),
+            Some(Duration::from_millis(100)),
+            timing_b,
+            WaitPolicy::HardShed,
+        ));
+        assert!(
+            futures::poll!(later.as_mut()).is_pending(),
+            "new arrival must not shed on an already-cancelled earlier stall's sojourn"
+        );
+        drop(permit_b);
+        let granted = later.await.expect("B finishing admits the queued read");
+        drop(granted);
+        admission.state.lock().assert_invariants(admission.caps);
     }
 
     #[tokio::test(start_paused = true)]
