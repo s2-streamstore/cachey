@@ -678,7 +678,7 @@ impl Followups<'_> {
 
     /// Prefer untried replicas. Retry a failed body only after other copies finish,
     /// at most once per download and within the retry budget.
-    fn next(&mut self, trigger: Trigger, idle: bool) -> Option<CopyAttempt> {
+    fn next(&mut self, trigger: Trigger, idle: bool) -> Option<(CopyAttempt, RoutingSnapshot)> {
         if let Trigger::Rescue(rescue) = trigger
             && self.states.replicas[rescue.index].tried
             && !self.states.replicas[rescue.index]
@@ -756,7 +756,7 @@ impl Followups<'_> {
         let permits = admission.map(|admission| AttemptPermits { admission, credit });
         self.started(index);
         let has_escape_peers = self.has_escape_peers(&routing, index, remaining);
-        Some(CopyAttempt {
+        let copy = CopyAttempt {
             index,
             model: routing.model(index).clone(),
             is_primary: false,
@@ -770,7 +770,8 @@ impl Followups<'_> {
             },
             probe: None,
             permits,
-        })
+        };
+        Some((copy, routing))
     }
 }
 
@@ -916,7 +917,7 @@ impl DownloadScheduler {
                 phase = hedge.due() => Trigger::Hedge(phase),
             };
             if active.len() < MAX_CONCURRENT_COPIES
-                && let Some(mut copy) = followups.next(trigger, active.is_empty())
+                && let Some((mut copy, routing)) = followups.next(trigger, active.is_empty())
             {
                 if take_over_primary {
                     copy.is_primary = true;
@@ -927,13 +928,7 @@ impl DownloadScheduler {
                         request.bytes,
                         self.policy.hedge_budget_percent > 0 && !probing,
                     );
-                    let fresh = self.stats.snapshot(
-                        request.download.replicas,
-                        request.bytes,
-                        self.policy,
-                        self.replica_admission.as_deref(),
-                    );
-                    rescues = fresh.rescue_schedule(copy.index, probing);
+                    rescues = routing.rescue_schedule(copy.index, probing);
                 }
                 if matches!(trigger, Trigger::Hedge(_)) {
                     hedge.disarm();

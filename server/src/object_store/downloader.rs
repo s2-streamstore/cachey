@@ -534,6 +534,7 @@ impl ReplicaOperation<'_> {
             self.bytes,
             latest_start,
             allowance,
+            self.model.permit_timing(self.bytes),
             self.has_escape_peers,
         )
         .await

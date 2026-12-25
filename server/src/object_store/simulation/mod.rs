@@ -1025,6 +1025,7 @@ async fn simulation_records_retry_global_then_global_shed_as_queued_timeout() {
                 10,
                 now + Duration::from_millis(500),
                 Duration::from_millis(200),
+                replica_timing,
                 false,
             ));
             assert!(futures::poll!(bounce.as_mut()).is_pending());
