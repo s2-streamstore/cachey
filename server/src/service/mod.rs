@@ -2767,58 +2767,52 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct DynamicDelayBackend {
+        delays: Arc<parking_lot::Mutex<std::collections::HashMap<String, Duration>>>,
+    }
+
+    impl Backend for DynamicDelayBackend {
+        type Config = ();
+        type Replica = ();
+        type Request = ();
+
+        fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
+            self.delays.lock().contains_key(name.as_ref()).then_some(())
+        }
+
+        fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+            Ok(())
+        }
+
+        async fn read(&self, request: ReadRequest<'_, Self>) -> Result<ObjectPiece, DownloadError> {
+            let delay = self.delays.lock()[request.replica_name.as_ref()];
+            tokio::time::sleep(delay).await;
+            Ok(ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn per_backend_replica_locality_margin_is_isolated() {
-        #[derive(Debug)]
-        struct DynamicDelayBackend {
-            delays: Arc<parking_lot::Mutex<std::collections::HashMap<String, Duration>>>,
-        }
-
-        impl Backend for DynamicDelayBackend {
-            type Config = ();
-            type Replica = ();
-            type Request = ();
-
-            fn resolve_replica(&self, name: &ReplicaName) -> Option<Self::Replica> {
-                self.delays.lock().contains_key(name.as_ref()).then_some(())
-            }
-
-            fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
-                Ok(())
-            }
-
-            async fn read(
-                &self,
-                request: ReadRequest<'_, Self>,
-            ) -> Result<ObjectPiece, DownloadError> {
-                let delay = self.delays.lock()[request.replica_name.as_ref()];
-                tokio::time::sleep(delay).await;
-                Ok(ObjectPiece::new(0, Bytes::from_static(b"data"), 4))
-            }
-        }
-
         let delays = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
             ("az5".to_owned(), Duration::from_millis(2)),
             ("az6".to_owned(), Duration::from_millis(1)),
         ])));
+        let backend = |name: &'static str| {
+            RegisteredBackend::new(
+                name,
+                DynamicDelayBackend {
+                    delays: Arc::clone(&delays),
+                },
+            )
+            .with_hedge_budget_percent(0)
+        };
         let service = CacheyService::new(
             ServiceConfig {
                 backends: vec![
-                    RegisteredBackend::new(
-                        "s3",
-                        DynamicDelayBackend {
-                            delays: Arc::clone(&delays),
-                        },
-                    )
-                    .with_hedge_budget_percent(0),
-                    RegisteredBackend::new(
-                        "native",
-                        DynamicDelayBackend {
-                            delays: Arc::clone(&delays),
-                        },
-                    )
-                    .with_hedge_budget_percent(0)
-                    .with_replica_locality_margin(Duration::from_millis(10)),
+                    backend("zero_margin").with_replica_locality_margin(Duration::ZERO),
+                    backend("s3"),
+                    backend("native").with_replica_locality_margin(Duration::from_millis(10)),
                 ],
                 cache: CacheConfig {
                     memory_size: ByteSize::mib(16),
@@ -2844,39 +2838,62 @@ mod tests {
             }
         };
 
-        // Warm both replicas on both backends.
-        for backend in ["s3", "native"] {
+        for name in ["zero_margin", "s3", "native"] {
             assert_eq!(
-                fetch(backend, &format!("{backend}-warm-az5"), &["az5"]).await,
+                fetch(name, &format!("{name}-warm-az5"), &["az5"]).await,
                 "az5"
             );
             assert_eq!(
-                fetch(backend, &format!("{backend}-warm-az6"), &["az6"]).await,
+                fetch(name, &format!("{name}-warm-az6"), &["az6"]).await,
                 "az6"
             );
         }
 
-        // Default backend flips to faster peer (1 ms * 1.5 = 1.5 ms < 2 ms); native stays local
-        // because 1 ms + 10 ms = 11 ms > 2 ms.
-        assert_eq!(fetch("s3", "s3-probe", &["az5", "az6"]).await, "az6");
+        // Pure 1.5x flips to faster peer (1 ms * 1.5 < 2 ms), while default (5 ms) and native
+        // (10 ms) keep healthy reads local.
+        assert_eq!(
+            fetch("zero_margin", "zero-probe", &["az5", "az6"]).await,
+            "az6"
+        );
+        assert_eq!(fetch("s3", "s3-probe", &["az5", "az6"]).await, "az5");
         assert_eq!(
             fetch("native", "native-probe", &["az5", "az6"]).await,
             "az5"
         );
 
-        // Once az5 genuinely degrades past az6 + margin (20 ms > 11 ms), native shifts to az6.
+        // At 8 ms on az5: default (5 ms -> 6 ms < 8 ms) shifts to az6, while native (10 ms ->
+        // 11 ms > 8 ms) stays local.
+        delays
+            .lock()
+            .insert("az5".to_owned(), Duration::from_millis(8));
+        let mut s3_shifted = false;
+        for i in 0..32 {
+            if fetch("s3", &format!("s3-mid-{i}"), &["az5", "az6"]).await == "az6" {
+                s3_shifted = true;
+                break;
+            }
+        }
+        assert!(s3_shifted, "default 5 ms margin must shift at 8 ms vs 1 ms");
+        for i in 0..16 {
+            assert_eq!(
+                fetch("native", &format!("native-mid-{i}"), &["az5", "az6"]).await,
+                "az5"
+            );
+        }
+
+        // Once az5 degrades past az6 + 10 ms (20 ms > 11 ms), native shifts to az6 too.
         delays
             .lock()
             .insert("az5".to_owned(), Duration::from_millis(20));
-        let mut shifted = false;
+        let mut native_shifted = false;
         for i in 0..32 {
             if fetch("native", &format!("native-degraded-{i}"), &["az5", "az6"]).await == "az6" {
-                shifted = true;
+                native_shifted = true;
                 break;
             }
         }
         assert!(
-            shifted,
+            native_shifted,
             "native backend must shift to az6 when az5 degrades"
         );
     }

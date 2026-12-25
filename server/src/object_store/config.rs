@@ -4,6 +4,13 @@ use aws_sdk_s3::config::{retry::RetryConfig, timeout::TimeoutConfig};
 
 use crate::types::{DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT, normal_priority_cap};
 
+/// Default minimum latency margin applied to non-preferred replicas (after the first).
+///
+/// Peers are evaluated with a locality penalty of `max(latency / 2, margin)`. At 5 ms this
+/// preserves pure 1.5× routing for peers above 10 ms (such as S3 Standard) while preventing minor
+/// sub-millisecond or low-millisecond jitter from drifting reads cross-AZ on fast stores.
+pub const DEFAULT_REPLICA_LOCALITY_MARGIN: Duration = Duration::from_millis(5);
+
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadLimits {
     /// Shared timeout for a download's copies to one replica, from first admission through
@@ -171,7 +178,7 @@ impl DownloadLimits {
             replica_timeout: self.replica_timeout,
             download_timeout: self.download_timeout,
             hedge_budget_percent: self.hedge_budget_percent,
-            replica_locality_margin: Duration::ZERO,
+            replica_locality_margin: DEFAULT_REPLICA_LOCALITY_MARGIN,
         }
     }
 
@@ -517,32 +524,25 @@ mod tests {
     #[test]
     fn download_policy_overrides_apply_replica_locality_margin() {
         let base = super::DownloadPolicy::default();
-        assert_eq!(base.replica_locality_margin, Duration::ZERO);
+        assert_eq!(
+            base.replica_locality_margin,
+            super::DEFAULT_REPLICA_LOCALITY_MARGIN
+        );
 
         let inherited = super::DownloadPolicyOverrides::default().apply(base);
         assert_eq!(inherited, base);
 
-        let overridden = super::DownloadPolicyOverrides {
-            replica_locality_margin: Some(Duration::from_millis(10)),
-            ..super::DownloadPolicyOverrides::default()
+        for margin in [Duration::ZERO, Duration::from_millis(10), Duration::MAX] {
+            let overridden = super::DownloadPolicyOverrides {
+                replica_locality_margin: Some(margin),
+                ..super::DownloadPolicyOverrides::default()
+            }
+            .apply(base);
+            assert_eq!(overridden.replica_locality_margin, margin);
+            assert_eq!(overridden.replica_timeout, base.replica_timeout);
+            assert_eq!(overridden.download_timeout, base.download_timeout);
+            assert_eq!(overridden.hedge_budget_percent, base.hedge_budget_percent);
+            overridden.validate().expect("valid overridden policy");
         }
-        .apply(base);
-        assert_eq!(
-            overridden.replica_locality_margin,
-            Duration::from_millis(10)
-        );
-        assert_eq!(overridden.replica_timeout, base.replica_timeout);
-        assert_eq!(overridden.download_timeout, base.download_timeout);
-        assert_eq!(overridden.hedge_budget_percent, base.hedge_budget_percent);
-        overridden.validate().expect("valid overridden policy");
-
-        let max_margin = super::DownloadPolicyOverrides {
-            replica_locality_margin: Some(Duration::MAX),
-            ..super::DownloadPolicyOverrides::default()
-        }
-        .apply(base);
-        max_margin
-            .validate()
-            .expect("Duration::MAX locality margin is valid");
     }
 }

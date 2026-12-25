@@ -605,6 +605,12 @@ pub struct ReplicaStats {
 struct RoutingCost(u128);
 
 impl RoutingCost {
+    const ZERO: Self = Self(0);
+
+    fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
     fn locality_adjusted(latency: Duration, index: usize, min_margin: Duration) -> Self {
         let nanos = latency.as_nanos();
         if index == 0 {
@@ -709,15 +715,12 @@ impl RoutingSnapshot {
         }
         let candidate_cost = self.effective_cost(candidate);
         let primary = &self.replicas[full_primary];
-        let wait = Self::estimated_wait(primary.raw_latency, full_headroom);
-        let wait_cost = primary.routing_cost.add_duration(wait);
-        // At cold start (unmeasured peers with no observed wait yet and equal locality-adjusted
-        // cost), spill to an unmeasured peer rather than piling onto one replica.
-        candidate_cost < wait_cost
-            || (wait.is_zero()
-                && primary.raw_latency.is_zero()
-                && self.replicas[candidate].raw_latency.is_zero()
-                && candidate_cost == wait_cost)
+        let wait_cost = primary
+            .routing_cost
+            .add_duration(Self::estimated_wait(primary.raw_latency, full_headroom));
+        // At cold start (`wait_cost == 0`, `candidate_cost == 0`), spill to an unmeasured peer
+        // rather than piling onto one replica.
+        candidate_cost < wait_cost || (wait_cost.is_zero() && candidate_cost.is_zero())
     }
 
     fn compare(&self, left: usize, right: usize, remaining: Duration) -> std::cmp::Ordering {
@@ -1022,17 +1025,24 @@ impl ReplicaStats {
                     if index > 0 && !matches!(median, Some(Median::Observed(_))) {
                         latency = latency.max(preferred_latency);
                     }
+                    let routing_cost = if index > 0 && latency.is_zero() {
+                        // Keep cold-start peers at zero until measurements exist so bursts spill
+                        // across headroom instead of piling onto one unmeasured replica.
+                        RoutingCost::ZERO
+                    } else {
+                        RoutingCost::locality_adjusted(
+                            latency,
+                            index,
+                            policy.replica_locality_margin,
+                        )
+                    };
                     ReplicaSnapshot {
                         stats: state.clone(),
                         model,
                         median: median.map(Median::value),
                         tail,
                         raw_latency: latency,
-                        routing_cost: RoutingCost::locality_adjusted(
-                            latency,
-                            index,
-                            policy.replica_locality_margin,
-                        ),
+                        routing_cost,
                         deprioritized: stats.deprioritized,
                         error_rate: stats.error_rate(now),
                         overloaded: now < stats.overload_until,
@@ -1235,7 +1245,8 @@ mod tests {
         let margin = Duration::from_millis(10);
 
         // Sub-ms / low-ms Capacitor-like jitter (1.6 ms local vs 1.05 ms peer):
-        // default 1.5x flips to peer (1.05 * 1.5 = 1.575 < 1.6), while a 10 ms floor stays local.
+        // pure 1.5x (margin = 0) flips to peer (1.05 * 1.5 = 1.575 < 1.6), while the default
+        // 5 ms margin (and a raised 10 ms margin) keeps healthy reads local.
         let stats = ReplicaStats::default();
         stats.seed(
             &replicas[0],
@@ -1256,11 +1267,28 @@ mod tests {
             },
         );
         stats.seed_latency(&replicas[2], 3);
-        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
+        assert_eq!(
+            best_with_margin(&stats, &replicas, Duration::ZERO, Duration::from_secs(1)),
+            Some(1)
+        );
+        assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(0));
         assert_eq!(
             best_with_margin(&stats, &replicas, margin, Duration::from_secs(1)),
             Some(0)
         );
+
+        // Default 5 ms margin keeps local up to peer + 5 ms and flips once local exceeds it.
+        for (latencies, expected) in [([5, 1, 2], 0), ([6, 1, 2], 0), ([7, 1, 2], 1)] {
+            let stats = ReplicaStats::default();
+            for (replica, millis) in replicas.iter().zip(latencies) {
+                stats.seed_latency(replica, millis);
+            }
+            assert_eq!(
+                best(&stats, &replicas, Duration::from_secs(1)),
+                Some(expected),
+                "default margin latencies={latencies:?}"
+            );
+        }
 
         // With margin = 10 ms, local wins up to peer + 10 ms, loses once genuinely slower, and
         // slower latencies (> 2 * margin) still govern via the 1.5x relative factor.
@@ -1390,6 +1418,17 @@ mod tests {
         assert!(probe.is_some());
         drop(probe);
 
+        // An unmeasured deprioritized peer also skips probing when margin >= local latency, since
+        // even a 0 ms peer cannot beat local once penalized.
+        let stats = ReplicaStats::default();
+        stats.seed_latency(&replicas[0], 2);
+        begin(&stats, &replicas[1], None, &timeline).complete(Outcome::Failure);
+        advance(Duration::from_secs(40)).await;
+        let (index, probe) =
+            snapshot_with_margin(&stats, &replicas, margin).primary(Duration::from_secs(1));
+        assert_eq!(index, 0);
+        assert!(probe.is_none());
+
         // Deprioritized index 0 is always probed once eligible, even under Duration::MAX margin.
         let stats = ReplicaStats::default();
         for (replica, millis) in replicas.iter().zip([2, 1, 3]) {
@@ -1438,8 +1477,9 @@ mod tests {
             }
         ));
 
-        // Cold start: index 0 retains microbursts until wait exceeds margin, while equal
-        // non-preferred peers (1 -> 2) still spill immediately.
+        // Cold start (neither replica measured): spills across headroom instead of piling onto one
+        // unmeasured replica. Once index 0 is measured, an unmeasured peer is clamped to index 0's
+        // latency and gets the locality margin so microbursts stay local while deep queues spill.
         let cold = snapshot_with_margin(&ReplicaStats::default(), &replicas, margin);
         let full_zero_wait = ReplicaHeadroom {
             has_headroom: false,
@@ -1448,13 +1488,25 @@ mod tests {
             predicted_wait: None,
             head_wait: Duration::ZERO,
         };
-        assert!(!cold.should_spill(1, 0, full_zero_wait));
+        assert!(cold.should_spill(1, 0, full_zero_wait));
         assert!(cold.should_spill(2, 1, full_zero_wait));
-        assert!(cold.should_spill(
+
+        let warm_local_only = ReplicaStats::default();
+        warm_local_only.seed_latency(&replicas[0], 1);
+        let routing_warm_local = snapshot_with_margin(&warm_local_only, &replicas, margin);
+        assert!(!routing_warm_local.should_spill(
             1,
             0,
             ReplicaHeadroom {
-                head_wait: Duration::from_millis(11),
+                predicted_wait: Some(Duration::from_millis(5)),
+                ..full_zero_wait
+            }
+        ));
+        assert!(routing_warm_local.should_spill(
+            1,
+            0,
+            ReplicaHeadroom {
+                predicted_wait: Some(Duration::from_millis(12)),
                 ..full_zero_wait
             }
         ));
@@ -2134,7 +2186,7 @@ mod tests {
         let active = (0..3)
             .map(|_| begin(&stats, &replicas[0], None, &timeline))
             .collect::<Vec<_>>();
-        advance(Duration::from_millis(20)).await;
+        advance(Duration::from_millis(30)).await;
         assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
         drop(active);
         assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));

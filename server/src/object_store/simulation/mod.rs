@@ -1100,20 +1100,25 @@ async fn simulation_replica_locality_margin_eliminates_low_latency_drift_while_p
         ..Scenario::default()
     };
 
-    // Without a locality floor, 1 ms peer (1.5 ms adjusted) displaces 2 ms healthy local.
-    let without_margin = simulate(base.clone(), 7, false, false).await;
+    // Without a locality floor (0 ms), 1 ms peer (1.5 ms adjusted) displaces 2 ms healthy local.
+    let without_margin = simulate(
+        Scenario {
+            replica_locality_margin_ms: 0,
+            ..base.clone()
+        },
+        7,
+        false,
+        false,
+    )
+    .await;
     assert_eq!(without_margin.completed, without_margin.arrivals);
     assert!(
         without_margin.primary_by_replica[1] > without_margin.arrivals / 2,
         "expected cross-AZ drift without locality margin: {without_margin:?}"
     );
 
-    // With a 10 ms locality margin, healthy reads stay 100% local on replica-0.
-    let with_margin = Scenario {
-        replica_locality_margin_ms: 10,
-        ..base.clone()
-    };
-    let healthy_report = simulate(with_margin.clone(), 7, false, false).await;
+    // With the default 5 ms locality margin, healthy reads stay 100% local on replica-0.
+    let healthy_report = simulate(base.clone(), 7, false, false).await;
     assert_eq!(healthy_report.completed, healthy_report.arrivals);
     assert_eq!(
         healthy_report.primary_by_replica[0],
@@ -1123,6 +1128,7 @@ async fn simulation_replica_locality_margin_eliminates_low_latency_drift_while_p
 
     // A genuine slowdown on replica-0 (> peer + margin) still shifts primary reads to replica-1.
     let degraded = Scenario {
+        replica_locality_margin_ms: 10,
         faults: vec![model::Fault {
             start_ms: 1_000,
             end_ms: 3_500,
@@ -1132,7 +1138,7 @@ async fn simulation_replica_locality_margin_eliminates_low_latency_drift_while_p
             duration_ms: 25,
             ..model::Fault::default()
         }],
-        ..with_margin
+        ..base
     };
     let degraded_report = simulate(degraded, 7, false, false).await;
     assert_eq!(degraded_report.completed, degraded_report.arrivals);

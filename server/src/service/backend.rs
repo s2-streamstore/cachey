@@ -97,10 +97,12 @@ impl RegisteredBackend {
     /// the preferred replica.
     ///
     /// Non-preferred replicas are evaluated with a locality penalty of
-    /// `max(latency / 2, margin)`. Defaults to [`Duration::ZERO`] (pure 1.5× relative preference).
-    /// Low-latency backends (such as sub-millisecond local stores) can set a floor to avoid
-    /// cross-AZ drift from minor latency jitter while still failing over immediately on errors,
-    /// overload, infeasibility, or sustained local saturation.
+    /// `max(latency / 2, margin)`. Defaults to
+    /// [`DEFAULT_REPLICA_LOCALITY_MARGIN`](crate::object_store::DEFAULT_REPLICA_LOCALITY_MARGIN)
+    /// (5 ms), which preserves pure 1.5× routing above 10 ms while preventing minor jitter on
+    /// low-latency stores from drifting reads cross-AZ. Raise the margin for stricter locality or
+    /// set [`Duration::ZERO`] for pure 1.5× relative preference; errors, overload, infeasibility,
+    /// deadline rescues, and sustained local saturation still fail over promptly.
     #[must_use]
     pub fn with_replica_locality_margin(mut self, margin: Duration) -> Self {
         self.download_policy.replica_locality_margin = Some(margin);

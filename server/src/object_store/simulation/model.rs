@@ -5,7 +5,7 @@ use eyre::WrapErr as _;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    object_store::{DownloadLimits, ReplicaLimits},
+    object_store::{DEFAULT_REPLICA_LOCALITY_MARGIN, DownloadLimits, ReplicaLimits},
     service::PAGE_SIZE,
 };
 
@@ -226,7 +226,7 @@ impl Default for Scenario {
             replica_timeout_ms: 5000,
             download_timeout_ms: 10_000,
             hedge_percent: 0,
-            replica_locality_margin_ms: 0,
+            replica_locality_margin_ms: DEFAULT_REPLICA_LOCALITY_MARGIN.as_millis() as u64,
             max_inflight_requests: 1024,
             max_inflight_bytes: 1024 * 1024 * 1024,
             high_priority_reserve_percent: 0,
