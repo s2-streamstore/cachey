@@ -821,9 +821,9 @@ mod core {
                     }
                 }
             }
-            let no_overdue = self.overdue_count[Priority::High.index()] == 0
-                && self.overdue_count[Priority::Normal.index()] == 0;
-            if no_overdue || (self.total_reserved_requests() == 0 && !self.has_waiters()) {
+            if self.overdue_count[Priority::High.index()] == 0
+                && self.overdue_count[Priority::Normal.index()] == 0
+            {
                 self.queues[Priority::High.index()].clear_expired_sojourn();
                 self.queues[Priority::Normal.index()].clear_expired_sojourn();
             }
@@ -2328,6 +2328,27 @@ fn step_acquire_copy(
     step
 }
 
+fn finish_acquire_error(err: AcquireError, queued_replica: bool, queued_any: bool) -> AcquireError {
+    #[cfg(test)]
+    if queued_any
+        && matches!(
+            err,
+            AcquireError::ReplicaTimeout { .. }
+                | AcquireError::Download(DownloadError::AdmissionTimeout)
+        )
+    {
+        super::simulation::record_queued_admission_timeout();
+    }
+    #[cfg(not(test))]
+    let _ = queued_any;
+    match err {
+        AcquireError::ReplicaTimeout { .. } => AcquireError::ReplicaTimeout {
+            queued: queued_replica,
+        },
+        other @ AcquireError::Download(_) => other,
+    }
+}
+
 /// Acquires global and optional per-replica permits in `Standby` mode without holding either while
 /// queued on the other and without livelocking when both queues drain simultaneously. Callers must
 /// invoke [`CopyPermit::activate`] when execution starts and [`CopyPermit::mark_completed`] on
@@ -2374,9 +2395,10 @@ pub(super) async fn acquire_copy(
     };
     let mut queued_global: Option<DownloadPermit> = None;
     let mut queued = false;
+    let mut queued_any = false;
 
     loop {
-        let step = match step_acquire_copy(
+        let step = step_acquire_copy(
             global,
             priority,
             &replica_budget,
@@ -2387,36 +2409,19 @@ pub(super) async fn acquire_copy(
             replica_patience,
             replica_policy,
             queued_global.take(),
-        ) {
-            Err(AcquireError::ReplicaTimeout { .. }) => {
-                #[cfg(test)]
-                if queued {
-                    super::simulation::record_queued_admission_timeout();
-                }
-                return Err(AcquireError::ReplicaTimeout { queued });
-            }
-            Err(AcquireError::Download(DownloadError::AdmissionTimeout)) => {
-                #[cfg(test)]
-                if queued {
-                    super::simulation::record_queued_admission_timeout();
-                }
-                return Err(AcquireError::Download(DownloadError::AdmissionTimeout));
-            }
-            step => step?,
-        };
+        )
+        .map_err(|err| finish_acquire_error(err, queued, queued_any))?;
 
         match step {
             AcquireStep::Acquired(permit) => return Ok(permit),
             AcquireStep::WaitGlobal(id, rx, deadline) => {
-                queued = true;
+                queued_any = true;
                 let grant = WaitGuard::new(global, priority, id, rx)
                     .wait(deadline)
                     .await
                     .map_err(AcquireError::Download)?;
                 match grant {
-                    WaitGrant::Single(permit) => {
-                        queued_global = Some(permit);
-                    }
+                    WaitGrant::Single(permit) => queued_global = Some(permit),
                     WaitGrant::Both(_) | WaitGrant::RetryGlobal | WaitGrant::Expired => {
                         unreachable!("global waiter expects single permit grant")
                     }
@@ -2424,6 +2429,7 @@ pub(super) async fn acquire_copy(
             }
             AcquireStep::WaitReplica(id, rx, deadline) => {
                 queued = true;
+                queued_any = true;
                 let queued_at = Instant::now();
                 let grant = WaitGuard::new(&replica_budget, Priority::High, id, rx)
                     .wait(deadline)
@@ -3287,7 +3293,7 @@ mod tests {
         drop((n1, n2, h1));
         admission.state.lock().assert_invariants(admission.caps);
 
-        // swap_replica releases the old replica permit as Unconsumed so baseline_hold stays clean.
+        // swap_replica releases the old replica permit as Incomplete so baseline_hold stays clean.
         let ra = ReplicaAdmission::new(
             ReplicaLimits {
                 max_inflight_requests: Some(1),
@@ -3303,7 +3309,7 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
         let new_r1 = ra.try_acquire(&r1, 10).unwrap();
         copy.swap_replica(Some(new_r1));
-        // Old r0 permit was released Unconsumed, so r0 still has no learned baseline_hold.
+        // Old r0 permit was released Incomplete, so r0 still has no learned baseline_hold.
         let r0_hold = ra.try_acquire(&r0, 10).unwrap();
         assert_eq!(ra.headroom(&r0, 10).predicted_wait, None);
         drop((r0_hold, copy));
@@ -4067,6 +4073,306 @@ mod tests {
         admission.state.lock().assert_invariants(admission.caps);
     }
 
+    fn test_timing(hold_ms: u64, overdue_ms: u64) -> Option<PermitTiming> {
+        Some(PermitTiming {
+            expected_hold: Duration::from_millis(hold_ms),
+            overdue_after: Duration::from_millis(overdue_ms),
+        })
+    }
+
+    fn test_sojourn(admission: &DownloadAdmission, priority: Priority) -> Option<Duration> {
+        admission.state.lock().queue(priority).expired_sojourn()
+    }
+
+    fn test_limits(requests: u32) -> DownloadLimits {
+        DownloadLimits {
+            max_inflight_requests: requests,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        }
+    }
+
+    fn test_replicas(
+        global: &std::sync::Arc<DownloadAdmission>,
+        requests: u32,
+    ) -> std::sync::Arc<ReplicaAdmission> {
+        ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(requests),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(global)),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_and_final_replica_queues_ride_out_blips_under_hard_shed() {
+        let r0 = ReplicaName::new("r0").unwrap();
+        let timing = test_timing(50, 100);
+        let patience = Duration::from_millis(200);
+
+        // Global queue without ReplicaLimits uses HardShed and rides out a blip.
+        let global = DownloadAdmission::new(test_limits(1));
+        let stalled = try_acquire_copy(&global, Priority::Normal, None, &r0, 16, timing)
+            .into_permit()
+            .unwrap();
+        sleep(Duration::from_millis(400)).await;
+        let mut waiter = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            None,
+            &r0,
+            16,
+            Instant::now() + patience,
+            patience,
+            false,
+        ));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(stalled);
+        waiter.await.unwrap();
+
+        // Global queue with ReplicaLimits uses HardShed even when escape peers exist.
+        let global = DownloadAdmission::new(test_limits(1));
+        let ra = test_replicas(&global, 8);
+        let stalled = try_acquire_copy(&global, Priority::Normal, Some(&ra), &r0, 16, timing)
+            .into_permit()
+            .unwrap();
+        sleep(Duration::from_millis(400)).await;
+        let mut waiter = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            16,
+            Instant::now() + patience,
+            patience,
+            true,
+        ));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(stalled);
+        waiter.await.unwrap();
+
+        // Final-replica queue (`has_escape_peers = false`) uses HardShed and rides out a blip.
+        let global = DownloadAdmission::new(test_limits(8));
+        let ra = test_replicas(&global, 1);
+        let stalled = try_acquire_copy(&global, Priority::Normal, Some(&ra), &r0, 16, timing)
+            .into_permit()
+            .unwrap();
+        sleep(Duration::from_millis(1_200)).await;
+        let mut waiter = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            16,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(50),
+            false,
+        ));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(stalled);
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_and_grants_clear_sojourn_while_peer_remains_overdue() {
+        let timing = test_timing(50, 100);
+        let patience = Duration::from_millis(200);
+        let r0 = ReplicaName::new("r0").unwrap();
+
+        // Completed release clears expired_sojourn even while another permit stays overdue.
+        let admission = DownloadAdmission::new(test_limits(2));
+        let a = admission
+            .try_acquire_with_timing(Priority::Normal, 4, timing)
+            .unwrap();
+        let _b = admission
+            .try_acquire_with_timing(Priority::Normal, 4, timing)
+            .unwrap();
+        sleep(Duration::from_millis(120)).await;
+        admission
+            .acquire(
+                Priority::Normal,
+                4,
+                Instant::now() + patience,
+                Some(patience),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(test_sojourn(&admission, Priority::Normal), Some(patience));
+        drop(a);
+        assert_eq!(test_sojourn(&admission, Priority::Normal), None);
+
+        // Global waiter grant clears expired_sojourn even on an incomplete release while peer B
+        // stays overdue.
+        let admission = DownloadAdmission::new(test_limits(2));
+        let mut a = try_reserve_copy(&admission, Priority::Normal, None, &r0, 4)
+            .into_permit()
+            .unwrap();
+        let mut b = try_reserve_copy(&admission, Priority::Normal, None, &r0, 4)
+            .into_permit()
+            .unwrap();
+        a.activate(timing);
+        b.activate(timing);
+        sleep(Duration::from_millis(120)).await;
+        let mut short = std::pin::pin!(admission.acquire(
+            Priority::Normal,
+            4,
+            Instant::now() + patience,
+            UNHURRIED,
+        ));
+        let mut long = std::pin::pin!(admission.acquire(
+            Priority::Normal,
+            4,
+            Instant::now() + Duration::from_secs(5),
+            UNHURRIED,
+        ));
+        assert!(futures::poll!(short.as_mut()).is_pending());
+        assert!(futures::poll!(long.as_mut()).is_pending());
+        sleep(patience).await;
+        short.await.unwrap_err();
+        assert_eq!(test_sojourn(&admission, Priority::Normal), Some(patience));
+        drop(a);
+        let _granted = long.await.unwrap();
+        assert_eq!(test_sojourn(&admission, Priority::Normal), None);
+        drop(b);
+
+        // Paired replica grant clears replica expired_sojourn while peer B stays overdue.
+        let global = DownloadAdmission::new(test_limits(8));
+        let ra = test_replicas(&global, 2);
+        let mut a = try_reserve_copy(&global, Priority::Normal, Some(&ra), &r0, 4)
+            .into_permit()
+            .unwrap();
+        let mut b = try_reserve_copy(&global, Priority::Normal, Some(&ra), &r0, 4)
+            .into_permit()
+            .unwrap();
+        a.activate(timing);
+        b.activate(timing);
+        sleep(Duration::from_millis(120)).await;
+        let mut short = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            4,
+            Instant::now() + patience,
+            patience,
+            false,
+        ));
+        let mut long = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            4,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(5),
+            false,
+        ));
+        assert!(futures::poll!(short.as_mut()).is_pending());
+        assert!(futures::poll!(long.as_mut()).is_pending());
+        sleep(patience).await;
+        short.await.unwrap_err();
+        assert_eq!(
+            test_sojourn(&ra.budget(&r0), Priority::High),
+            Some(patience)
+        );
+        drop(a);
+        let _granted = long.await.unwrap();
+        assert_eq!(test_sojourn(&ra.budget(&r0), Priority::High), None);
+        drop(b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_cancel_records_no_sojourn_and_deep_total_stall_sheds_immediately() {
+        let admission = DownloadAdmission::new(test_limits(1));
+        let _stalled = admission
+            .try_acquire_with_timing(Priority::Normal, 4, test_timing(50, 100))
+            .unwrap();
+        let mut early = Box::pin(admission.acquire(
+            Priority::Normal,
+            4,
+            Instant::now() + Duration::from_millis(200),
+            UNHURRIED,
+        ));
+        assert!(futures::poll!(early.as_mut()).is_pending());
+        sleep(Duration::from_millis(150)).await;
+        drop(early);
+        assert_eq!(test_sojourn(&admission, Priority::Normal), None);
+
+        // Even with zero expired sojourn and fresh waiters, a deep nominal backlog behind an
+        // overdue permit sheds immediately at 0 ms under HardShed.
+        let mut waiters: Vec<_> = (0..10)
+            .map(|_| {
+                Box::pin(admission.acquire(
+                    Priority::Normal,
+                    4,
+                    Instant::now() + Duration::from_secs(5),
+                    UNHURRIED,
+                ))
+            })
+            .collect();
+        for waiter in &mut waiters {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        let start = Instant::now();
+        admission
+            .acquire(
+                Priority::Normal,
+                4,
+                start + Duration::from_millis(200),
+                UNHURRIED,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        drop(waiters);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requeueing_on_full_replica_hands_freed_global_slot_to_next_waiter() {
+        let global = DownloadAdmission::new(test_limits(2));
+        let ra = test_replicas(&global, 1);
+        let r0 = ReplicaName::new("r0").unwrap();
+        let r1 = ReplicaName::new("r1").unwrap();
+        let r2 = ReplicaName::new("r2").unwrap();
+        let _p0 = try_acquire_copy(&global, Priority::Normal, Some(&ra), &r0, 4, None)
+            .into_permit()
+            .unwrap();
+        let p1 = try_acquire_copy(&global, Priority::Normal, Some(&ra), &r1, 4, None)
+            .into_permit()
+            .unwrap();
+        let late = Instant::now() + Duration::from_secs(5);
+        let second = Duration::from_secs(1);
+        let mut a = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            4,
+            late,
+            second,
+            false,
+        ));
+        let mut b = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r2,
+            4,
+            late,
+            second,
+            false,
+        ));
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        assert!(futures::poll!(b.as_mut()).is_pending());
+        drop(p1);
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        assert!(
+            futures::poll!(b.as_mut()).is_ready(),
+            "global slot released when A requeues on full r0 must immediately wake B"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelled_release_and_retry_global_bounce_preserve_expired_sojourn() {
         let global = DownloadAdmission::new(DownloadLimits {
@@ -4385,18 +4691,32 @@ mod tests {
             })
         }
 
+        fn assert_work_conserving(label: &str, admission: &DownloadAdmission) {
+            let now = Instant::now();
+            let state = admission.state.lock();
+            for priority in [Priority::High, Priority::Normal] {
+                if let Some(front) = state.queue(priority).front() {
+                    if front.deadline > now && !front.tx.is_closed() {
+                        assert!(
+                            state.free_requests(priority, admission.caps) == 0
+                                || front.bytes > state.free_bytes(priority, admission.caps),
+                            "{label}: a fitting {priority:?} head waiter is stranded"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+
         fn check_all(&self) {
             self.global.state.lock().assert_invariants(self.global.caps);
-            self.ra
-                .budget(&self.r0)
-                .state
-                .lock()
-                .assert_invariants(self.ra.caps);
-            self.ra
-                .budget(&self.r1)
-                .state
-                .lock()
-                .assert_invariants(self.ra.caps);
+            Self::assert_work_conserving("global", &self.global);
+            let r0 = self.ra.budget(&self.r0);
+            r0.state.lock().assert_invariants(self.ra.caps);
+            Self::assert_work_conserving("r0", &r0);
+            let r1 = self.ra.budget(&self.r1);
+            r1.state.lock().assert_invariants(self.ra.caps);
+            Self::assert_work_conserving("r1", &r1);
         }
 
         async fn enqueue(

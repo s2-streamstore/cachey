@@ -559,7 +559,6 @@ impl ReplicaOperation<'_> {
                 timeout: budget,
             }));
         }
-        // Attach the selected replica's timing fresh at execution start for standby permits.
         admission.activate(self.model.permit_timing(self.bytes));
         let mut observation = self.scheduler.stats.begin(
             self.replica,
@@ -6751,5 +6750,58 @@ mod tests {
             Some(Duration::from_millis(100))
         );
         drop(hold);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_wait_does_not_burn_final_replica_wait() {
+        let (dl, backend) = capped_downloader(
+            &[("z0", 50), ("z1", 50)],
+            DownloadLimits {
+                max_inflight_requests: 1,
+                high_priority_reserve_percent: 0,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        for name in ["z0", "z1"] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(50, 4096, 0),
+            );
+        }
+        deprioritize_replica(&dl, &backend, "z1").await;
+        backend.set_fail(None);
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let seed = ra.try_acquire(&z0, 4096).unwrap();
+        sleep(Duration::from_millis(400)).await;
+        drop(seed);
+        let _hold_z0 = ra.try_acquire(&z0, 4096).unwrap();
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut waiters: Vec<_> = (0..4)
+            .map(|_| Box::pin(ra.acquire(&z0, 4096, far)))
+            .collect();
+        for waiter in &mut waiters {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        let hold_z1 = ra.try_acquire(&z1, 4096).unwrap();
+
+        let global = Arc::clone(dl.admission());
+        let g_hold = global.try_acquire(Priority::Normal, 4096).unwrap();
+        let (out, (), ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1"], "global-then-reject", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(10)).await;
+                drop(g_hold);
+            },
+            async {
+                sleep(Duration::from_millis(100)).await;
+                drop(hold_z1);
+            }
+        );
+        let out =
+            out.expect("z0 rejected the copy without queueing it, so z1's final wait is unspent");
+        assert_eq!(out.used_replica_idx, 1);
     }
 }

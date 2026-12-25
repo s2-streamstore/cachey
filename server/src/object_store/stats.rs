@@ -2037,7 +2037,6 @@ mod tests {
             stats.seed(&replica, Sample::from_millis(110, MIB, 0));
         }
         let model = stats.model(&replica);
-        // Outside observed range -> None.
         assert!(model.permit_timing(4096).is_none());
         let timing = model.permit_timing(MIB).expect("observed at 1 MiB");
         assert_eq!(timing.expected_hold, Duration::from_millis(30));

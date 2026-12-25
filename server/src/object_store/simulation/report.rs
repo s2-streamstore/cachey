@@ -365,10 +365,14 @@ impl Report {
             }
         }
         let fault_window = |read: &&Read| {
-            scenario
-                .faults
-                .iter()
-                .any(|fault| (fault.start_ms..fault.end_ms).contains(&(read.arrival_us / 1000)))
+            scenario.faults.iter().any(|fault| {
+                let end_ms = if fault.clock_at_arrival {
+                    fault.end_ms
+                } else {
+                    fault.end_ms.saturating_add(fault.duration_ms)
+                };
+                (fault.start_ms..end_ms).contains(&(read.arrival_us / 1000))
+            })
         };
         histograms.sort_unstable();
         let mut latency_by_response = BTreeMap::<&'static str, Vec<u64>>::new();
