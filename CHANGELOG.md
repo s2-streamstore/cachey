@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/s2-streamstore/cachey/compare/0.22.1...0.22.2) - 2026-12-25
+
+### Added
+
+- *(object_store)* add per-backend replica locality margin ([#291](https://github.com/s2-streamstore/cachey/pull/291))
+
 ## [0.22.1](https://github.com/s2-streamstore/cachey/compare/0.22.0...0.22.1) - 2026-12-25
 
 ### Fixed
