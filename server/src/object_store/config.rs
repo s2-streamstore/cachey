@@ -6,10 +6,11 @@ use crate::types::{DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT, normal_priority_cap};
 
 /// Default minimum latency margin applied to non-preferred replicas (after the first).
 ///
-/// Peers are evaluated with a locality penalty of `max(latency / 2, margin)`. At 5 ms this
-/// preserves pure 1.5× routing for peers above 10 ms (such as S3 Standard) while preventing minor
-/// sub-millisecond or low-millisecond jitter from drifting reads cross-AZ on fast stores.
-pub const DEFAULT_REPLICA_LOCALITY_MARGIN: Duration = Duration::from_millis(5);
+/// Peers are evaluated with a locality penalty of `max(latency / 2, margin)`. At 3 ms this
+/// preserves pure 1.5× routing for peers above 6 ms (such as S3 Standard and typical S3 Express
+/// reads) while preventing minor sub-millisecond or low-millisecond jitter from drifting reads
+/// cross-AZ on fast stores.
+pub const DEFAULT_REPLICA_LOCALITY_MARGIN: Duration = Duration::from_millis(3);
 
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadLimits {

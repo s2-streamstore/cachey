@@ -1246,7 +1246,7 @@ mod tests {
 
         // Sub-ms / low-ms Capacitor-like jitter (1.6 ms local vs 1.05 ms peer):
         // pure 1.5x (margin = 0) flips to peer (1.05 * 1.5 = 1.575 < 1.6), while the default
-        // 5 ms margin (and a raised 10 ms margin) keeps healthy reads local.
+        // 3 ms margin (and a raised 10 ms margin) keeps healthy reads local.
         let stats = ReplicaStats::default();
         stats.seed(
             &replicas[0],
@@ -1277,8 +1277,8 @@ mod tests {
             Some(0)
         );
 
-        // Default 5 ms margin keeps local up to peer + 5 ms and flips once local exceeds it.
-        for (latencies, expected) in [([5, 1, 2], 0), ([6, 1, 2], 0), ([7, 1, 2], 1)] {
+        // Default 3 ms margin keeps local up to peer + 3 ms and flips once local exceeds it.
+        for (latencies, expected) in [([3, 1, 2], 0), ([4, 1, 2], 0), ([5, 1, 2], 1)] {
             let stats = ReplicaStats::default();
             for (replica, millis) in replicas.iter().zip(latencies) {
                 stats.seed_latency(replica, millis);
@@ -2208,7 +2208,7 @@ mod tests {
         let active = (0..3)
             .map(|_| begin(&stats, &replicas[0], None, &timeline))
             .collect::<Vec<_>>();
-        advance(Duration::from_millis(30)).await;
+        advance(Duration::from_millis(22)).await;
         assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));
         drop(active);
         assert_eq!(best(&stats, &replicas, Duration::from_secs(1)), Some(1));

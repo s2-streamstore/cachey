@@ -2849,7 +2849,7 @@ mod tests {
             );
         }
 
-        // Pure 1.5x flips to faster peer (1 ms * 1.5 < 2 ms), while default (5 ms) and native
+        // Pure 1.5x flips to faster peer (1 ms * 1.5 < 2 ms), while default (3 ms) and native
         // (10 ms) keep healthy reads local.
         assert_eq!(
             fetch("zero_margin", "zero-probe", &["az5", "az6"]).await,
@@ -2861,11 +2861,11 @@ mod tests {
             "az5"
         );
 
-        // At 8 ms on az5: default (5 ms -> 6 ms < 8 ms) shifts to az6, while native (10 ms ->
-        // 11 ms > 8 ms) stays local.
+        // At 6 ms on az5: default (3 ms -> 4 ms < 6 ms) shifts to az6, while native (10 ms ->
+        // 11 ms > 6 ms) stays local.
         delays
             .lock()
-            .insert("az5".to_owned(), Duration::from_millis(8));
+            .insert("az5".to_owned(), Duration::from_millis(6));
         let mut s3_shifted = false;
         for i in 0..32 {
             if fetch("s3", &format!("s3-mid-{i}"), &["az5", "az6"]).await == "az6" {
@@ -2873,7 +2873,7 @@ mod tests {
                 break;
             }
         }
-        assert!(s3_shifted, "default 5 ms margin must shift at 8 ms vs 1 ms");
+        assert!(s3_shifted, "default 3 ms margin must shift at 6 ms vs 1 ms");
         for i in 0..16 {
             assert_eq!(
                 fetch("native", &format!("native-mid-{i}"), &["az5", "az6"]).await,

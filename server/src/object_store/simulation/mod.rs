@@ -1117,7 +1117,7 @@ async fn simulation_replica_locality_margin_eliminates_low_latency_drift_while_p
         "expected cross-AZ drift without locality margin: {without_margin:?}"
     );
 
-    // With the default 5 ms locality margin, healthy reads stay 100% local on replica-0.
+    // With the default 3 ms locality margin, healthy reads stay 100% local on replica-0.
     let healthy_report = simulate(base.clone(), 7, false, false).await;
     assert_eq!(healthy_report.completed, healthy_report.arrivals);
     assert_eq!(

@@ -705,7 +705,7 @@ impl<B: Backend> Downloader<B> {
     /// preferred replica by before routing switches away on latency or admission queue wait.
     ///
     /// Peers after the first replica are penalized by `max(latency / 2, margin)`. Defaults to
-    /// [`DEFAULT_REPLICA_LOCALITY_MARGIN`](super::DEFAULT_REPLICA_LOCALITY_MARGIN) (5 ms); set
+    /// [`DEFAULT_REPLICA_LOCALITY_MARGIN`](super::DEFAULT_REPLICA_LOCALITY_MARGIN) (3 ms); set
     /// [`Duration::ZERO`] for pure 1.5× relative preference.
     #[must_use]
     pub fn with_replica_locality_margin(mut self, margin: Duration) -> Self {
