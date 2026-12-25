@@ -67,7 +67,10 @@ pub struct Read {
     pub body_bytes: usize,
     pub completion_order: usize,
     pub arrival_us: u64,
+    pub started_us: u64,
     pub end_us: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queued_admission_timeout: bool,
     pub error: Option<String>,
     pub primary: Option<usize>,
     pub winner: Option<usize>,
@@ -289,10 +292,10 @@ impl Report {
             if let Some(error) = &read.error {
                 *errors.entry(error.clone()).or_default() += 1;
                 if error == "admission_timeout" {
-                    if read.latency_us() == 0 {
-                        instant_sheds += 1;
-                    } else {
+                    if read.queued_admission_timeout {
                         late_admission_timeouts += 1;
+                    } else {
+                        instant_sheds += 1;
                     }
                 }
             }
@@ -333,7 +336,7 @@ impl Report {
             .iter()
             .zip(first_copy_start)
             .filter_map(|(read, start)| {
-                start.map(|start_us| start_us.saturating_sub(read.arrival_us))
+                start.map(|start_us| start_us.saturating_sub(read.started_us))
             })
             .collect();
         assert_eq!(
@@ -396,8 +399,10 @@ impl Report {
                             prio_completed += 1;
                             latencies.push(read.latency_us());
                         }
-                        Some("admission_timeout") if read.latency_us() == 0 => prio_instant += 1,
-                        Some("admission_timeout") => prio_late += 1,
+                        Some("admission_timeout") if read.queued_admission_timeout => {
+                            prio_late += 1;
+                        }
+                        Some("admission_timeout") => prio_instant += 1,
                         Some(_) => {}
                     }
                 }

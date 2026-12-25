@@ -24,10 +24,7 @@ use super::{
 use crate::object_store::simulation::{self, AttemptKind};
 use crate::{
     object_store::{
-        admission::{
-            AcquireError, CopyPermit, PermitTiming, TryAcquireCopy, try_acquire_copy,
-            try_reserve_backup_copy,
-        },
+        admission::{AcquireError, CopyPermit, TryAcquireCopy, try_reserve_copy},
         budget::{HedgePermit, RetryPermit},
         stats::{LatencyModel, ProbePermit, RoutingSnapshot, ScheduledRescue},
     },
@@ -635,12 +632,9 @@ impl Followups<'_> {
             if !immediate_only {
                 return Some((index, retrying, None));
             }
-            let timing = routing.model(index).permit_timing(self.request.bytes);
-            match scheduler.try_acquire_copy(
-                &self.request.download.replicas[index],
-                self.request.bytes,
-                timing,
-            ) {
+            match scheduler
+                .try_reserve_copy(&self.request.download.replicas[index], self.request.bytes)
+            {
                 TryAcquireCopy::Acquired(permit) => return Some((index, retrying, Some(permit))),
                 TryAcquireCopy::ReplicaFull => {
                     if record_denied {
@@ -768,29 +762,13 @@ impl Followups<'_> {
 }
 
 impl DownloadScheduler {
-    fn try_reserve_backup_copy(&self, replica: &ReplicaName, bytes: u64) -> TryAcquireCopy {
-        try_reserve_backup_copy(
+    fn try_reserve_copy(&self, replica: &ReplicaName, bytes: u64) -> TryAcquireCopy {
+        try_reserve_copy(
             &self.shared.admission,
             self.priority,
             self.replica_admission.as_deref(),
             replica,
             bytes,
-        )
-    }
-
-    fn try_acquire_copy(
-        &self,
-        replica: &ReplicaName,
-        bytes: u64,
-        timing: Option<PermitTiming>,
-    ) -> TryAcquireCopy {
-        try_acquire_copy(
-            &self.shared.admission,
-            self.priority,
-            self.replica_admission.as_deref(),
-            replica,
-            bytes,
-            timing,
         )
     }
 
@@ -963,15 +941,11 @@ impl DownloadScheduler {
     ) -> (CopyAttempt, Option<BackupPermit>) {
         let mut index = match routing.primary_with_backup(remaining) {
             (backup_idx, Some((probe_idx, probe))) => {
-                let probe_timing = routing.model(probe_idx).permit_timing(bytes);
                 let reservations = self
-                    .try_acquire_copy(&replicas[probe_idx], bytes, probe_timing)
+                    .try_reserve_copy(&replicas[probe_idx], bytes)
                     .into_permit()
                     .and_then(|probe_permit| {
-                        // Reserve backup capacity as standby so it does not age or go overdue
-                        // while the probe runs; `ReplicaOperation::execute` attaches the selected
-                        // replica's timing fresh if the backup actually starts.
-                        match self.try_reserve_backup_copy(&replicas[backup_idx], bytes) {
+                        match self.try_reserve_copy(&replicas[backup_idx], bytes) {
                             TryAcquireCopy::Acquired(permit) => Some((
                                 probe_permit,
                                 Some(BackupPermit {
@@ -1023,8 +997,7 @@ impl DownloadScheduler {
             let mut candidate = Some(index);
             while let Some(current) = candidate {
                 visited.insert(current);
-                let timing = routing.model(current).permit_timing(bytes);
-                match self.try_acquire_copy(&replicas[current], bytes, timing) {
+                match self.try_reserve_copy(&replicas[current], bytes) {
                     TryAcquireCopy::Acquired(admission) => {
                         index = current;
                         permits = Some(AttemptPermits {

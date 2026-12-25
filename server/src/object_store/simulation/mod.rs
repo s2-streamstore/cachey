@@ -2,7 +2,13 @@ mod backend;
 mod model;
 mod report;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use tokio::time::{Instant, sleep_until};
@@ -80,6 +86,11 @@ impl Controls {
 
 tokio::task_local! { static CONTROLS: Arc<Controls>; }
 tokio::task_local! { static COPY_INDEX: usize; }
+tokio::task_local! { static QUEUED_ADMISSION_TIMEOUT: AtomicBool; }
+
+pub(super) fn record_queued_admission_timeout() {
+    let _ = QUEUED_ADMISSION_TIMEOUT.try_with(|flag| flag.store(true, Ordering::Relaxed));
+}
 
 pub(super) fn histogram_capacity() -> Option<usize> {
     CONTROLS
@@ -349,20 +360,27 @@ async fn simulate_read<B: Backend<Request = ()>>(
     let seed = backend.seed;
     let at_us = scenario.arrival_us(seed, id);
     sleep_until(epoch + Duration::from_micros(at_us)).await;
+    let started_us = epoch.elapsed().as_micros() as u64;
     let object = ObjectKey::new(format!("read-{id}")).unwrap();
     let body_bytes = scenario.read_body_bytes(seed, id);
     let range = 0..scenario.read_request_bytes(seed, id);
-    let operation = downloader.download(replicas, object, &range, None, config);
-    tokio::pin!(operation);
-    let result = if let Some(cancel_ms) = scenario.read_cancel_after_ms(seed, id) {
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
-            result = &mut operation => Some(result),
-        }
-    } else {
-        Some(operation.await)
-    };
+    let (result, queued_admission_timeout) = QUEUED_ADMISSION_TIMEOUT
+        .scope(AtomicBool::new(false), async {
+            let operation = downloader.download(replicas, object, &range, None, config);
+            tokio::pin!(operation);
+            let result = if let Some(cancel_ms) = scenario.read_cancel_after_ms(seed, id) {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep(Duration::from_millis(cancel_ms)) => None,
+                    result = &mut operation => Some(result),
+                }
+            } else {
+                Some(operation.await)
+            };
+            let queued = QUEUED_ADMISSION_TIMEOUT.with(|flag| flag.load(Ordering::Relaxed));
+            (result, queued)
+        })
+        .await;
     let end_us = epoch.elapsed().as_micros() as u64;
     let completion_order = CONTROLS.with(|controls| {
         let mut state = controls.state.lock();
@@ -405,7 +423,9 @@ async fn simulate_read<B: Backend<Request = ()>>(
         body_bytes,
         completion_order,
         arrival_us: at_us,
+        started_us,
         end_us,
+        queued_admission_timeout,
         error,
         primary,
         winner,
@@ -925,6 +945,42 @@ async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priorit
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn simulation_classifies_poisson_instant_sheds_without_timer_rounding() {
+    // Immediate admission on microsecond Poisson offsets must report 0 us admission wait (not
+    // Tokio millisecond timer rounding), and immediate rejections must count as instant_sheds.
+    let mut immediate = scenario_named("s3_standard_replica_limits_poisson_bursts");
+    immediate.duration_ms = 500;
+    immediate.interval_ms = 50;
+    immediate.warmup_per_replica = 10;
+    immediate.replica_max_requests = None;
+    immediate.replica_max_bytes = None;
+    immediate.max_inflight_requests = 64;
+    let imm_report = simulate(immediate, 7, false, false).await;
+    assert_eq!(imm_report.completed, imm_report.arrivals);
+    assert_eq!(
+        imm_report.admission_wait.max_us, 0,
+        "immediately admitted Poisson reads must not leak timer rounding into admission_wait"
+    );
+
+    let mut shed = scenario_named("s3_standard_replica_limits_poisson_bursts");
+    shed.duration_ms = 500;
+    shed.interval_ms = 5;
+    shed.warmup_per_replica = 10;
+    shed.replica_max_requests = None;
+    shed.replica_max_bytes = None;
+    shed.max_inflight_requests = 1;
+    shed.download_timeout_ms = 80;
+    shed.replica_timeout_ms = 50;
+    let shed_report = simulate(shed, 7, false, false).await;
+    assert!(
+        shed_report.instant_sheds > 0,
+        "sub-millisecond Poisson rejections must classify as instant_sheds, got sheds={} late={}",
+        shed_report.instant_sheds,
+        shed_report.late_admission_timeouts
+    );
+}
+
 #[test]
 fn simulation_scenarios_are_valid() {
     let scenarios = model::scenarios();
@@ -938,14 +994,14 @@ fn simulation_scenarios_are_valid() {
 
 #[tokio::test(start_paused = true)]
 #[ignore = "explicit simulation campaign; see docs/simulation/README.md"]
-async fn campaign() {
+async fn campaign() -> eyre::Result<()> {
     let seeds = std::env::var("CACHEY_SIM_SEEDS").unwrap_or_else(|_| "7,42,2026".to_owned());
     let filter = std::env::var("CACHEY_SIM_SCENARIOS").ok();
     let rates = std::env::var("CACHEY_SIM_RATE_MULTIPLIERS").unwrap_or_else(|_| "1".to_owned());
     let native = std::env::var("CACHEY_SIM_NATIVE_RESERVOIR").is_ok_and(|value| value == "1");
     let trace = std::env::var("CACHEY_SIM_TRACE").is_ok_and(|value| value == "1");
     let mut reports = vec![];
-    for scenario in model::campaign_scenarios().expect("valid campaign scenarios") {
+    for scenario in model::campaign_scenarios()? {
         if filter
             .as_ref()
             .is_some_and(|filter| !filter.split(',').any(|name| name == scenario.name))
@@ -1002,4 +1058,5 @@ async fn campaign() {
         "clock": "paused Tokio, millisecond timers, current-thread scheduler", "reports": reports });
     std::fs::write(output, serde_json::to_vec_pretty(&envelope).unwrap())
         .expect("write campaign report");
+    Ok(())
 }

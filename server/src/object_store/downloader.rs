@@ -526,7 +526,6 @@ impl ReplicaOperation<'_> {
             .timeout_allowance()
             .min(self.scheduler.policy.replica_timeout);
         let latest_start = deadline.checked_sub(allowance).unwrap_or_else(Instant::now);
-        let timing = self.model.permit_timing(self.bytes);
         acquire_copy(
             &self.scheduler.shared.admission,
             self.scheduler.priority,
@@ -536,7 +535,6 @@ impl ReplicaOperation<'_> {
             latest_start,
             allowance,
             self.has_escape_peers,
-            timing,
         )
         .await
     }
@@ -561,10 +559,8 @@ impl ReplicaOperation<'_> {
                 timeout: budget,
             }));
         }
-        // Attach the selected replica's timing fresh at execution start if this permit was
-        // pre-reserved as a standby recovery backup.
+        // Attach the selected replica's timing fresh at execution start for standby permits.
         admission.activate(self.model.permit_timing(self.bytes));
-        let _admission = admission;
         let mut observation = self.scheduler.stats.begin(
             self.replica,
             self.probe.take(),
@@ -594,6 +590,7 @@ impl ReplicaOperation<'_> {
         };
         let error = match result {
             Ok((piece, completed_at)) => {
+                admission.mark_completed();
                 observation.complete(Outcome::Success {
                     bytes: piece.data.len() as u64,
                     completed_at,
@@ -6697,5 +6694,62 @@ mod tests {
         let (out, ()) = tokio::join!(probe_read, inspector);
         let out = out.expect("retargeted z2 backup completes");
         assert_eq!((out.primary_replica_idx, out.used_replica_idx), (0, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_unmeasured_copy_and_denied_hedge_credit_do_not_poison_baseline() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 100), ("z1", 100)],
+            DownloadLimits {
+                max_inflight_requests: 2,
+                high_priority_reserve_percent: 0,
+                hedge_budget_percent: 100,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+
+        // Establish 100 ms untimed baseline_hold on global and z1 via one completed read.
+        read_sized(&dl, &["z1"], "seed-baseline", 4096, Some(4096))
+            .await
+            .unwrap();
+        // Cancel an unmeasured 64 KiB read on z1 after 2 ms; incomplete release must not shrink
+        // baseline_hold.
+        {
+            let mut cancelled = Box::pin(read_sized(
+                &dl,
+                &["z1"],
+                "cancel-fast",
+                65_536,
+                Some(65_536),
+            ));
+            assert!(futures::poll!(cancelled.as_mut()).is_pending());
+            sleep(Duration::from_millis(2)).await;
+            drop(cancelled);
+        }
+
+        // Drain hedge credits, then let a measured 64 KiB read on z0 trigger a header hedge
+        // targeting unmeasured z1 that gets denied credit after reserving capacity.
+        dl.scheduler
+            .stats
+            .seed(&z0, Sample::from_millis(10, 65_536, 0));
+        while let Some(permit) = dl.scheduler.attempt_budget.try_hedge(&z1) {
+            drop(permit.start());
+        }
+        read_sized(&dl, &["z0", "z1"], "denied-hedge", 65_536, Some(65_536))
+            .await
+            .unwrap();
+
+        // An active untimed hold on z1 must still inherit the full 100 ms baseline_hold (not shrunk
+        // toward 2 ms or 0 ms by the cancelled copy or credit-denied hedge).
+        let hold = ra.try_acquire(&z1, 65_536).unwrap();
+        assert_eq!(
+            ra.headroom(&z1, 65_536).predicted_wait,
+            Some(Duration::from_millis(100))
+        );
+        drop(hold);
     }
 }

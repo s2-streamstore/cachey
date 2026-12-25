@@ -38,10 +38,10 @@ resolved configuration, seed, sampling mode, Git revision, and dirty-tree flag.
 ## Reading a report
 
 `instant_sheds` and `late_admission_timeouts` split `errors.admission_timeout`
-into copies rejected immediately at arrival (`latency_us == 0`) versus copies
-that waited in an admission queue before timing out (`latency_us > 0`).
-`admission_wait` summarizes queue delay (`first_copy.start_us - read.arrival_us`)
-across admitted reads. `outside_fault_window_failures` complements
+into reads rejected without waiting in an admission queue versus reads whose
+waiter actually timed out in an admission queue.
+`admission_wait` summarizes queue delay (`first_copy.start_us - read.started_us`,
+measured from actual wake time after `sleep_until`) across admitted reads. `outside_fault_window_failures` complements
 `fault_window_failures` so post-fault poisoning stands out without tracing.
 `peak_copies_by_replica` and `peak_bytes_by_replica` track and assert per-replica
 admission limits, while `primary_by_replica` alongside `wins_by_replica` shows
