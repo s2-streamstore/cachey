@@ -6804,4 +6804,142 @@ mod tests {
             out.expect("z0 rejected the copy without queueing it, so z1's final wait is unspent");
         assert_eq!(out.used_replica_idx, 1);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_replica_overload_queues_on_best_local_replica_instead_of_worst_remote() {
+        let (dl, _) = capped_downloader(
+            &[("z0", 50), ("z1", 60), ("z2", 120)],
+            no_hedge_limits(),
+            cap_one(),
+        );
+        for (name, ms) in [("z0", 50), ("z1", 60), ("z2", 120)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let z2 = ReplicaName::new("z2").unwrap();
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+
+        let block_replica = |replica: &ReplicaName, queued_count: usize| {
+            let dl = dl.clone();
+            let ra = Arc::clone(&ra);
+            let replica = replica.clone();
+            async move {
+                let timing = dl.scheduler.stats.model(&replica).permit_timing(4096);
+                let hold = ra.try_acquire_with_timing(&replica, 4096, timing).unwrap();
+                let mut waiters: Vec<_> = (0..queued_count)
+                    .map(|_| {
+                        let ra = Arc::clone(&ra);
+                        let replica = replica.clone();
+                        Box::pin(async move {
+                            ra.acquire_with_timing(
+                                &replica,
+                                4096,
+                                far,
+                                timing,
+                                crate::object_store::admission::WaitPolicy::HardShed,
+                            )
+                            .await
+                        })
+                    })
+                    .collect();
+                for waiter in &mut waiters {
+                    assert!(futures::poll!(waiter.as_mut()).is_pending());
+                }
+                (hold, waiters)
+            }
+        };
+
+        // All three replicas exceed the 100 ms Spill threshold: z0 (~200 ms local), z1 (~300 ms
+        // remote), z2 (~720 ms remote). Pass 1 must escape all three under Spill and Pass 2 must
+        // place the HardShed wait on local z0 rather than worst remote z2.
+        let (hold_z0, waiters_z0) = block_replica(&z0, 3).await;
+        let (_hold_z1, _waiters_z1) = block_replica(&z1, 4).await;
+        let (_hold_z2, _waiters_z2) = block_replica(&z2, 5).await;
+
+        let (out, ()) = tokio::join!(
+            read_sized(&dl, &["z0", "z1", "z2"], "best-overload", 4096, Some(4096)),
+            async {
+                sleep(Duration::from_millis(20)).await;
+                assert_eq!(ra.headroom(&z0, 4096).waiting, 4, "must queue on local z0");
+                assert_eq!(
+                    ra.headroom(&z2, 4096).waiting,
+                    5,
+                    "must not queue on worst z2"
+                );
+                drop(waiters_z0);
+                drop(hold_z0);
+            }
+        );
+        let out = out.expect("completes on best local replica z0");
+        assert_eq!(out.used_replica_idx, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_primary_and_busy_peer_queues_on_healthy_peer_under_hard_shed() {
+        let (dl, _) = capped_downloader(&[("z0", 50), ("z1", 50)], no_hedge_limits(), cap_one());
+        for name in ["z0", "z1"] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(50, 4096, 0),
+            );
+        }
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z0 = ReplicaName::new("z0").unwrap();
+        let z1 = ReplicaName::new("z1").unwrap();
+        let timing = dl.scheduler.stats.model(&z0).permit_timing(4096);
+
+        // Stall z0 for 500 ms so its Spill wait (500 ms) exceeds healthy z1's busy queue (250 ms),
+        // even though z0's blip-first HardShed wait would be only 50 ms.
+        let _stalled_z0 = ra.try_acquire_with_timing(&z0, 4096, timing).unwrap();
+        sleep(Duration::from_millis(500)).await;
+
+        let hold_z1 = ra.try_acquire_with_timing(&z1, 4096, timing).unwrap();
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut waiters_z1: Vec<_> = (0..4)
+            .map(|_| {
+                Box::pin(ra.acquire_with_timing(
+                    &z1,
+                    4096,
+                    far,
+                    timing,
+                    crate::object_store::admission::WaitPolicy::HardShed,
+                ))
+            })
+            .collect();
+        for waiter in &mut waiters_z1 {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+
+        let (out, ()) = tokio::join!(
+            read_sized(
+                &dl,
+                &["z0", "z1"],
+                "healthy-peer-hard-shed",
+                4096,
+                Some(4096)
+            ),
+            async {
+                sleep(Duration::from_millis(20)).await;
+                assert_eq!(
+                    ra.headroom(&z1, 4096).waiting,
+                    5,
+                    "must requeue on healthy z1"
+                );
+                assert_eq!(
+                    ra.headroom(&z0, 4096).waiting,
+                    0,
+                    "must not queue on stalled z0"
+                );
+                drop(waiters_z1);
+                drop(hold_z1);
+            }
+        );
+        let out = out.expect("completes on healthy peer z1 instead of getting stuck behind z0");
+        assert_eq!(out.used_replica_idx, 1);
+    }
 }

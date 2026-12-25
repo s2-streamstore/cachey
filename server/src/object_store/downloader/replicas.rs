@@ -655,6 +655,27 @@ impl Followups<'_> {
         }
     }
 
+    fn has_escape_peers(
+        &self,
+        routing: &RoutingSnapshot,
+        index: usize,
+        remaining: Duration,
+    ) -> bool {
+        self.states.replicas[index].local_queue != LocalQueue::Requeued
+            && self
+                .states
+                .replicas
+                .iter()
+                .enumerate()
+                .any(|(peer, replica)| {
+                    peer != index
+                        && (!replica.tried
+                            || (!self.final_queue_exhausted
+                                && replica.local_queue == LocalQueue::TimedOut))
+                        && routing.worth_escaping_to(peer, remaining)
+                })
+    }
+
     /// Prefer untried replicas. Retry a failed body only after other copies finish,
     /// at most once per download and within the retry budget.
     fn next(&mut self, trigger: Trigger, idle: bool) -> Option<CopyAttempt> {
@@ -734,15 +755,7 @@ impl Followups<'_> {
         self.retried |= retrying;
         let permits = admission.map(|admission| AttemptPermits { admission, credit });
         self.started(index);
-        let has_escape_peers = self.states.replicas[index].local_queue != LocalQueue::Requeued
-            && self
-                .states
-                .replicas
-                .iter()
-                .enumerate()
-                .any(|(peer, replica)| {
-                    !replica.tried && routing.worth_escaping_to(peer, remaining)
-                });
+        let has_escape_peers = self.has_escape_peers(&routing, index, remaining);
         Some(CopyAttempt {
             index,
             model: routing.model(index).clone(),
