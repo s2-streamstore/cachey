@@ -1,70 +1,37 @@
 //! Download admission control: global and optional per-replica concurrency and byte budgets.
 //!
-//! # Architecture & Design Decisions
+//! # Model
 //!
-//! 1. **Split by error cost (`WaitPolicy::Spill` vs `WaitPolicy::HardShed`), not `is_replica`:**
-//!    The inner [`core::BudgetState`] tracks neutral admission facts with zero knowledge of whether
-//!    a budget is global or per-replica. Callers choose a [`WaitPolicy`] matching the cost of a
-//!    wrong prediction:
-//!    - [`WaitPolicy::Spill`] (routing headroom and per-replica queueing when `has_escape_peers` is
-//!      `true`): optimistic about switching to a healthy peer, because a false positive is a peer
-//!      hop that still returns `200 OK`.
-//!    - [`WaitPolicy::HardShed`] (global queue and final-replica queueing when `has_escape_peers`
-//!      is `false`): conservative against false `503`s.
+//! - **Policy-neutral core ([`core::BudgetState`]) + error-cost [`WaitPolicy`]:** The core tracks
+//!   budget capacity, active permits, and FIFO waiter queues without knowing whether a budget is
+//!   global or per-replica. Callers choose [`WaitPolicy::Spill`] where a false positive only hops
+//!   to a healthy peer (routing headroom and per-replica queueing with escape peers) or
+//!   [`WaitPolicy::HardShed`] where a false positive returns `503` (global queue and final-replica
+//!   queue).
+//! - **Present-state wait estimation:** Active permits carry [`PermitTiming`] from `LatencyModel`
+//!   (observed median and `hedge_delay`) and transition at most once from healthy to overdue via
+//!   `sweep_overdue`. Standby reservations do not age until [`CopyPermit::activate`] runs at fetch
+//!   start, and only completed untimed copies train `baseline_hold`. Waiter cancellations and
+//!   timeouts never alter active rates or baseline holds.
+//! - **Stall handling:** While live healthy throughput is positive, both policies divide the
+//!   binding demand (evaluated independently against the shared cap and `Normal`'s reserve cap) by
+//!   healthy throughput, floored by `stall_sojourn` (front waiter age or the longest expired-waiter
+//!   sojourn since the last grant, completion, or clearing of overdue permits) whenever any permit
+//!   is overdue. When all bottleneck permits are overdue, `Spill` prices in the oldest overdue
+//!   permit's age immediately, while `HardShed` predicts `max(stall_sojourn, nominal_wait)` so
+//!   sub-patience blips complete and sustained outages shed once a waiter expires.
+//! - **Strict FIFO per priority (`High` ahead of `Normal`):** Guarantees starvation-freedom for
+//!   full pages and deadlock-free paired handoff (under same-priority byte saturation, small reads
+//!   wait or shed behind queued pages).
 //!
-//! 2. **Present-state modeling (live active permits + head-waiter sojourn):** Instead of inferring
-//!    drain pace from historical queue departures (which collapses when queued waiters cancel or
-//!    time out in clusters), `BudgetState` observes present state directly:
-//!    - Active timed permits carry `PermitTiming { expected_hold, overdue_after }` from
-//!      `LatencyModel` (`Median::Observed` and `hedge_delay`, which tolerates bimodal warm/cold
-//!      object latency while remaining immune to 1–2% prior blips). Permits live in
-//!      `healthy_permits` keyed by `(overdue_at, permit_id)` and transition at most once into
-//!      `overdue_permits` keyed by `(acquired_at, permit_id)` via amortized-O(1)
-//!      `sweep_overdue(now)`. Running per-priority `healthy_req_rate` and `healthy_byte_rate` reset
-//!      to exact `0.0` whenever a priority's healthy count hits `0` (zero floating-point drift).
-//!    - Queued waiters record `enqueued_at` and `deadline` in a `BTreeMap<u64, WaiterEntry>`
-//!      (`O(log N)` cancellation by monotonic waiter ID while keeping strict FIFO). Waiter
-//!      cancellations and timeouts never perturb active permit rates or baseline hold timing.
-//!    - Unmeasured / standalone callers without `PermitTiming` fall back to a persistent EWMA
-//!      `baseline_hold` updated only by completed untimed permits (never wiped on empty queue);
-//!      before any completion, `predict_wait` returns `None` and falls back to `head_wait` /
-//!      cold-start routing.
+//! # Concurrency Invariants
 //!
-//! 3. **Strict FIFO queueing:** Waiters drain in strict FIFO order per priority (`High` ahead of
-//!    `Normal`), guaranteeing starvation-freedom for full 16 MiB page reads and simple atomic
-//!    `global -> replica` handoff. Under same-priority mixed-size byte saturation, small reads
-//!    intentionally wait or shed behind queued large pages (`Priority::High` isolates
-//!    latency-sensitive backends).
-//!
-//! 4. **Blip-first hard shedding when live healthy throughput reaches zero:**
-//!    - While live healthy throughput is positive (healthy saturation or partial stuck slots, e.g.
-//!      6 of 8 slots stuck), both policies evaluate the shared cap (all active permits, `High +
-//!      Normal` queued) and `Normal`'s reserve cap (`Normal` active permits, `Normal` queued)
-//!      independently and take their max: `backlog_wait = max(needed_reqs / healthy_req_rate,
-//!      needed_bytes / healthy_byte_rate)`, floored by `stall_sojourn` (live `head_wait` or the
-//!      longest expired-waiter sojourn since the last grant/completion) whenever overdue permits
-//!      exist (catching uniform slowdowns immediately).
-//!    - When all active permits on the bottleneck resource are overdue (`live_healthy_rate == 0`),
-//!      `WaitPolicy::Spill` immediately prices in `oldest_overdue_age.max(stall_sojourn)` so
-//!      traffic switches to healthy peers with zero releases, whereas `WaitPolicy::HardShed`
-//!      predicts `stall_sojourn.max(nominal_backlog_wait)` — letting recoverable sub-patience blips
-//!      complete while shedding sustained outages at `0 ms` once a waiter reaches patience (even
-//!      after eager expiry eviction removes the expired head).
-//!    - Pre-reserved and queued copy permits hold `PermitMode::Standby` capacity without aging or
-//!      perturbing rates until execution starts via [`CopyPermit::activate`], and only completed
-//!      backend operations train `baseline_hold`.
-//!    - When stalled permits finish and drop out of `overdue_permits`, live healthy throughput
-//!      snaps back to 100% immediately with zero post-blip poisoning.
-//!
-//! # Lock Ordering & Queue Invariants
-//!
-//! - Always acquire `global.state` before `replica.state` (`global -> replica`).
-//! - Never invoke `oneshot::Sender::send` or drop permits/waiters while holding any mutex; collect
-//!   wakeups into [`core::PendingWakes`] under lock and deliver them outside all locks with unwind
-//!   safety (`catch_unwind`).
-//! - Eagerly evict expired front waiters (`deadline <= now`) before granting permits, computing
-//!   `head_wait`, or rejecting `try_reserve`/`has_headroom`, and re-check `Instant::now() >=
-//!   latest_start` after `timeout_at` returns a grant so late grants are immediately released.
+//! - Acquire `global.state` strictly before `replica.state` (`global -> replica`).
+//! - Never send on `oneshot::Sender` or drop permits/waiters under any mutex or `DashMap` guard;
+//!   collect wakeups in [`core::PendingWakes`] and deliver them after releasing locks.
+//! - Evict expired front waiters (`deadline <= now`) before granting, computing `head_wait`, or
+//!   rejecting immediate admission, and re-check `Instant::now() >= latest_start` after
+//!   `timeout_at` so late grants are released instead of accepted.
 
 use std::{sync::Arc, time::Duration};
 
@@ -153,10 +120,9 @@ mod core {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum ReleaseKind {
-        /// Operation completed successfully; untimed active permits train `baseline_hold`.
+        /// Backend copy succeeded; trains `baseline_hold` (if untimed) and clears stall sojourn.
         Completed,
-        /// Permit was never started, cancelled, or failed; frees capacity without training
-        /// `baseline_hold`.
+        /// Permit was never started, cancelled, or failed; skips `baseline_hold` training.
         Incomplete,
     }
 
@@ -265,9 +231,9 @@ mod core {
         queued_bytes: u64,
         formed_at: Option<Instant>,
         /// Longest observed sojourn of a waiter that actually timed out (`now >= deadline`) since
-        /// the last grant or completed release. Prevents eager expiry eviction from hiding a
-        /// sustained total stall under moderate load where every live waiter still has
-        /// `head_wait < patience`.
+        /// the last grant, completed release, or clearing of overdue permits. Prevents eager
+        /// expiry eviction from hiding a sustained total stall under moderate load where every
+        /// live waiter still has `head_wait < patience`.
         expired_sojourn: Option<Duration>,
     }
 
@@ -2053,8 +2019,9 @@ impl CopyPermit {
         }
     }
 
-    /// Marks the backend copy as completed so an untimed active permit trains `baseline_hold` on
-    /// release. Cancelled, failed, credit-denied, or unstarted permits leave this `false`.
+    /// Marks the backend copy as completed so release can train `baseline_hold` (if untimed) and
+    /// clear stall sojourn. Cancelled, failed, credit-denied, or unstarted permits leave this
+    /// `false`.
     pub(super) fn mark_completed(&mut self) {
         self.completed = true;
     }
@@ -2111,7 +2078,7 @@ pub(super) fn try_acquire_copy(
     }
 }
 
-/// Immediately reserves global and optional per-replica capacity in `Standby` mode without aging
+/// Immediately reserves global and optional per-replica capacity in standby mode without aging
 /// until [`CopyPermit::activate`] runs at execution start. Dropping before completion (unused
 /// backup, denied hedge/retry credit, or cancelled/failed copy) releases capacity without
 /// perturbing `baseline_hold`.
@@ -2349,7 +2316,7 @@ fn finish_acquire_error(err: AcquireError, queued_replica: bool, queued_any: boo
     }
 }
 
-/// Acquires global and optional per-replica permits in `Standby` mode without holding either while
+/// Acquires global and optional per-replica permits in standby mode without holding either while
 /// queued on the other and without livelocking when both queues drain simultaneously. Callers must
 /// invoke [`CopyPermit::activate`] when execution starts and [`CopyPermit::mark_completed`] on
 /// completion.
@@ -3150,8 +3117,7 @@ mod tests {
         ));
         assert_eq!(shed_start.elapsed(), Duration::ZERO);
 
-        // Complete the stalled permits: live healthy rate snaps straight back to 100% with
-        // zero post-blip poisoning.
+        // Completing the stalled permits restores live healthy throughput immediately.
         drop(long_final);
         drop(stalled);
         let fresh: Vec<_> = (0..4)

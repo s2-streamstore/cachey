@@ -38,14 +38,14 @@ resolved configuration, seed, sampling mode, Git revision, and dirty-tree flag.
 ## Reading a report
 
 `instant_sheds` and `late_admission_timeouts` split `errors.admission_timeout`
-into reads rejected without waiting in an admission queue versus reads whose
-waiter actually timed out in an admission queue.
-`admission_wait` summarizes queue delay (`first_copy.start_us - read.started_us`,
-measured from actual wake time after `sleep_until`) across admitted reads. `outside_fault_window_failures` complements
-`fault_window_failures` so post-fault poisoning stands out without tracing.
-`peak_copies_by_replica` and `peak_bytes_by_replica` track and assert per-replica
-admission limits, while `primary_by_replica` alongside `wins_by_replica` shows
-initial routing vs winning replicas. Dual-priority fixtures (`high_priority_ppm > 0`)
+into reads rejected immediately versus reads that failed after entering an
+admission queue. `admission_wait` summarizes queue delay
+(`first_copy.start_us - read.started_us`) across admitted reads.
+`outside_fault_window_failures` complements `fault_window_failures` to surface
+failures outside fault windows without tracing. `peak_copies_by_replica` and
+`peak_bytes_by_replica` record per-replica admission peaks, while
+`primary_by_replica` alongside `wins_by_replica` compares initial routing
+against winning replicas. Dual-priority fixtures (`high_priority_ppm > 0`)
 also emit a `by_priority` breakdown.
 
 `overlapping_reads` counts reads that had multiple admitted copies in flight

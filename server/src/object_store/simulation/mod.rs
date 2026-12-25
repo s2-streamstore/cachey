@@ -883,14 +883,14 @@ async fn simulation_admission_handles_blips_stuck_slots_and_mixed_sizes() {
 
 #[tokio::test(start_paused = true)]
 async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priority_and_poisson() {
-    // B1: Bimodal warm/cold S3 Standard under ReplicaLimits saturation completes with zero sheds.
+    // Bimodal warm/cold S3 Standard under ReplicaLimits saturation completes with zero sheds.
     let mut bimodal = scenario_named("s3_standard_cold_objects_replica_limits");
     bimodal.duration_ms = 3_000;
     let bimodal_report = simulate(bimodal, 7, false, false).await;
     assert_eq!(bimodal_report.completed, bimodal_report.arrivals);
     assert_eq!(bimodal_report.instant_sheds, 0);
 
-    // B2: Sustained uniform slowdown (30 ms -> 250 ms -> 30 ms) sheds excess and recovers cleanly.
+    // Sustained uniform slowdown (30 ms -> 250 ms -> 30 ms) sheds excess and recovers cleanly.
     let slowdown = scenario_named("s3_standard_admission_uniform_slowdown");
     let slowdown_report = simulate(slowdown, 7, false, false).await;
     assert!(slowdown_report.instant_sheds >= 150, "{slowdown_report:?}");
@@ -900,7 +900,7 @@ async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priorit
         slowdown_report.outside_fault_window_failures
     );
 
-    // B3: Final-replica blip across all replicas uses blip-first HardShed (0 false 503s).
+    // Final-replica blip across all replicas uses blip-first HardShed (0 false 503s).
     let mut all_blip = scenario_named("s3_standard_replica_limits_all_blip");
     all_blip.duration_ms = 5_000;
     let all_blip_report = simulate(all_blip, 7, false, false).await;
@@ -908,7 +908,7 @@ async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priorit
     assert_eq!(all_blip_report.instant_sheds, 0);
     assert_eq!(all_blip_report.late_admission_timeouts, 0);
 
-    // B4: Partial caller-cancellation storm does not collapse wait prediction (Bug #286).
+    // Partial caller-cancellation storm does not collapse wait prediction (Bug #286).
     let mut cancel_global = scenario_named("s3_standard_admission_cancel_storm");
     cancel_global.duration_ms = 3_000;
     let cancel_report = simulate(cancel_global, 7, false, false).await;
@@ -924,7 +924,7 @@ async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priorit
     assert!(cancel_replica_report.wins_by_replica[1] > 0);
     assert_eq!(cancel_replica_report.late_admission_timeouts, 0);
 
-    // B5: Dual-priority admission preserves 100% High completion while Normal saturates.
+    // Dual-priority admission preserves 100% High completion while Normal saturates.
     let mut dual = scenario_named("s3_standard_admission_dual_priority");
     dual.duration_ms = 3_000;
     let dual_report = simulate(dual, 7, false, false).await;
@@ -934,7 +934,7 @@ async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priorit
     assert_eq!(high.instant_sheds, 0);
     assert!(normal.instant_sheds > 0);
 
-    // B6: Non-periodic Poisson bursty arrivals under ReplicaLimits complete cleanly.
+    // Non-periodic Poisson bursty arrivals under ReplicaLimits complete cleanly.
     let mut poisson = scenario_named("s3_standard_replica_limits_poisson_bursts");
     poisson.duration_ms = 3_000;
     let poisson_report = simulate(poisson, 7, false, false).await;
@@ -948,8 +948,6 @@ async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priorit
 
 #[tokio::test(start_paused = true)]
 async fn simulation_classifies_poisson_instant_sheds_without_timer_rounding() {
-    // Immediate admission on microsecond Poisson offsets must report 0 us admission wait (not
-    // Tokio millisecond timer rounding), and immediate rejections must count as instant_sheds.
     let mut immediate = scenario_named("s3_standard_replica_limits_poisson_bursts");
     immediate.duration_ms = 500;
     immediate.interval_ms = 50;
@@ -984,8 +982,6 @@ async fn simulation_classifies_poisson_instant_sheds_without_timer_rounding() {
 
 #[tokio::test(start_paused = true)]
 async fn simulation_records_retry_global_then_global_shed_as_queued_timeout() {
-    // Waiting on a replica queue, bouncing with RetryGlobal, and then being rejected by global
-    // HardShed must still classify as a queued admission timeout (late_admission_timeouts).
     let global = super::admission::DownloadAdmission::new(DownloadLimits {
         max_inflight_requests: 3,
         high_priority_reserve_percent: 0,
