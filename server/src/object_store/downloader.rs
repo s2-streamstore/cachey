@@ -546,7 +546,7 @@ impl ReplicaOperation<'_> {
         admission: Option<CopyPermit>,
         fetch: impl AsyncFnOnce(Instant) -> Result<(ObjectPiece, Instant), DownloadError>,
     ) -> Result<ObjectPiece, AcquireError> {
-        let _admission = match admission {
+        let mut admission = match admission {
             Some(permit) => permit,
             None => self.acquire_admission().await?,
         };
@@ -561,6 +561,10 @@ impl ReplicaOperation<'_> {
                 timeout: budget,
             }));
         }
+        // Attach the selected replica's timing fresh at execution start if this permit was
+        // pre-reserved as a standby recovery backup.
+        admission.activate(self.model.permit_timing(self.bytes));
+        let _admission = admission;
         let mut observation = self.scheduler.stats.begin(
             self.replica,
             self.probe.take(),
@@ -6614,5 +6618,84 @@ mod tests {
             .expect("spills to peer z1");
         assert_eq!(out.used_replica_idx, 1);
         drop(waiters);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_recovery_probe_does_not_mark_idle_backup_replica_overdue() {
+        // z0 runs a 35 ms probe that fails while z1 holds the pre-reserved backup (20 ms median,
+        // 20 ms overdue threshold, 40 ms rescue grace). At +30 ms (past z1's overdue threshold,
+        // before probe failure or rescue), the idle backup on z1 must not flip overdue; when z0
+        // fails at +35 ms and fallback retargets to z2, both replica and global permits activate
+        // fresh with z2's 60 ms timing.
+        let (dl, backend) = capped_downloader(
+            &[("z0", 35), ("z1", 20), ("z2", 60)],
+            DownloadLimits {
+                max_inflight_requests: 2,
+                high_priority_reserve_percent: 0,
+                ..no_hedge_limits()
+            },
+            cap_one(),
+        );
+        for (name, ms) in [("z0", 35), ("z1", 20), ("z2", 60)] {
+            dl.scheduler.stats.seed(
+                &ReplicaName::new(name).unwrap(),
+                Sample::from_millis(ms, 4096, 0),
+            );
+        }
+        deprioritize_replica(&dl, &backend, "z0").await;
+        sleep(Duration::from_secs(60)).await;
+
+        let ra = Arc::clone(dl.scheduler.replica_admission.as_ref().unwrap());
+        let z1 = ReplicaName::new("z1").unwrap();
+        let z2 = ReplicaName::new("z2").unwrap();
+        let probe_read = read_sized(&dl, &["z0", "z1", "z2"], "slow-probe", 4096, Some(4096));
+        let inspector = async {
+            // At +30 ms: past z1's 20 ms overdue_after, before z0 fails at 35 ms.
+            sleep(Duration::from_millis(30)).await;
+            let hr = ra.headroom(&z1, 4096);
+            assert!(!hr.has_headroom, "backup still holds z1 slot");
+            assert_eq!(
+                hr.predicted_wait, None,
+                "idle standby backup must not age into an overdue stall on z1"
+            );
+
+            // Deprioritize z1 before z0 fails at +35 ms so fallback retargets to z2.
+            let timeline = RequestTimeline::default();
+            dl.scheduler
+                .stats
+                .begin(&z1, None, &timeline, 4096, Duration::from_millis(50))
+                .complete(Outcome::Failure);
+
+            // After z0 fails at +35 ms, fail z1 so z2 (started at +35 ms) completes the read.
+            sleep(Duration::from_millis(6)).await;
+            backend.set_fail(Some("z1"));
+
+            // At +39 ms (4 ms after z2 activates, before z1's 40 ms rescue): z1 is free, z2 has
+            // 56 ms left on its fresh 60 ms timing, and global combines two healthy 60 ms permits
+            // (30 ms, not overdue).
+            sleep(Duration::from_millis(3)).await;
+            assert!(ra.headroom(&z1, 4096).has_headroom);
+            assert_eq!(
+                ra.headroom(&z2, 4096).predicted_wait,
+                Some(Duration::from_millis(56)),
+                "retargeted backup should start z2 timing fresh at execution start"
+            );
+            let z2_timing = dl.scheduler.stats.model(&z2).permit_timing(4096);
+            let fill_global = dl
+                .admission()
+                .try_acquire_with_timing(Priority::Normal, 4096, z2_timing)
+                .unwrap();
+            assert_eq!(
+                dl.admission()
+                    .headroom(Priority::Normal, 4096)
+                    .predicted_wait,
+                Some(Duration::from_millis(30)),
+                "global backup permit should carry fresh z2 timing, not aged z1 timing"
+            );
+            drop(fill_global);
+        };
+        let (out, ()) = tokio::join!(probe_read, inspector);
+        let out = out.expect("retargeted z2 backup completes");
+        assert_eq!((out.primary_replica_idx, out.used_replica_idx), (0, 2));
     }
 }
