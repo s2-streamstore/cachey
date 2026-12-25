@@ -744,7 +744,6 @@ mod core {
             let idx = token.priority.index();
             self.standby_requests[idx] -= 1;
             self.standby_bytes[idx] -= token.bytes;
-            self.queues[idx].clear_expired_sojourn();
             token.standby = false;
             token.acquired_at = now;
             token.from_model = timing.is_some();
@@ -793,6 +792,15 @@ mod core {
                             .max(0.0);
                     }
                 }
+            }
+            let has_expired_sojourn = self.queues[Priority::High.index()]
+                .expired_sojourn()
+                .is_some()
+                || self.queues[Priority::Normal.index()]
+                    .expired_sojourn()
+                    .is_some();
+            if has_expired_sojourn {
+                self.sweep_overdue(now);
             }
             if !token.standby && kind == ReleaseKind::Completed {
                 self.queues[idx].clear_expired_sojourn();
@@ -3945,6 +3953,117 @@ mod tests {
         drop(permit_b);
         let granted = later.await.expect("B finishing admits the queued read");
         drop(granted);
+        admission.state.lock().assert_invariants(admission.caps);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_sweeps_overdue_before_clearing_sojourn_and_activate_preserves_it() {
+        const MIB: u64 = 1024 * 1024;
+        let admission = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: 16 * MIB,
+            max_inflight_requests: 8,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let r0 = ReplicaName::new("r0").unwrap();
+        let timing_a = Some(PermitTiming {
+            expected_hold: Duration::from_millis(20),
+            overdue_after: Duration::from_millis(50),
+        });
+        let timing_b = Some(PermitTiming {
+            expected_hold: Duration::from_millis(20),
+            overdue_after: Duration::from_millis(150),
+        });
+
+        let mut permit_a = try_reserve_copy(&admission, Priority::Normal, None, &r0, 8 * MIB)
+            .into_permit()
+            .unwrap();
+        permit_a.activate(timing_a);
+        let mut permit_b = try_reserve_copy(&admission, Priority::Normal, None, &r0, 8 * MIB)
+            .into_permit()
+            .unwrap();
+        permit_b.activate(timing_b);
+
+        // At 60 ms: A is swept overdue while B is still healthy. Waiter expires at 260 ms after B
+        // has crossed its 150 ms overdue threshold without any intervening predict_wait.
+        sleep(Duration::from_millis(60)).await;
+        let patience = Duration::from_millis(200);
+        let mut expired = std::pin::pin!(admission.acquire_with_timing(
+            Priority::Normal,
+            16 * MIB,
+            Instant::now() + patience,
+            Some(patience),
+            timing_b,
+            WaitPolicy::HardShed,
+        ));
+        assert!(futures::poll!(expired.as_mut()).is_pending());
+        sleep(patience).await;
+        assert!(matches!(
+            expired.await,
+            Err(DownloadError::AdmissionTimeout)
+        ));
+
+        // Cancelling A sweeps B into overdue_permits and preserves the 200 ms sojourn so a new
+        // 16 MiB arrival with 100 ms slack sheds immediately at 0 ms.
+        drop(permit_a);
+        assert_eq!(
+            admission
+                .state
+                .lock()
+                .queue(Priority::Normal)
+                .expired_sojourn(),
+            Some(patience)
+        );
+        let shed_start = Instant::now();
+        let err = admission
+            .acquire_with_timing(
+                Priority::Normal,
+                16 * MIB,
+                shed_start + Duration::from_millis(100),
+                Some(Duration::from_millis(100)),
+                timing_b,
+                WaitPolicy::HardShed,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::AdmissionTimeout));
+        assert_eq!(shed_start.elapsed(), Duration::ZERO);
+        drop(permit_b);
+
+        // Activating a standby backup while another permit is overdue must not clear sojourn.
+        let mut stalled = try_reserve_copy(&admission, Priority::Normal, None, &r0, 8 * MIB)
+            .into_permit()
+            .unwrap();
+        stalled.activate(timing_a);
+        let mut backup = try_reserve_copy(&admission, Priority::Normal, None, &r0, 8 * MIB)
+            .into_permit()
+            .unwrap();
+        sleep(Duration::from_millis(60)).await;
+        let mut stalled_waiter = std::pin::pin!(admission.acquire_with_timing(
+            Priority::Normal,
+            16 * MIB,
+            Instant::now() + patience,
+            Some(patience),
+            timing_a,
+            WaitPolicy::HardShed,
+        ));
+        assert!(futures::poll!(stalled_waiter.as_mut()).is_pending());
+        sleep(patience).await;
+        assert!(matches!(
+            stalled_waiter.await,
+            Err(DownloadError::AdmissionTimeout)
+        ));
+        backup.activate(timing_a);
+        assert_eq!(
+            admission
+                .state
+                .lock()
+                .queue(Priority::Normal)
+                .expired_sojourn(),
+            Some(patience),
+            "activating a standby backup while another permit is overdue must not clear sojourn"
+        );
+        drop((backup, stalled));
         admission.state.lock().assert_invariants(admission.caps);
     }
 
