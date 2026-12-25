@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use eyre::WrapErr as _;
 use parking_lot::Mutex;
 use tokio::time::{Instant, sleep_until};
 
@@ -981,6 +982,97 @@ async fn simulation_classifies_poisson_instant_sheds_without_timer_rounding() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn simulation_records_retry_global_then_global_shed_as_queued_timeout() {
+    // Waiting on a replica queue, bouncing with RetryGlobal, and then being rejected by global
+    // HardShed must still classify as a queued admission timeout (late_admission_timeouts).
+    let global = super::admission::DownloadAdmission::new(DownloadLimits {
+        max_inflight_requests: 3,
+        high_priority_reserve_percent: 0,
+        ..DownloadLimits::default()
+    });
+    let ra = super::admission::ReplicaAdmission::new(
+        super::ReplicaLimits {
+            max_inflight_requests: Some(1),
+            ..super::ReplicaLimits::default()
+        },
+        Some(Arc::clone(&global)),
+    );
+    let r0 = ReplicaName::new("r0").unwrap();
+    let replica_timing = Some(super::admission::PermitTiming {
+        expected_hold: Duration::from_millis(100),
+        overdue_after: Duration::from_secs(2),
+    });
+    let slow_global = Some(super::admission::PermitTiming {
+        expected_hold: Duration::from_secs(3),
+        overdue_after: Duration::from_secs(10),
+    });
+    // Fill r0 (1 slot) while global still has headroom so `bounce` queues on r0 first.
+    let r_hold = super::admission::try_acquire_copy(
+        &global,
+        Priority::Normal,
+        Some(&ra),
+        &r0,
+        10,
+        replica_timing,
+    )
+    .into_permit()
+    .unwrap();
+    let (res, queued_timeout) = QUEUED_ADMISSION_TIMEOUT
+        .scope(AtomicBool::new(false), async {
+            let now = Instant::now();
+            let mut bounce = std::pin::pin!(super::admission::acquire_copy(
+                &global,
+                Priority::Normal,
+                Some(&ra),
+                &r0,
+                10,
+                now + Duration::from_millis(500),
+                Duration::from_millis(200),
+                false,
+            ));
+            assert!(futures::poll!(bounce.as_mut()).is_pending());
+
+            // Now saturate global with slow 3 s holds and queue a High waiter ahead of Normal
+            // `bounce`. Releasing r_hold wakes High g_steal (keeping global full at 3 s/3 = 1 s
+            // predicted wait) and sends RetryGlobal to `bounce`, which then immediately sheds on
+            // global HardShed (1 s >= 500 ms).
+            let g_fill_1 = global
+                .try_acquire_with_timing(Priority::Normal, 10, slow_global)
+                .unwrap();
+            let g_fill_2 = global
+                .try_acquire_with_timing(Priority::Normal, 10, slow_global)
+                .unwrap();
+            let mut g_steal = std::pin::pin!(global.acquire_with_timing(
+                Priority::High,
+                10,
+                now + Duration::from_secs(5),
+                None,
+                slow_global,
+                super::admission::WaitPolicy::HardShed,
+            ));
+            assert!(futures::poll!(g_steal.as_mut()).is_pending());
+
+            drop(r_hold);
+            let stolen = g_steal.await.unwrap();
+            let res = bounce.await;
+            drop((stolen, g_fill_1, g_fill_2));
+            let flag = QUEUED_ADMISSION_TIMEOUT.with(|f| f.load(Ordering::Relaxed));
+            (res, flag)
+        })
+        .await;
+    assert!(matches!(
+        res,
+        Err(super::admission::AcquireError::Download(
+            super::DownloadError::AdmissionTimeout
+        ))
+    ));
+    assert!(
+        queued_timeout,
+        "RetryGlobal bounce followed by global shed must record queued_admission_timeout"
+    );
+}
+
 #[test]
 fn simulation_scenarios_are_valid() {
     let scenarios = model::scenarios();
@@ -1026,6 +1118,9 @@ async fn campaign() -> eyre::Result<()> {
                 if let Ok(limit) = std::env::var("CACHEY_SIM_REQUEST_LIMIT") {
                     scenario.max_inflight_requests = limit.parse().expect("request limit");
                 }
+                scenario
+                    .validate()
+                    .wrap_err_with(|| format!("invalid scenario {}", scenario.name))?;
                 let report = simulate(scenario, seed, native, trace).await;
                 eprintln!(
                     "{} seed={seed}: {}/{} complete ({} shed, {} late_to, {} outside_fault_fail), {} wire attempts, {} us work",

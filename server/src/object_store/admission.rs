@@ -307,7 +307,6 @@ mod core {
         pub(super) fn pop_front(&mut self) -> Option<WaiterEntry<W, M>> {
             let (_, waiter) = self.waiters.pop_first()?;
             self.queued_bytes -= waiter.bytes;
-            self.expired_sojourn = None;
             if self.waiters.is_empty() {
                 self.formed_at = None;
             }
@@ -472,6 +471,8 @@ mod core {
         overdue_byte_rate: f64,
         untimed_reqs: u32,
         untimed_bytes: u64,
+        other_reqs: u32,
+        other_bytes: u64,
     }
 
     fn rate_wait(needed_reqs: u64, req_rate: f64, needed_bytes: u64, byte_rate: f64) -> Duration {
@@ -779,14 +780,14 @@ mod core {
                     }
                 }
             }
-            if !token.standby {
+            if !token.standby && kind == ReleaseKind::Completed {
                 self.queues[idx].clear_expired_sojourn();
                 if token.priority == Priority::Normal {
                     self.queues[Priority::High.index()].clear_expired_sojourn();
                 } else if self.overdue_count[Priority::Normal.index()] == 0 {
                     self.queues[Priority::Normal.index()].clear_expired_sojourn();
                 }
-                if kind == ReleaseKind::Completed && !token.from_model {
+                if !token.from_model {
                     let held = now.saturating_duration_since(token.acquired_at);
                     if !held.is_zero() {
                         self.baseline_hold = Some(match self.baseline_hold {
@@ -842,14 +843,18 @@ mod core {
                 rates.overdue_count += self.overdue_count[i];
                 rates.overdue_req_rate += self.overdue_req_rate[i];
                 rates.overdue_byte_rate += self.overdue_byte_rate[i];
-                rates.untimed_reqs += self.reserved_requests[i]
+                let untimed_reqs = self.reserved_requests[i]
                     - self.healthy_count[i]
                     - self.overdue_count[i]
                     - self.standby_requests[i];
-                rates.untimed_bytes += self.reserved_bytes[i]
+                let untimed_bytes = self.reserved_bytes[i]
                     - self.healthy_bytes[i]
                     - self.overdue_bytes[i]
                     - self.standby_bytes[i];
+                rates.untimed_reqs += untimed_reqs;
+                rates.untimed_bytes += untimed_bytes;
+                rates.other_reqs += untimed_reqs + self.standby_requests[i];
+                rates.other_bytes += untimed_bytes + self.standby_bytes[i];
             }
             if let Some(base) = self.baseline_hold
                 && rates.untimed_reqs > 0
@@ -883,8 +888,10 @@ mod core {
                     needed_bytes,
                     rates.healthy_byte_rate,
                 );
+                let lone_permit_required =
+                    u64::from(rates.other_reqs) < needed_reqs || rates.other_bytes < needed_bytes;
                 if rates.healthy_count == 1
-                    && (needed_reqs > 0 || needed_bytes > 0)
+                    && lone_permit_required
                     && let Some(active) = self.lone_healthy_permit(normal_only)
                 {
                     let elapsed = now
@@ -1340,6 +1347,7 @@ fn grant_waiters_locked(
             let Some(waiter) = state.queue_mut(priority).pop_front() else {
                 break;
             };
+            state.queue_mut(priority).clear_expired_sojourn();
             let token = state.reserve(priority, waiter.bytes, now);
             let permit = DownloadPermit::standby(Arc::clone(admission), token);
             wakes.push(waiter.tx, WaitGrant::Single(permit));
@@ -1374,6 +1382,7 @@ fn grant_replica_waiters_locked(
         };
         match waiter.meta {
             None => {
+                r.queue_mut(Priority::High).clear_expired_sojourn();
                 let token = r.reserve(Priority::High, waiter.bytes, now);
                 let permit = DownloadPermit::standby(Arc::clone(replica), token);
                 wakes.push(waiter.tx, WaitGrant::Single(permit));
@@ -1385,6 +1394,8 @@ fn grant_replica_waiters_locked(
                     && g.free_requests(priority, global.caps) > 0
                     && g_bytes <= g.free_bytes(priority, global.caps);
                 if global_fits {
+                    g.queue_mut(priority).clear_expired_sojourn();
+                    r.queue_mut(Priority::High).clear_expired_sojourn();
                     let g_token = g.reserve(priority, g_bytes, now);
                     let r_token = r.reserve(Priority::High, waiter.bytes, now);
                     let permit = CopyPermit::paired_standby(
@@ -2358,7 +2369,18 @@ pub(super) async fn acquire_copy(
             queued_global.take(),
         ) {
             Err(AcquireError::ReplicaTimeout { .. }) => {
+                #[cfg(test)]
+                if queued {
+                    super::simulation::record_queued_admission_timeout();
+                }
                 return Err(AcquireError::ReplicaTimeout { queued });
+            }
+            Err(AcquireError::Download(DownloadError::AdmissionTimeout)) => {
+                #[cfg(test)]
+                if queued {
+                    super::simulation::record_queued_admission_timeout();
+                }
+                return Err(AcquireError::Download(DownloadError::AdmissionTimeout));
             }
             step => step?,
         };
@@ -2366,6 +2388,7 @@ pub(super) async fn acquire_copy(
         match step {
             AcquireStep::Acquired(permit) => return Ok(permit),
             AcquireStep::WaitGlobal(id, rx, deadline) => {
+                queued = true;
                 let grant = WaitGuard::new(global, priority, id, rx)
                     .wait(deadline)
                     .await
@@ -3765,6 +3788,151 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         drop(hold);
         admission.state.lock().assert_invariants(admission.caps);
+
+        // Mixed timed + unmeasured reservations: when an unmeasured 1 MiB copy alongside a lone
+        // timed 16 MiB permit can satisfy a 64 KiB arrival on its own, do NOT apply the 190 ms
+        // residual floor; when a 4 MiB arrival exceeds the 1 MiB unmeasured copy, keep the floor.
+        let mixed = DownloadAdmission::new(DownloadLimits {
+            max_inflight_bytes: 17 * MIB,
+            max_inflight_requests: 8,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let timed_hold = mixed
+            .try_acquire_with_timing(Priority::Normal, 16 * MIB, timing)
+            .unwrap();
+        let unmeasured_hold = mixed.try_acquire(Priority::Normal, MIB).unwrap();
+        sleep(Duration::from_millis(10)).await;
+
+        let small_wait = mixed
+            .headroom(Priority::Normal, 64 * KIB)
+            .predicted_wait
+            .unwrap();
+        assert!(
+            small_wait < Duration::from_millis(10),
+            "64 KiB covered by unmeasured 1 MiB copy must not floor at 190 ms, got {small_wait:?}"
+        );
+        let large_wait = mixed
+            .headroom(Priority::Normal, 4 * MIB)
+            .predicted_wait
+            .unwrap();
+        assert_eq!(
+            large_wait,
+            Duration::from_millis(190),
+            "4 MiB exceeding unmeasured 1 MiB copy must floor at 190 ms residual hold"
+        );
+        drop((unmeasured_hold, timed_hold));
+        mixed.state.lock().assert_invariants(mixed.caps);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_release_and_retry_global_bounce_preserve_expired_sojourn() {
+        let global = DownloadAdmission::new(DownloadLimits {
+            max_inflight_requests: 3,
+            high_priority_reserve_percent: 0,
+            ..DownloadLimits::default()
+        });
+        let ra = ReplicaAdmission::new(
+            ReplicaLimits {
+                max_inflight_requests: Some(2),
+                ..ReplicaLimits::default()
+            },
+            Some(std::sync::Arc::clone(&global)),
+        );
+        let r0 = ReplicaName::new("r0").unwrap();
+        let timing = Some(PermitTiming {
+            expected_hold: Duration::from_millis(20),
+            overdue_after: Duration::from_millis(50),
+        });
+        let patience = Duration::from_millis(200);
+
+        // Two active permits fill r0 while global still has 1 free slot so waiters queue on r0.
+        let mut stalled_keep = try_reserve_copy(&global, Priority::Normal, Some(&ra), &r0, 10)
+            .into_permit()
+            .unwrap();
+        stalled_keep.activate(timing);
+        let mut stalled_cancel = try_reserve_copy(&global, Priority::Normal, Some(&ra), &r0, 10)
+            .into_permit()
+            .unwrap();
+        stalled_cancel.activate(timing);
+        sleep(Duration::from_millis(60)).await;
+
+        // Expire a waiter on r0 so r0 records expired_sojourn = 200 ms, and queue a second paired
+        // waiter behind it.
+        let mut r_expire = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            10,
+            Instant::now() + patience,
+            patience,
+            false,
+        ));
+        let mut r_bounce = std::pin::pin!(acquire_copy(
+            &global,
+            Priority::Normal,
+            Some(&ra),
+            &r0,
+            10,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(1),
+            false,
+        ));
+        assert!(futures::poll!(r_expire.as_mut()).is_pending());
+        assert!(futures::poll!(r_bounce.as_mut()).is_pending());
+        sleep(patience).await;
+        assert!(matches!(
+            r_expire.await,
+            Err(super::AcquireError::ReplicaTimeout { queued: true })
+        ));
+        assert_eq!(
+            ra.budget(&r0)
+                .state
+                .lock()
+                .queue(Priority::High)
+                .expired_sojourn(),
+            Some(patience)
+        );
+
+        // Fill the 3rd global slot and queue a High-priority global waiter ahead of Normal
+        // r_bounce, then cancel (incomplete release) stalled_cancel: High global waiter takes the
+        // freed global slot, r_bounce gets RetryGlobal, and neither the incomplete release nor
+        // RetryGlobal clears r0's expired_sojourn.
+        let g_fill = global.try_acquire(Priority::Normal, 10).unwrap();
+        let mut g_waiter = std::pin::pin!(global.acquire(
+            Priority::High,
+            10,
+            Instant::now() + Duration::from_secs(5),
+            UNHURRIED,
+        ));
+        assert!(futures::poll!(g_waiter.as_mut()).is_pending());
+        drop(stalled_cancel);
+        let g_perm = g_waiter.await.expect("High global waiter takes freed slot");
+        assert_eq!(
+            ra.budget(&r0)
+                .state
+                .lock()
+                .queue(Priority::High)
+                .expired_sojourn(),
+            Some(patience),
+            "incomplete release and RetryGlobal bounce must preserve expired_sojourn"
+        );
+
+        // Completing the remaining stalled permit clears expired_sojourn immediately.
+        stalled_keep.mark_completed();
+        drop(stalled_keep);
+        assert_eq!(
+            ra.budget(&r0)
+                .state
+                .lock()
+                .queue(Priority::High)
+                .expired_sojourn(),
+            None
+        );
+        drop((g_perm, g_fill));
+        global.state.lock().assert_invariants(global.caps);
+        ra.budget(&r0).state.lock().assert_invariants(ra.caps);
     }
 
     #[tokio::test(start_paused = true)]
