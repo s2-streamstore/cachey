@@ -1374,7 +1374,8 @@ mod tests {
             );
         }
 
-        // Deadline rescue schedules are unaffected by replica_locality_margin.
+        // For primary == 0, deadline rescue schedules only rank peers > 0 and are invariant to
+        // replica_locality_margin.
         let stats = ReplicaStats::default();
         for (replica, millis) in replicas.iter().zip([2, 1, 3]) {
             stats.seed_latency(replica, millis);
@@ -1388,6 +1389,27 @@ mod tests {
             snapshot_with_margin(&stats, &replicas, Duration::MAX).rescue_schedule(0, false),
             baseline
         );
+
+        // For a non-preferred primary (index 1), deadline rescues follow the same steady-state
+        // locality preference as fallback and hedging when index 0 is healthy, while putting
+        // healthy peers ahead of a deprioritized index 0 regardless of margin.
+        let stats = ReplicaStats::default();
+        for (replica, millis) in replicas.iter().zip([15, 1, 9]) {
+            stats.seed_latency(replica, millis);
+        }
+        let healthy_order: Vec<_> = snapshot_with_margin(&stats, &replicas, margin)
+            .rescue_schedule(1, false)
+            .into_iter()
+            .map(|rescue| rescue.index)
+            .collect();
+        assert_eq!(healthy_order, [0, 2]);
+        begin(&stats, &replicas[0], None, &timeline).complete(Outcome::Failure);
+        let deprioritized_order: Vec<_> = snapshot_with_margin(&stats, &replicas, Duration::MAX)
+            .rescue_schedule(1, false)
+            .into_iter()
+            .map(|rescue| rescue.index)
+            .collect();
+        assert_eq!(deprioritized_order, [2, 0]);
     }
 
     #[tokio::test(start_paused = true)]
