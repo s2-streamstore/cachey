@@ -420,12 +420,20 @@ pub fn scenarios() -> Vec<Scenario> {
 }
 
 pub fn campaign_scenarios() -> eyre::Result<Vec<Scenario>> {
-    match std::env::var("CACHEY_SIM_FIXTURES") {
-        Ok(path) if !path.is_empty() => {
-            let content = std::fs::read_to_string(Path::new(&path))
-                .with_context(|| format!("failed to read CACHEY_SIM_FIXTURES from {path}"))?;
-            serde_json::from_str(&content)
-                .with_context(|| format!("failed to parse CACHEY_SIM_FIXTURES from {path}"))
+    match std::env::var_os("CACHEY_SIM_FIXTURES") {
+        Some(path) if !path.is_empty() => {
+            let content = std::fs::read_to_string(Path::new(&path)).with_context(|| {
+                format!(
+                    "failed to read CACHEY_SIM_FIXTURES from {}",
+                    path.to_string_lossy()
+                )
+            })?;
+            serde_json::from_str(&content).with_context(|| {
+                format!(
+                    "failed to parse CACHEY_SIM_FIXTURES from {}",
+                    path.to_string_lossy()
+                )
+            })
         }
         _ => Ok(scenarios()),
     }

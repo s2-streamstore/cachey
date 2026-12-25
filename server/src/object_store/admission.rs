@@ -485,8 +485,10 @@ impl BudgetState {
                 break;
             }
             let ((_, id), permit) = front.remove_entry();
-            let removed = self.healthy_by_finish.remove(&(permit.finish_at, id));
-            debug_assert_eq!(removed, Some((permit.priority, permit.bytes)));
+            if permit.bytes > 0 {
+                let removed = self.healthy_by_finish.remove(&(permit.finish_at, id));
+                debug_assert_eq!(removed, Some((permit.priority, permit.bytes)));
+            }
             let idx = permit.priority.index();
             let hold_secs = permit.expected_hold.as_secs_f64();
             self.healthy_count[idx] -= 1;
@@ -575,8 +577,10 @@ impl BudgetState {
                 finish_at,
             };
             self.healthy_permits.insert((overdue_at, id), active);
-            self.healthy_by_finish
-                .insert((finish_at, id), (priority, bytes));
+            if bytes > 0 {
+                self.healthy_by_finish
+                    .insert((finish_at, id), (priority, bytes));
+            }
             self.healthy_count[idx] += 1;
             self.healthy_bytes[idx] += bytes;
             self.healthy_req_rate[idx] += 1.0 / hold_secs;
@@ -591,8 +595,10 @@ impl BudgetState {
         };
         let idx = token.priority.index();
         if let Some(permit) = self.healthy_permits.remove(&(overdue_at, token.id)) {
-            let removed = self.healthy_by_finish.remove(&(permit.finish_at, token.id));
-            debug_assert_eq!(removed, Some((permit.priority, permit.bytes)));
+            if permit.bytes > 0 {
+                let removed = self.healthy_by_finish.remove(&(permit.finish_at, token.id));
+                debug_assert_eq!(removed, Some((permit.priority, permit.bytes)));
+            }
             let hold_secs = permit.expected_hold.as_secs_f64();
             self.healthy_count[idx] -= 1;
             self.healthy_bytes[idx] -= permit.bytes;
@@ -1188,11 +1194,18 @@ impl BudgetState {
             self.healthy_permits.len(),
             (self.healthy_count[0] + self.healthy_count[1]) as usize
         );
-        assert_eq!(self.healthy_by_finish.len(), self.healthy_permits.len());
+        assert_eq!(
+            self.healthy_by_finish.len(),
+            self.healthy_permits
+                .values()
+                .filter(|permit| permit.bytes > 0)
+                .count()
+        );
         for (&(_, id), permit) in &self.healthy_permits {
+            let expected = (permit.bytes > 0).then_some((permit.priority, permit.bytes));
             assert_eq!(
-                self.healthy_by_finish.get(&(permit.finish_at, id)),
-                Some(&(permit.priority, permit.bytes)),
+                self.healthy_by_finish.get(&(permit.finish_at, id)).copied(),
+                expected,
                 "healthy_by_finish out of sync with healthy_permits"
             );
         }
@@ -4498,7 +4511,6 @@ mod tests {
             "incomplete release and RetryGlobal bounce must preserve expired_sojourn"
         );
 
-        // Completing the remaining stalled permit clears expired_sojourn immediately.
         stalled_keep.mark_completed();
         drop(stalled_keep);
         assert_eq!(
@@ -4547,8 +4559,6 @@ mod tests {
             Some(Duration::from_millis(100))
         );
 
-        // Unactivated standby permit (denied credit) and activated incomplete copy (cancelled)
-        // must leave baseline_hold unchanged.
         let denied_credit = try_reserve_copy(&global, Priority::Normal, Some(&ra), &r0, 20)
             .into_permit()
             .unwrap();
@@ -4625,6 +4635,8 @@ mod tests {
                 .healthy_count_for(Priority::High),
             1
         );
+        assert!(ra.budget(&r0).state.lock().healthy_by_finish.is_empty());
+        assert_eq!(global.state.lock().healthy_by_finish.len(), 1);
         assert_eq!(
             ra.headroom(&r0, 20).predicted_wait,
             Some(Duration::from_millis(10))
@@ -4644,7 +4656,6 @@ mod tests {
             1
         );
 
-        // Once polled and activated, timing refreshes cleanly out of overdue_permits.
         let mut permit = queued.await.expect("queued grant received");
         permit.activate(timing);
         assert_eq!(
@@ -4661,6 +4672,7 @@ mod tests {
                 .healthy_count_for(Priority::High),
             1
         );
+        assert!(ra.budget(&r0).state.lock().healthy_by_finish.is_empty());
         assert_eq!(
             ra.headroom(&r0, 20).predicted_wait,
             Some(Duration::from_millis(10))

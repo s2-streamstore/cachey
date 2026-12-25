@@ -924,7 +924,6 @@ async fn simulation_admission_covers_bimodal_slowdown_final_blip_cancels_priorit
     assert!(cancel_replica_report.wins_by_replica[1] > 0);
     assert_eq!(cancel_replica_report.late_admission_timeouts, 0);
 
-    // Dual-priority admission preserves 100% High completion while Normal saturates.
     let mut dual = scenario_named("s3_standard_admission_dual_priority");
     dual.duration_ms = 3_000;
     let dual_report = simulate(dual, 7, false, false).await;
