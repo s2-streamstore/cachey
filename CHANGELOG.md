@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/s2-streamstore/cachey/compare/0.22.0...0.22.1) - 2026-12-25
+
+### Fixed
+
+- *(object_store)* redesign admission control with present-state wait model ([#288](https://github.com/s2-streamstore/cachey/pull/288))
+
 ## [0.22.0](https://github.com/s2-streamstore/cachey/compare/0.21.0...0.22.0) - 2026-12-23
 
 ### Added
