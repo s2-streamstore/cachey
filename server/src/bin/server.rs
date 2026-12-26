@@ -2,15 +2,10 @@
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn main() -> eyre::Result<()> {
-    #[cfg(feature = "mimalloc")]
-    cachey::server::configure_mimalloc_defaults();
-
+#[tokio::main]
+async fn main() -> eyre::Result<()> {
     tracing_subscriber::fmt::init();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(cachey::server::run([]))
+    cachey::server::run([]).await
 }
 
 #[cfg(all(test, feature = "mimalloc"))]

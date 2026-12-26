@@ -83,11 +83,6 @@ fn spawn_upkeep(handle: PrometheusHandle) {
             loop {
                 std::thread::sleep(UPKEEP_INTERVAL);
                 handle.run_upkeep();
-                // Mimalloc purges arenas lazily on allocation paths; periodically flush expired
-                // arena ranges (`force = false` respects `purge_delay`) so quiet pods still return
-                // freed memory to the OS.
-                #[cfg(feature = "mimalloc")]
-                ::mimalloc::collect(false);
             }
         });
 }

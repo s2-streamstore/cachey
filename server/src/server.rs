@@ -166,30 +166,6 @@ fn ensure_rustls_crypto_provider() {
     }
 }
 
-/// Applies Cachey's default mimalloc tuning without overriding explicit `MIMALLOC_*`
-/// environment variables or options already set via `mimalloc::option_set`.
-///
-/// - `arena_purge_mult = 1`: purges freed arena slices on `purge_delay` (1 s by default rather than
-///   mimalloc's 4 s default) so evicted 16 MiB cache pages and burst buffers return to the OS
-///   promptly while reusing hot slices under steady-state churn.
-/// - `allow_thp = 1`: keeps Linux THP enabled for large mappings while lowering the minimum arena
-///   purge size from 2 MiB to the OS page size so smaller exact-range entries and slabs can be
-///   purged without waiting to coalesce to 2 MiB.
-///
-/// Operators can override these defaults at runtime via `MIMALLOC_ARENA_PURGE_MULT`,
-/// `MIMALLOC_PURGE_DELAY`, `MIMALLOC_ALLOW_THP`, or `MIMALLOC_ARENA_PURGE_MIN_SIZE`.
-#[cfg(feature = "mimalloc")]
-pub fn configure_mimalloc_defaults() {
-    #[expect(
-        unsafe_code,
-        reason = "mi_option_set_default only sets defaults when options were not explicitly initialized"
-    )]
-    unsafe {
-        mimalloc::sys::mi_option_set_default(mimalloc::sys::mi_option_arena_purge_mult, 1);
-        mimalloc::sys::mi_option_set_default(mimalloc::sys::mi_option_allow_thp, 1);
-    }
-}
-
 /// Register the default AWS SDK client as `s3` and serve it alongside any additional storage
 /// clients. `C0-Backend` selects the client used for a cache fill. Use [`crate::metrics::builder`]
 /// before calling `run` if you need custom histogram buckets for backend metrics.
@@ -298,8 +274,6 @@ async fn run_with_args(
     args: Args,
     backends: impl IntoIterator<Item = RegisteredBackend>,
 ) -> eyre::Result<()> {
-    #[cfg(feature = "mimalloc")]
-    configure_mimalloc_defaults();
     ensure_rustls_crypto_provider();
     let service_config = build_service_config(&args, backends);
     if service_config.cache.disk_cache.is_none() {
@@ -573,31 +547,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    #[cfg(feature = "mimalloc")]
-    #[test]
-    fn configure_mimalloc_defaults_sets_defaults_without_overwriting_explicit_options() {
-        use super::configure_mimalloc_defaults;
-
-        configure_mimalloc_defaults();
-        if std::env::var_os("MIMALLOC_ARENA_PURGE_MULT").is_none() {
-            assert_eq!(
-                mimalloc::option_get(mimalloc::sys::mi_option_arena_purge_mult),
-                1
-            );
-        }
-        if std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
-            assert_eq!(mimalloc::option_get(mimalloc::sys::mi_option_allow_thp), 1);
-        }
-
-        mimalloc::option_set(mimalloc::sys::mi_option_arena_purge_mult, 7);
-        configure_mimalloc_defaults();
-        assert_eq!(
-            mimalloc::option_get(mimalloc::sys::mi_option_arena_purge_mult),
-            7
-        );
-        mimalloc::option_set(mimalloc::sys::mi_option_arena_purge_mult, 1);
     }
 
     #[tokio::test(start_paused = true)]
