@@ -87,5 +87,6 @@ unsafe_code = "warn"
 opt-level = 3
 
 [profile.release]
+lto = "thin"
 debug = 1
 strip = false
