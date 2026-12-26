@@ -19,7 +19,8 @@
 //! constructing [`crate::service::CacheyService`] directly should either call
 //! `cachey::metrics::builder().install()?` at startup or install their own [`metrics`] recorder
 //! (applying [`HISTOGRAMS`] and calling [`describe`], plus
-//! [`crate::service::CacheyService::observe_metrics`] before each scrape).
+//! [`crate::service::CacheyService::observe_metrics`] before each scrape; with the `mimalloc`
+//! feature, call `encode_mimalloc` to append process-wide `mimalloc_*` series).
 
 use std::{
     sync::{
@@ -35,6 +36,9 @@ use parking_lot::Mutex;
 use tracing::warn;
 
 use crate::{cache, service};
+
+#[cfg(feature = "mimalloc")]
+mod mimalloc;
 
 /// Recommended Prometheus histogram bucket boundaries for all histograms recorded by `cachey`, as
 /// `(metric_name, buckets)` pairs.
@@ -79,6 +83,11 @@ fn spawn_upkeep(handle: PrometheusHandle) {
             loop {
                 std::thread::sleep(UPKEEP_INTERVAL);
                 handle.run_upkeep();
+                // Mimalloc purges arenas lazily on allocation paths; periodically flush expired
+                // arena ranges (`force = false` respects `purge_delay`) so quiet pods still return
+                // freed memory to the OS.
+                #[cfg(feature = "mimalloc")]
+                ::mimalloc::collect(false);
             }
         });
 }
@@ -217,9 +226,23 @@ pub(crate) fn observe_process_metrics() {
     PROCESS_COLLECTOR.collect();
 }
 
+/// Snapshots process-wide mimalloc statistics and appends them in Prometheus text format.
+///
+/// [`crate::service::CacheyService::metrics_text`] / `/metrics` calls this automatically when
+/// Cachey's Prometheus exporter is installed. Embedders rendering Prometheus text from their own
+/// exporter can call this to include `mimalloc_*` series alongside Cachey's metrics.
+#[cfg(feature = "mimalloc")]
+pub fn encode_mimalloc(buf: &mut String) {
+    mimalloc::encode(buf);
+}
+
 pub(crate) fn render() -> Bytes {
     if let Some(handle) = PROMETHEUS_HANDLE.get().and_then(Option::as_ref) {
-        Bytes::from(handle.render())
+        #[allow(unused_mut)]
+        let mut body = handle.render();
+        #[cfg(feature = "mimalloc")]
+        mimalloc::encode(&mut body);
+        Bytes::from(body)
     } else {
         if !WARNED_UNINSTALLED_EXPORTER.swap(true, Ordering::Relaxed) {
             warn!(

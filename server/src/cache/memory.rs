@@ -516,11 +516,12 @@ where
         evicted
     }
 
-    pub(crate) fn purge_expired(&self) {
+    pub(crate) fn purge_expired(&self) -> bool {
         let Some(ttl) = &self.ttl else {
-            return;
+            return false;
         };
         let mut dropped = Vec::new();
+        let mut purged_any = false;
         let check_now_ms = ttl.now_ms();
         for slot in &self.shards {
             let min_epoch = slot.min_epoch.load(Ordering::Acquire);
@@ -535,8 +536,12 @@ where
                     .store(shard.map.len() as u64, Ordering::Relaxed);
                 slot.min_epoch.store(next_min, Ordering::Release);
             }
-            dropped.clear();
+            if !dropped.is_empty() {
+                purged_any = true;
+                dropped.clear();
+            }
         }
+        purged_any
     }
 
     pub(crate) fn stats(&self) -> MemoryStats {

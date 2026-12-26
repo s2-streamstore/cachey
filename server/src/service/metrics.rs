@@ -51,8 +51,6 @@ pub(crate) const FETCH_REQUEST_ENTRY_BUCKETS: [f64; 3] = [1.0, 2.0, 4.0];
 pub(crate) fn describe() {
     describe_replica();
     describe_service();
-    #[cfg(feature = "jemalloc")]
-    describe_jemalloc();
 }
 
 fn describe_replica() {
@@ -191,40 +189,6 @@ fn describe_service() {
         "cachey_first_chunk_latency_seconds",
         Unit::Seconds,
         "Time to first chunk"
-    );
-}
-
-#[cfg(feature = "jemalloc")]
-fn describe_jemalloc() {
-    describe_gauge!(
-        "cachey_jemalloc_allocated_bytes",
-        Unit::Bytes,
-        "jemalloc stats.allocated (live bytes requested by the application)"
-    );
-    describe_gauge!(
-        "cachey_jemalloc_active_bytes",
-        Unit::Bytes,
-        "jemalloc stats.active (bytes in active pages used for allocations)"
-    );
-    describe_gauge!(
-        "cachey_jemalloc_resident_bytes",
-        Unit::Bytes,
-        "jemalloc stats.resident (resident physical bytes for jemalloc-managed memory)"
-    );
-    describe_gauge!(
-        "cachey_jemalloc_retained_bytes",
-        Unit::Bytes,
-        "jemalloc stats.retained (bytes retained in virtual memory mappings for reuse; not RSS: use resident/active/allocated for fragmentation/overhead ratios)"
-    );
-    describe_gauge!(
-        "cachey_jemalloc_mapped_bytes",
-        Unit::Bytes,
-        "jemalloc stats.mapped (virtual memory mapped by jemalloc)"
-    );
-    describe_gauge!(
-        "cachey_jemalloc_metadata_bytes",
-        Unit::Bytes,
-        "jemalloc stats.metadata (jemalloc internal metadata bytes)"
     );
 }
 
@@ -719,36 +683,6 @@ impl KindMetricsHandle {
         }
     }
 }
-
-#[cfg(feature = "jemalloc")]
-pub fn observe_jemalloc_metrics() {
-    use tikv_jemalloc_ctl::{epoch, stats};
-
-    if epoch::advance().is_err() {
-        return;
-    }
-
-    let (Ok(allocated), Ok(active), Ok(resident), Ok(retained), Ok(mapped), Ok(metadata)) = (
-        stats::allocated::read(),
-        stats::active::read(),
-        stats::resident::read(),
-        stats::retained::read(),
-        stats::mapped::read(),
-        stats::metadata::read(),
-    ) else {
-        return;
-    };
-
-    gauge!("cachey_jemalloc_allocated_bytes").set(allocated as f64);
-    gauge!("cachey_jemalloc_active_bytes").set(active as f64);
-    gauge!("cachey_jemalloc_resident_bytes").set(resident as f64);
-    gauge!("cachey_jemalloc_retained_bytes").set(retained as f64);
-    gauge!("cachey_jemalloc_mapped_bytes").set(mapped as f64);
-    gauge!("cachey_jemalloc_metadata_bytes").set(metadata as f64);
-}
-
-#[cfg(not(feature = "jemalloc"))]
-pub fn observe_jemalloc_metrics() {}
 
 #[cfg(test)]
 mod tests {

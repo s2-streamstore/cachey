@@ -591,8 +591,8 @@ impl CacheyService {
     }
 
     /// Refreshes all scrape-time gauges (replica health/latency/admission, cache usage,
-    /// throughput, connections, admission memory, jemalloc, and process metrics) against the
-    /// installed `metrics` recorder.
+    /// throughput, connections, admission memory, and process metrics) against the installed
+    /// `metrics` recorder.
     ///
     /// Metrics are recorded against the process-wide `metrics` recorder, so multiple
     /// `CacheyService` instances in the same process share exported series. Embedders rendering
@@ -613,7 +613,6 @@ impl CacheyService {
                 });
         }
 
-        metrics::observe_jemalloc_metrics();
         crate::metrics::observe_process_metrics();
 
         for (direction, throughput) in [
@@ -693,12 +692,8 @@ impl CacheyService {
             )
             .route(cachey_common::STATS_PATH, axum::routing::get(routes::stats))
             .route(
-                "/debug/pprof/allocs",
-                axum::routing::get(routes::heap_profile),
-            )
-            .route(
-                "/debug/pprof/allocs/flamegraph",
-                axum::routing::get(routes::heap_flamegraph),
+                "/debug/mimalloc/stats",
+                axum::routing::get(routes::mimalloc_stats),
             )
             .route(
                 "/fetch/{kind}/{*object}",
@@ -2037,7 +2032,45 @@ mod tests {
         assert!(text.contains("custom_backend_retries_total{backend=\"fetch\"} 3\n"));
         assert!(text.contains("cachey_connections "));
         assert!(text.contains("process_cpu_seconds_total "), "{text}");
+        #[cfg(feature = "mimalloc")]
+        {
+            assert!(text.contains("mimalloc_allocated_bytes "), "{text}");
+            assert!(
+                text.contains("# TYPE mimalloc_allocation_size_bytes histogram"),
+                "{text}"
+            );
+        }
+        #[cfg(not(feature = "mimalloc"))]
+        assert!(!text.contains("mimalloc_allocated_bytes "), "{text}");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn debug_mimalloc_stats_route_reflects_feature_flag() {
+        use http_body_util::BodyExt as _;
+
+        let backend = RegisteredBackend::new("s3", TestBackend::default());
+        let service = service_with_backends(ByteSize::mib(16), vec![backend]).unwrap();
+        let router = service.into_router();
+        let response = oneshot(&router, http::Request::get("/debug/mimalloc/stats")).await;
+
+        #[cfg(feature = "mimalloc")]
+        {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(http::header::CONTENT_TYPE).unwrap(),
+                "application/json"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["stat_version"], 7);
+        }
+        #[cfg(not(feature = "mimalloc"))]
+        {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), b"mimalloc not enabled");
+        }
     }
 
     #[tokio::test]

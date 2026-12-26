@@ -504,9 +504,18 @@ fn ttl_sweeper_loop<V: CacheEntry>(
         if let Some(disk) = disk {
             disk.purge_expired_keys();
         }
+        let mut purged_memory = false;
         for memory in [normal, high].into_iter().flatten() {
-            memory.purge_expired();
+            purged_memory |= memory.purge_expired();
         }
+        #[cfg(feature = "mimalloc")]
+        if purged_memory {
+            // Release retired pages held on this low-allocation sweeper thread and flush any
+            // expired arena slices back to the OS.
+            mimalloc::collect(false);
+        }
+        #[cfg(not(feature = "mimalloc"))]
+        let _ = purged_memory;
 
         let mut stopped = mu.lock();
         if *stopped {

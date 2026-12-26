@@ -2,9 +2,7 @@
 all-features = true
 
 [advisories]
-ignore = [
-    "RUSTSEC-2024-0436", # paste unmaintained
-]
+ignore = []
 
 [licenses]
 allow = [
