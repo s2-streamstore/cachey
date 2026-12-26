@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0](https://github.com/s2-streamstore/cachey/compare/0.22.2...0.23.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] replace jemalloc with mimalloc and add allocator metrics ([#293](https://github.com/s2-streamstore/cachey/pull/293))
+
 ## [0.22.2](https://github.com/s2-streamstore/cachey/compare/0.22.1...0.22.2) - 2026-12-25
 
 ### Added
