@@ -2,9 +2,7 @@
 all-features = true
 
 [advisories]
-ignore = [
-    "RUSTSEC-2024-0436", # paste unmaintained
-]
+ignore = []
 
 [licenses]
 allow = [
@@ -13,7 +11,6 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
-    "CDDL-1.0",
     "CC0-1.0",
     "ISC",
     "MIT",

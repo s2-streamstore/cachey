@@ -34,27 +34,30 @@ http-body-util = { workspace = true }
 http-content-range = { workspace = true }
 http-range-header = { workspace = true }
 httpdate = { workspace = true }
-jemalloc_pprof = { workspace = true, optional = true, features = ["flamegraph"] }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 metrics-process = { workspace = true }
+mimalloc = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 rustix = { workspace = true, features = ["fs", "std"] }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
+serde = { workspace = true, optional = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
 smallvec = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
-tikv-jemallocator = { workspace = true, optional = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 zeroize = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { workspace = true, optional = true, features = ["override"] }
+
 [features]
-jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof", "dep:tikv-jemalloc-ctl"]
+mimalloc = ["dep:mimalloc", "dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
 aws-smithy-types = { workspace = true, features = ["test-util"] }

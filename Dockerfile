@@ -5,11 +5,6 @@ USER root
 
 WORKDIR /build
 
-# Optional log2 jemalloc page size; leave unset for 4 KiB/64 KiB ARM64 portability, or pass 12 on 4 KiB hosts.
-ARG JEMALLOC_SYS_WITH_LG_PAGE
-# Runtime MALLOC_CONF overrides individual options.
-ARG JEMALLOC_SYS_WITH_MALLOC_CONF="background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
-
 # Use Docker BuildKit cache mounts for faster builds
 RUN --mount=type=bind,source=common,target=/build/common \
     --mount=type=bind,source=server,target=/build/server \
@@ -20,8 +15,7 @@ RUN --mount=type=bind,source=common,target=/build/common \
     --mount=type=cache,id=cachey-rust,sharing=locked,target=/build/target \
     --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,sharing=locked,target=/usr/local/cargo/git \
-    if [ -z "${JEMALLOC_SYS_WITH_LG_PAGE:-}" ]; then unset JEMALLOC_SYS_WITH_LG_PAGE; fi && \
-    cargo build --locked --release -p cachey --bin server --features jemalloc
+    cargo build --locked --release -p cachey --bin server --features mimalloc
 
 # Copy the binary from the cache volume
 RUN --mount=type=cache,id=cachey-rust,sharing=locked,target=/cache \

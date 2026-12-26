@@ -130,7 +130,9 @@ C0-Status: 1048576-16777215; us-west-videos; 1704067200
 
 `GET /stats` returns throughput and per-priority response-memory utilization ratios as JSON for load balancing and health checking.
 
-`GET /metrics` returns a more comprehensive set of metrics in Prometheus text format.
+`GET /metrics` returns a more comprehensive set of metrics in Prometheus text format (including `mimalloc_*` allocator metrics when built with the `mimalloc` feature).
+
+`GET /debug/mimalloc/stats` returns raw mimalloc allocator statistics as JSON when built with the `mimalloc` feature.
 
 ## Command line
 

@@ -559,64 +559,21 @@ pub async fn stats(State(service): State<CacheyService>) -> impl IntoResponse {
     })
 }
 
-#[cfg(feature = "jemalloc")]
-pub async fn heap_profile() -> Result<impl IntoResponse, (StatusCode, String)> {
-    let mut prof_ctl = jemalloc_pprof::PROF_CTL
-        .as_ref()
-        .ok_or((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Profiling not activated".to_string(),
-        ))?
-        .lock()
-        .await;
-
-    if !prof_ctl.activated() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Profiling not activated".to_string(),
-        ));
-    }
-
-    let pprof = prof_ctl
-        .dump_pprof()
-        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], pprof))
+#[cfg(feature = "mimalloc")]
+pub async fn mimalloc_stats() -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+    let json = mimalloc::stats_json().ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "mimalloc::stats_json unavailable",
+    ))?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/json")],
+        json.to_owned(),
+    ))
 }
 
-#[cfg(not(feature = "jemalloc"))]
-pub async fn heap_profile() -> impl IntoResponse {
-    (StatusCode::NOT_FOUND, "jemalloc profiling not enabled")
-}
-
-#[cfg(feature = "jemalloc")]
-pub async fn heap_flamegraph() -> Result<impl IntoResponse, (StatusCode, String)> {
-    let mut prof_ctl = jemalloc_pprof::PROF_CTL
-        .as_ref()
-        .ok_or((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Profiling not activated".to_string(),
-        ))?
-        .lock()
-        .await;
-
-    if !prof_ctl.activated() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Profiling not activated".to_string(),
-        ));
-    }
-
-    let flamegraph = prof_ctl
-        .dump_flamegraph()
-        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-
-    Ok(([(header::CONTENT_TYPE, "image/svg+xml")], flamegraph))
-}
-
-#[cfg(not(feature = "jemalloc"))]
-pub async fn heap_flamegraph() -> impl IntoResponse {
-    (StatusCode::NOT_FOUND, "jemalloc profiling not enabled")
+#[cfg(not(feature = "mimalloc"))]
+pub async fn mimalloc_stats() -> impl IntoResponse {
+    (StatusCode::NOT_FOUND, "mimalloc not enabled")
 }
 
 #[cfg(test)]
