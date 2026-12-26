@@ -226,6 +226,10 @@ pub(crate) fn observe_process_metrics() {
 /// [`crate::service::CacheyService::metrics_text`] / `/metrics` calls this automatically when
 /// Cachey's Prometheus exporter is installed. Embedders rendering Prometheus text from their own
 /// exporter can call this to include `mimalloc_*` series alongside Cachey's metrics.
+///
+/// Per-thread mimalloc stats merge into process-wide totals lazily (every ~4 MiB of churn per
+/// thread by default via `mi_option_stats_merge_threshold`), so quiet threads below that threshold
+/// may lag slightly in scrapes.
 #[cfg(feature = "mimalloc")]
 pub fn encode_mimalloc(buf: &mut String) {
     mimalloc::encode(buf);

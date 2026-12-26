@@ -31,21 +31,21 @@ mod tests {
             reason = "allocates and frees small test blocks to verify mimalloc owns them"
         )]
         unsafe {
-            let p = malloc(128);
-            assert!(!p.is_null());
-            assert!(mimalloc::sys::mi_any_heap_contains(p));
-            free(p);
+            let malloc_ptr = malloc(128);
+            assert!(!malloc_ptr.is_null());
+            assert!(mimalloc::sys::mi_any_heap_contains(malloc_ptr));
+            free(malloc_ptr);
 
-            let q = calloc(8, 32);
-            assert!(!q.is_null());
-            assert!(mimalloc::sys::mi_any_heap_contains(q));
-            free(q);
+            let calloc_ptr = calloc(8, 32);
+            assert!(!calloc_ptr.is_null());
+            assert!(mimalloc::sys::mi_any_heap_contains(calloc_ptr));
+            free(calloc_ptr);
 
-            let mut aligned: *mut c_void = std::ptr::null_mut();
-            assert_eq!(posix_memalign(&raw mut aligned, 64, 256), 0);
-            assert!(!aligned.is_null());
-            assert!(mimalloc::sys::mi_any_heap_contains(aligned));
-            free(aligned);
+            let mut aligned_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(posix_memalign(&raw mut aligned_ptr, 64, 256), 0);
+            assert!(!aligned_ptr.is_null());
+            assert!(mimalloc::sys::mi_any_heap_contains(aligned_ptr));
+            free(aligned_ptr);
         }
     }
 
