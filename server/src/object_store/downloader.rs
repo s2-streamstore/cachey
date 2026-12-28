@@ -251,58 +251,29 @@ pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
     ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send;
 }
 
-const INGRESS_BATCH_BYTES: usize = 256 * 1024;
-
 pub(super) struct IngressTracker<'a> {
     throughput: &'a Mutex<SlidingThroughput>,
-    flushed_bytes: AtomicUsize,
-    pending_bytes: AtomicUsize,
+    recorded_bytes: AtomicUsize,
 }
 
 impl<'a> IngressTracker<'a> {
     pub(super) const fn new(throughput: &'a Mutex<SlidingThroughput>) -> Self {
         Self {
             throughput,
-            flushed_bytes: AtomicUsize::new(0),
-            pending_bytes: AtomicUsize::new(0),
+            recorded_bytes: AtomicUsize::new(0),
         }
     }
 
     fn record(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let prev = self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) >= INGRESS_BATCH_BYTES {
-            let pending = self.pending_bytes.swap(0, Ordering::Relaxed);
-            if pending > 0 {
-                self.flushed_bytes.fetch_add(pending, Ordering::Relaxed);
-                self.throughput.lock().record(pending);
-            }
+        if bytes > 0 {
+            self.recorded_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.throughput.lock().record(bytes);
         }
     }
 
     fn finish(&self, total_bytes: usize) {
-        let pending = self.pending_bytes.swap(0, Ordering::Relaxed);
-        let reported = self
-            .flushed_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(pending);
-        let remainder = total_bytes.saturating_sub(reported);
-        let to_record = pending.saturating_add(remainder);
-        if to_record > 0 {
-            self.flushed_bytes.fetch_add(to_record, Ordering::Relaxed);
-            self.throughput.lock().record(to_record);
-        }
-    }
-}
-
-impl Drop for IngressTracker<'_> {
-    fn drop(&mut self) {
-        let pending = *self.pending_bytes.get_mut();
-        if pending > 0 {
-            self.throughput.lock().record(pending);
-        }
+        let remainder = total_bytes.saturating_sub(self.recorded_bytes.load(Ordering::Relaxed));
+        self.record(remainder);
     }
 }
 
@@ -5057,7 +5028,6 @@ mod tests {
             let result = attempt
                 .execute(&wrapper, &config, &[replica], &prepared)
                 .await;
-            drop(ingress);
             assert_eq!(timeline.announced_body_bytes(), Some(9));
             tokio::time::advance(Duration::from_secs(1)).await;
             assert!((throughput.lock().bps(Duration::from_secs(1)) - 9.0).abs() < 1e-9);
@@ -7212,8 +7182,8 @@ mod tests {
             1,
         );
         let limits = DownloadLimits {
-            replica_timeout: Duration::from_secs(3),
-            download_timeout: Duration::from_secs(3),
+            replica_timeout: Duration::from_secs(12),
+            download_timeout: Duration::from_secs(12),
             hedge_budget_percent: 0,
             ..DownloadLimits::default()
         };
@@ -7221,8 +7191,8 @@ mod tests {
         let replicas = ReplicaList::from(ReplicaName::new("zone-a").unwrap());
         let config = S3RequestConfig::default();
 
-        // In-flight bytes above the 256 KiB batch threshold appear in SlidingThroughput before the
-        // download finishes, and completing does not double-count them.
+        // In-flight bytes appear in SlidingThroughput as chunks arrive, and completing does not
+        // double-count them.
         let streaming_range = 0..total_len as u64;
         let (out, mid_bps) = tokio::join!(
             dl.download(
@@ -7244,23 +7214,29 @@ mod tests {
         assert!((after_ok - total_len as f64 / 10.0).abs() < 1e-6);
 
         let range_512k = 0..(512 * 1024);
-        // Timed-out downloads flush buffered bytes on cancellation.
+        // Sub-256 KiB chunks are charged to their arrival bucket immediately while stalled, never
+        // deferred into a delayed spike when a long timeout cancels the download.
         sleep(Duration::from_secs(11)).await;
-        let err = dl
-            .download(
+        let (err, stalled_bps) = tokio::join!(
+            dl.download(
                 &replicas,
                 ObjectKey::new("streaming-timeout").unwrap(),
                 &range_512k,
                 Some(512 * 1024),
                 &config,
-            )
-            .await
-            .unwrap_err();
+            ),
+            async {
+                sleep(Duration::from_secs(1)).await;
+                throughput.lock().bps(Duration::from_secs(10))
+            }
+        );
+        let err = err.unwrap_err();
         assert!(matches!(err, DownloadError::Timeout { .. }), "{err:?}");
+        assert!((stalled_bps - f64::from(128 * 1024) / 10.0).abs() < 1e-6);
         sleep(Duration::from_secs(1)).await;
         assert!(
-            (throughput.lock().bps(Duration::from_secs(10)) - f64::from(128 * 1024) / 10.0).abs()
-                < 1e-6
+            throughput.lock().bps(Duration::from_secs(10)).abs() < 1e-6,
+            "stalled timeout must not create a delayed spike after arrival window rolled out"
         );
 
         // Mid-body streaming errors flush received bytes even when a same-replica retry succeeds.
