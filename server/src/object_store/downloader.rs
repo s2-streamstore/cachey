@@ -7214,8 +7214,8 @@ mod tests {
         assert!((after_ok - total_len as f64 / 10.0).abs() < 1e-6);
 
         let range_512k = 0..(512 * 1024);
-        // Sub-256 KiB chunks are charged to their arrival bucket immediately while stalled, never
-        // deferred into a delayed spike when a long timeout cancels the download.
+        // Chunks are charged to their arrival bucket immediately while stalled, never deferred
+        // into a delayed spike when a long timeout cancels the download.
         sleep(Duration::from_secs(11)).await;
         let (err, stalled_bps) = tokio::join!(
             dl.download(
@@ -7239,7 +7239,7 @@ mod tests {
             "stalled timeout must not create a delayed spike after arrival window rolled out"
         );
 
-        // Mid-body streaming errors flush received bytes even when a same-replica retry succeeds.
+        // Mid-body streaming errors still retain received bytes when a same-replica retry succeeds.
         sleep(Duration::from_secs(11)).await;
         let out = dl
             .download(
@@ -7261,7 +7261,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cancelled_primary_after_body_hedge_win_flushes_received_ingress_bytes() {
+    async fn cancelled_primary_after_body_hedge_win_records_received_ingress_bytes() {
         let throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
         let len = 512 * 1024;
         let partial_primary = SdkBody::from_body_1_x(StreamBody::new(async_stream::stream! {

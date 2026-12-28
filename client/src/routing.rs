@@ -7,8 +7,9 @@ use tokio::time::Instant;
 use crate::endpoints::{Endpoint, Endpoints, rendezvous_hash};
 
 /// Normalized load ratio (`actual / target`) at which gradual weighted rendezvous shedding begins.
-/// At `0.80`, `High` (`0.95` default target) starts shedding at `0.76`, above the `0.75` default
-/// normal-priority memory partition so normal traffic alone does not churn high-priority keys.
+/// At `0.80`, `High` (`0.95` default target) starts shedding at `0.76`, just above the `0.75`
+/// default normal-priority memory partition so idle-`High` nodes with a full normal partition
+/// remain unweighted.
 const SOFT_LOAD_RATIO: f64 = 0.80;
 /// Power-law exponent controlling weight elasticity (`|d ln w / d ln rho| <= WEIGHT_EXPONENT`)
 /// uniformly across both network throughput and response-memory utilization.
@@ -159,11 +160,13 @@ struct LoadSample {
     checked_at: Instant,
     recorded_at: Instant,
     weights: [f64; Priority::COUNT],
+    memory_saturated: [bool; Priority::COUNT],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum EndpointRouting {
     Reachable(f64),
+    MemorySaturated(f64),
     Failed,
 }
 
@@ -215,11 +218,18 @@ impl EndpointRouter {
         if state.failed {
             return EndpointRouting::Failed;
         }
-        EndpointRouting::Reachable(
-            state
-                .last_sample
-                .map_or(1.0, |sample| sample.weights[priority.index()]),
-        )
+        match state.last_sample {
+            Some(sample) => {
+                let idx = priority.index();
+                let weight = sample.weights[idx];
+                if sample.memory_saturated[idx] {
+                    EndpointRouting::MemorySaturated(weight)
+                } else {
+                    EndpointRouting::Reachable(weight)
+                }
+            }
+            None => EndpointRouting::Reachable(1.0),
+        }
     }
 
     #[cfg(test)]
@@ -240,6 +250,8 @@ impl EndpointRouter {
     /// using damped weighted rendezvous hashing: reachable endpoints strictly beat failed
     /// endpoints and compete by `exp_unit(hash) / weight` (with raw `hash` tie-breaking), reducing
     /// identically to pure unweighted rendezvous hashing whenever all reachable weights are equal.
+    /// On failover retries (`exclude.is_some()`), endpoints reporting full response-memory
+    /// saturation for `priority` rank behind reachable peers that still have headroom.
     pub(crate) fn select(
         &self,
         endpoints: &Endpoints,
@@ -249,40 +261,64 @@ impl EndpointRouter {
         priority: Priority,
     ) -> Option<Endpoint> {
         let now = Instant::now();
-        let mut best: Option<(bool, f64, u64, &Endpoint)> = None;
+        let is_retry = exclude.is_some();
+        // Tuple: (tier, score, hash, unit_weight, endpoint).
+        // tier 0: reachable (with memory headroom on retry)
+        // tier 1: memory-saturated on retry
+        // tier 2: failed
+        let mut best: Option<(u8, f64, u64, bool, &Endpoint)> = None;
         for endpoint in endpoints.iter() {
             if exclude == Some(endpoint) {
                 continue;
             }
             let hash = rendezvous_hash(kind, object, endpoint);
-            let (failed, score) = match self.routing_at(endpoint, priority, now) {
-                EndpointRouting::Reachable(weight) => (false, exp_unit(hash) / weight),
-                EndpointRouting::Failed => (true, 0.0),
+            // Because weights are in (0, 1.0], once a tier-0 winner has weight 1.0 no candidate
+            // with hash >= best_hash can win, skipping both exp_unit and the DashMap lookup.
+            if let Some((0, _, best_hash, true, _)) = best
+                && hash >= best_hash
+            {
+                continue;
+            }
+            let unit = exp_unit(hash);
+            // Even when the tier-0 winner is weighted (< 1.0), any candidate with unit > best_score
+            // (or equal score and hash >= best_hash) has unit / weight >= unit and cannot win.
+            if let Some((0, best_score, best_hash, _, _)) = best
+                && (unit > best_score || (unit.total_cmp(&best_score).is_eq() && hash >= best_hash))
+            {
+                continue;
+            }
+            let (tier, score, unit_weight) = match self.routing_at(endpoint, priority, now) {
+                EndpointRouting::Reachable(weight) => (0u8, unit / weight, weight >= 1.0),
+                EndpointRouting::MemorySaturated(weight) => {
+                    (u8::from(is_retry), unit / weight, weight >= 1.0)
+                }
+                EndpointRouting::Failed => (2u8, 0.0, false),
             };
             let better = match best {
                 None => true,
-                Some((best_failed, best_score, best_hash, _)) => failed
-                    .cmp(&best_failed)
+                Some((best_tier, best_score, best_hash, _, _)) => tier
+                    .cmp(&best_tier)
                     .then_with(|| score.total_cmp(&best_score))
                     .then_with(|| hash.cmp(&best_hash))
                     .is_lt(),
             };
             if better {
-                best = Some((failed, score, hash, endpoint));
+                best = Some((tier, score, hash, unit_weight, endpoint));
             }
         }
-        best.map(|(_, _, _, endpoint)| endpoint.clone())
+        best.map(|(_, _, _, _, endpoint)| endpoint.clone())
     }
 
     fn usable_baseline(
         &self,
         previous_state: Option<&EndpointState>,
+        checked_at: Instant,
         recorded_at: Instant,
         preserve_across_failure: bool,
     ) -> Option<LoadSample> {
         let state = previous_state?;
         let sample = state.last_sample?;
-        if recorded_at.saturating_duration_since(state.recorded_at) > self.bounds.stats_freshness {
+        if checked_at.saturating_duration_since(state.recorded_at) > self.bounds.stats_freshness {
             return None;
         }
         let max_sample_age = if preserve_across_failure || state.failed {
@@ -301,19 +337,25 @@ impl EndpointRouter {
         recorded_at: Instant,
         stats: &Stats,
     ) -> LoadSample {
-        let (previous_weights, dt) = match self.usable_baseline(previous_state, recorded_at, false)
-        {
-            Some(sample) => (
-                sample.weights,
-                checked_at.saturating_duration_since(sample.checked_at),
-            ),
-            None => ([1.0; Priority::COUNT], self.bounds.stats_poll_interval),
-        };
+        let (previous_weights, dt) =
+            match self.usable_baseline(previous_state, checked_at, recorded_at, false) {
+                Some(sample) => (
+                    sample.weights,
+                    checked_at.saturating_duration_since(sample.checked_at),
+                ),
+                None => ([1.0; Priority::COUNT], self.bounds.stats_poll_interval),
+            };
         let alpha = LoadBounds::damping_alpha(dt);
         let min_log_weight = MIN_WEIGHT.ln();
         let mut weights = [1.0; Priority::COUNT];
+        let mut memory_saturated = [false; Priority::COUNT];
         for priority in Priority::ALL {
             let idx = priority.index();
+            let raw_util = match priority {
+                Priority::Normal => stats.response_memory_utilization.normal,
+                Priority::High => stats.response_memory_utilization.high,
+            };
+            memory_saturated[idx] = sanitize_non_negative(raw_util) >= 1.0;
             let previous_log_weight = previous_weights[idx].ln();
             let target = self.bounds.target_log_weight(stats, priority);
             let mut damped_log_weight =
@@ -332,6 +374,7 @@ impl EndpointRouter {
             checked_at,
             recorded_at,
             weights,
+            memory_saturated,
         }
     }
 
@@ -351,7 +394,7 @@ impl EndpointRouter {
             } else {
                 (
                     true,
-                    self.usable_baseline(previous_state, recorded_at, true),
+                    self.usable_baseline(previous_state, checked_at, recorded_at, true),
                 )
             };
             EndpointState {
@@ -503,6 +546,7 @@ mod tests {
                         checked_at: now,
                         recorded_at: now,
                         weights: [weight; Priority::COUNT],
+                        memory_saturated: [false; Priority::COUNT],
                     }),
                 },
             );
@@ -542,7 +586,7 @@ mod tests {
 
         #[test]
         fn select_matches_sorted_reference_and_equal_weight_pure_rendezvous(
-            states in collection::vec((0u8..4, 0u16..=220, 0u8..=100, 1u8..=3), 0..=8),
+            states in collection::vec((0u8..5, 0u16..=220, 0u8..=100, 1u8..=3), 0..=8),
             kind in "[a-z0-9-]{1,12}",
             key in "[a-z0-9-]{1,16}",
             excl_idx in 0usize..10,
@@ -584,6 +628,19 @@ mod tests {
                             );
                         }
                         2 => router.record_poll(ep.clone(), t1, t1, None),
+                        3 => {
+                            let sample = Stats {
+                                response_memory_utilization: ResponseMemoryUtilization {
+                                    normal: 1.0,
+                                    high: 1.0,
+                                },
+                                ..Stats::default()
+                            };
+                            for p in 0..polls {
+                                let ts = t1 + Duration::from_secs(u64::from(p) * 2);
+                                router.record_poll(ep.clone(), ts, ts, Some(sample));
+                            }
+                        }
                         _ => {
                             let sample = Stats {
                                 ingress_throughput_10s_bps: f64::from(bps),
@@ -603,6 +660,7 @@ mod tests {
                 advance(Duration::from_secs(16)).await;
 
                 let exclude = endpoints.iter().nth(excl_idx);
+                let is_retry = exclude.is_some();
                 let expected = endpoints
                     .iter()
                     .filter(|ep| exclude != Some(*ep))
@@ -615,7 +673,10 @@ mod tests {
                                 EndpointRouting::Reachable(weight) => {
                                     (0u8, score_unit / weight, hash)
                                 }
-                                EndpointRouting::Failed => (1u8, 0.0, hash),
+                                EndpointRouting::MemorySaturated(weight) => {
+                                    (u8::from(is_retry), score_unit / weight, hash)
+                                }
+                                EndpointRouting::Failed => (2u8, 0.0, hash),
                             }
                         };
                         let (ta, sa, ha) = key_of(a);
@@ -666,15 +727,18 @@ mod tests {
             ..Stats::default()
         };
 
+        let record_now = |stats| {
+            let now = Instant::now();
+            router.record_poll(ep.clone(), now, now, stats);
+        };
         for step in 0..10 {
             if step > 0 {
                 advance(bounds.stats_poll_interval).await;
             }
-            let now = Instant::now();
-            router.record_poll(ep.clone(), now, now, Some(saturated));
+            record_now(Some(saturated));
         }
         let reachable_weight = |priority| match router.routing(&ep, priority) {
-            EndpointRouting::Reachable(weight) => weight,
+            EndpointRouting::Reachable(weight) | EndpointRouting::MemorySaturated(weight) => weight,
             EndpointRouting::Failed => panic!("expected reachable for {priority:?}"),
         };
         let previous_normal_weight = reachable_weight(Priority::Normal);
@@ -702,8 +766,7 @@ mod tests {
         );
 
         advance(Duration::from_secs(2)).await;
-        let recovered_at = Instant::now();
-        router.record_poll(ep.clone(), recovered_at, recovered_at, Some(saturated));
+        record_now(Some(saturated));
         for (priority, previous_weight) in [
             (Priority::Normal, previous_normal_weight),
             (Priority::High, previous_high_weight),
@@ -715,25 +778,20 @@ mod tests {
             );
         }
 
-        // A missed large-pool round (t=0 good -> t=20 failed -> t=32 overloaded recovery) spans
-        // more than one stats_freshness window since the last success, yet the endpoint stayed
-        // continuously monitored; retain the baseline so recovery does not jump back toward 1.0.
+        // A timed-out probe in a 16s large-pool round starts within freshness (t=16.01s) and
+        // finishes slightly after freshness (t=20.01s), then recovers overloaded at t=32.02s.
+        // Continuity checks checked_at, so the overloaded baseline is preserved rather than reset.
         let weight_before_missed_round = reachable_weight(Priority::Normal);
-        advance(Duration::from_secs(20)).await;
-        let failed_at = Instant::now();
-        router.record_poll(ep.clone(), failed_at, failed_at, None);
+        advance(Duration::from_millis(16_010)).await;
+        let timed_out_checked_at = Instant::now();
+        advance(Duration::from_secs(4)).await;
+        router.record_poll(ep.clone(), timed_out_checked_at, Instant::now(), None);
         assert_eq!(
             router.routing(&ep, Priority::Normal),
             EndpointRouting::Failed
         );
-        advance(Duration::from_secs(12)).await;
-        let recovered_after_missed = Instant::now();
-        router.record_poll(
-            ep.clone(),
-            recovered_after_missed,
-            recovered_after_missed,
-            Some(saturated),
-        );
+        advance(Duration::from_millis(12_010)).await;
+        record_now(Some(saturated));
         let weight_after_missed_round = reachable_weight(Priority::Normal);
         assert!(
             weight_after_missed_round <= weight_before_missed_round + 1e-9,
@@ -743,17 +801,10 @@ mod tests {
         // An extended failure streak past 2 * stats_freshness still expires genuinely old history.
         for _ in 0..2 {
             advance(Duration::from_secs(15)).await;
-            let now = Instant::now();
-            router.record_poll(ep.clone(), now, now, None);
+            record_now(None);
         }
         advance(Duration::from_secs(15)).await;
-        let long_recovery = Instant::now();
-        router.record_poll(
-            ep.clone(),
-            long_recovery,
-            long_recovery,
-            Some(Stats::default()),
-        );
+        record_now(Some(Stats::default()));
         assert_eq!(
             router.routing(&ep, Priority::Normal),
             EndpointRouting::Reachable(1.0)

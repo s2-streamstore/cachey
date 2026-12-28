@@ -1778,6 +1778,87 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn retry_avoids_memory_saturated_peer_when_headroom_peer_exists() {
+        let payload = Bytes::from_static(b"idle-peer-ok");
+        let saturated_stats = Stats {
+            response_memory_utilization: ResponseMemoryUtilization {
+                normal: 1.0,
+                high: 1.0,
+            },
+            ..Stats::default()
+        };
+        let spawn_saturated = || async move {
+            let stats_body = Bytes::from(serde_json::to_vec(&saturated_stats).unwrap());
+            spawn_h2(move |req| {
+                let stats_body = stats_body.clone();
+                async move {
+                    if req.uri().path() == "/stats" {
+                        full_resp(StatusCode::OK, stats_body)
+                    } else {
+                        full_resp(StatusCode::SERVICE_UNAVAILABLE, "")
+                    }
+                }
+            })
+            .await
+        };
+        let sat_a = spawn_saturated().await;
+        let sat_b = spawn_saturated().await;
+        let (idle_c, idle_hits) = spawn_stats_endpoint(Stats::default(), payload.clone()).await;
+
+        let client = test_client([
+            sat_a.endpoint.clone(),
+            sat_b.endpoint.clone(),
+            idle_c.endpoint.clone(),
+        ]);
+        for ep in [&sat_a.endpoint, &sat_b.endpoint, &idle_c.endpoint] {
+            client.poll_stats(ep, Duration::from_secs(2)).await.unwrap();
+        }
+        let endpoints = client.current_endpoints();
+        let normal_profile = Profile::new("test", ["r0"]).unwrap();
+        let high_profile = normal_profile.clone().with_priority(Priority::High);
+
+        for profile in [&normal_profile, &high_profile] {
+            let priority = profile.priority();
+            // Primary selection stays soft-weighted (can still select a saturated peer), while
+            // every failover retry strictly prefers the idle peer over the other saturated peer.
+            let sat_primary_key = (0..1024)
+                .map(|i| format!("sat-{priority:?}-{i}"))
+                .find(|key| {
+                    client
+                        .router
+                        .select(&endpoints, profile.kind(), key, None, priority)
+                        .as_ref()
+                        == Some(&sat_a.endpoint)
+                })
+                .expect("found key hashing to saturated primary");
+            assert_eq!(
+                client.router.select(
+                    &endpoints,
+                    profile.kind(),
+                    &sat_primary_key,
+                    Some(&sat_a.endpoint),
+                    priority,
+                ),
+                Some(idle_c.endpoint.clone())
+            );
+            for i in 0..32 {
+                let key = format!("batch-{priority:?}-{i}");
+                let got = client
+                    .fetch(
+                        profile,
+                        &key,
+                        0..payload.len() as u64,
+                        FetchHints::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(got, payload);
+            }
+        }
+        assert_eq!(idle_hits.load(Ordering::Relaxed), 64);
+    }
+
     fn chunked_resp(
         status: StatusCode,
         content_range: Option<&str>,
