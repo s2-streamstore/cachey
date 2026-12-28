@@ -69,13 +69,6 @@ impl Drop for ReadyConn {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlotHealth {
-    Healthy,
-    FetchTimedOut,
-    ProbeFailed,
-}
-
 enum SlotState {
     Idle,
     Connecting {
@@ -85,7 +78,8 @@ enum SlotState {
     Ready {
         generation: u64,
         opened_at: Instant,
-        health: SlotHealth,
+        last_progress_at: Instant,
+        suspect: bool,
         conn: ReadyConn,
     },
 }
@@ -231,7 +225,8 @@ impl EndpointState {
             slot.state = SlotState::Ready {
                 generation,
                 opened_at: now,
-                health: SlotHealth::Healthy,
+                last_progress_at: now,
+                suspect: false,
                 conn: ReadyConn::new(sender, metrics),
             };
             self.spill_cooldown_until = None;
@@ -323,12 +318,14 @@ impl EndpointState {
     fn mark_healthy(&mut self, idx: usize, generation: u64) {
         if let SlotState::Ready {
             generation: g,
-            health,
+            last_progress_at,
+            suspect,
             ..
         } = &mut self.slots[idx].state
             && *g == generation
         {
-            *health = SlotHealth::Healthy;
+            *last_progress_at = Instant::now();
+            *suspect = false;
         }
     }
 
@@ -336,15 +333,16 @@ impl EndpointState {
         let should_retire = match &mut self.slots[idx].state {
             SlotState::Ready {
                 generation: g,
-                health,
+                suspect,
                 ..
-            } if *g == generation => match *health {
-                SlotHealth::ProbeFailed => true,
-                SlotHealth::Healthy | SlotHealth::FetchTimedOut => {
-                    *health = SlotHealth::FetchTimedOut;
+            } if *g == generation => {
+                if *suspect {
+                    true
+                } else {
+                    *suspect = true;
                     false
                 }
-            },
+            }
             _ => false,
         };
         if should_retire
@@ -357,17 +355,25 @@ impl EndpointState {
         }
     }
 
-    fn on_probe_transport_failure(&mut self) -> SmallVec<[ReadyConn; 4]> {
+    fn on_probe_transport_failure(
+        &mut self,
+        probe_started_at: Instant,
+    ) -> SmallVec<[ReadyConn; 4]> {
         let mut retired = SmallVec::new();
         for slot in &mut self.slots {
             let should_retire = match &mut slot.state {
-                SlotState::Ready { health, .. } => match *health {
-                    SlotHealth::FetchTimedOut => true,
-                    SlotHealth::Healthy | SlotHealth::ProbeFailed => {
-                        *health = SlotHealth::ProbeFailed;
+                SlotState::Ready {
+                    last_progress_at,
+                    suspect,
+                    ..
+                } if *last_progress_at <= probe_started_at => {
+                    if *suspect {
+                        true
+                    } else {
+                        *suspect = true;
                         false
                     }
-                },
+                }
                 _ => false,
             };
             if should_retire
@@ -653,14 +659,15 @@ impl ClientPool {
         }
     }
 
-    fn overflow_rank(&self, slot: &SlotEntry, idx: usize) -> (bool, u128, usize) {
+    fn overflow_rank(&self, slot: &SlotEntry, idx: usize) -> (bool, bool, u128, usize) {
+        let suspect = matches!(slot.state, SlotState::Ready { suspect: true, .. });
         let at_stream_limit = slot.in_flight_streams >= HTTP2_INITIAL_MAX_SEND_STREAMS;
         let spill_streams = self.config.spill_streams as u128;
         let spill_bytes = self.config.spill_bytes as u128;
         let pressure = (slot.in_flight_streams as u128)
             .saturating_mul(spill_bytes)
             .saturating_add(slot.in_flight_bytes.saturating_mul(spill_streams));
-        (at_stream_limit, pressure, idx)
+        (suspect, at_stream_limit, pressure, idx)
     }
 
     fn select_slot(
@@ -670,6 +677,13 @@ impl ClientPool {
         cooldown_active: bool,
     ) -> (usize, Option<usize>) {
         let spill_bytes = self.config.spill_bytes as u128;
+        if let Some(idx) = slots.iter().position(|slot| {
+            matches!(slot.state, SlotState::Ready { suspect: false, .. })
+                && slot.in_flight_streams < self.config.spill_streams
+                && slot.in_flight_bytes < spill_bytes
+        }) {
+            return (idx, None);
+        }
         if let Some(idx) = slots.iter().position(|slot| {
             matches!(slot.state, SlotState::Ready { .. })
                 && slot.in_flight_streams < self.config.spill_streams
@@ -874,24 +888,29 @@ impl ClientPool {
             return Err(TransportError::RequestTimeout(timeout));
         };
         let outcome = handle_resp(resp, deadline).await;
-        if let Err(err) = &outcome
-            && let Some(transport_err) = err.transport_error()
-        {
-            match transport_err {
-                TransportError::RequestTimeout(_) => match mode {
-                    RequestMode::Probe => {
-                        lease.group.invalidate_slot(lease.idx, generation, None);
+        match &outcome {
+            Ok(_) => {
+                lease.group.mark_slot_healthy(lease.idx, generation);
+            }
+            Err(err) => {
+                if let Some(transport_err) = err.transport_error() {
+                    match transport_err {
+                        TransportError::RequestTimeout(_) => match mode {
+                            RequestMode::Probe => {
+                                lease.group.invalidate_slot(lease.idx, generation, None);
+                            }
+                            RequestMode::Fetch => {
+                                lease.group.on_slot_fetch_timeout(lease.idx, generation);
+                            }
+                        },
+                        TransportError::Hyper(hyper_err) if !is_per_stream_reset(hyper_err) => {
+                            lease
+                                .group
+                                .invalidate_slot(lease.idx, generation, Some(hyper_err));
+                        }
+                        _ => {}
                     }
-                    RequestMode::Fetch => {
-                        lease.group.on_slot_fetch_timeout(lease.idx, generation);
-                    }
-                },
-                TransportError::Hyper(hyper_err) if !is_per_stream_reset(hyper_err) => {
-                    lease
-                        .group
-                        .invalidate_slot(lease.idx, generation, Some(hyper_err));
                 }
-                _ => {}
             }
         }
         Ok(outcome)
@@ -924,11 +943,18 @@ impl ClientPool {
         }
     }
 
-    pub(crate) fn on_probe_transport_failure(&self, endpoint: &Endpoint) {
+    pub(crate) fn on_probe_transport_failure(
+        &self,
+        endpoint: &Endpoint,
+        probe_started_at: Instant,
+    ) {
         let Some(group) = self.endpoints.get(endpoint) else {
             return;
         };
-        let retired = group.state.lock().on_probe_transport_failure();
+        let retired = group
+            .state
+            .lock()
+            .on_probe_transport_failure(probe_started_at);
         drop(retired);
     }
 

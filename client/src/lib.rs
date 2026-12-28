@@ -448,6 +448,34 @@ fn random_initial_delay(cadence: Duration) -> Duration {
     rng.random_range(Duration::ZERO..cadence)
 }
 
+async fn poll_endpoint_stats(
+    router: &EndpointRouter,
+    normal_clients: &ClientPool,
+    high_priority_clients: &ClientPool,
+    endpoints_rx: &watch::Receiver<Arc<Endpoints>>,
+    endpoint: &Endpoint,
+    stats_timeout: Duration,
+) -> Result<Stats, StatsError> {
+    let checked_at = Instant::now();
+    let result = fetch_stats_inner(high_priority_clients, endpoint, stats_timeout).await;
+    if let Err(err) = &result {
+        if err.should_retire_timed_out() {
+            high_priority_clients.on_probe_transport_failure(endpoint, checked_at);
+            normal_clients.on_probe_transport_failure(endpoint, checked_at);
+        }
+        tracing::warn!(%endpoint, %err, "failed to get Cachey /stats");
+    }
+    if endpoints_rx.borrow().contains(endpoint) {
+        router.record_poll(
+            endpoint.clone(),
+            checked_at,
+            Instant::now(),
+            result.as_ref().ok().copied(),
+        );
+    }
+    result
+}
+
 async fn poll_stats_round(
     router: &EndpointRouter,
     normal_clients: &Arc<ClientPool>,
@@ -472,21 +500,15 @@ async fn poll_stats_round(
         let endpoints_rx = endpoints_rx.clone();
         let endpoint = endpoint.clone();
         tasks.spawn(async move {
-            let checked_at = Instant::now();
-            let stats = match fetch_stats_inner(&high_clients, &endpoint, stats_timeout).await {
-                Ok(stats) => Some(stats),
-                Err(err) => {
-                    if err.should_retire_timed_out() {
-                        high_clients.on_probe_transport_failure(&endpoint);
-                        normal_clients.on_probe_transport_failure(&endpoint);
-                    }
-                    tracing::warn!(%endpoint, %err, "failed to get Cachey /stats");
-                    None
-                }
-            };
-            if endpoints_rx.borrow().contains(&endpoint) {
-                router.record_poll(endpoint, checked_at, Instant::now(), stats);
-            }
+            let _ = poll_endpoint_stats(
+                &router,
+                &normal_clients,
+                &high_clients,
+                &endpoints_rx,
+                &endpoint,
+                stats_timeout,
+            )
+            .await;
         });
     }
     while tasks.join_next().await.is_some() {}
@@ -751,24 +773,15 @@ impl CacheyClient {
         endpoint: &Endpoint,
         timeout: Duration,
     ) -> Result<Stats, StatsError> {
-        let checked_at = Instant::now();
-        let result = self.fetch_stats(endpoint, timeout).await;
-        if let Err(err) = &result
-            && err.should_retire_timed_out()
-        {
-            self.high_priority_clients
-                .on_probe_transport_failure(endpoint);
-            self.normal_clients.on_probe_transport_failure(endpoint);
-        }
-        if self.current_endpoints().contains(endpoint) {
-            self.router.record_poll(
-                endpoint.clone(),
-                checked_at,
-                Instant::now(),
-                result.as_ref().ok().copied(),
-            );
-        }
-        result
+        poll_endpoint_stats(
+            &self.router,
+            &self.normal_clients,
+            &self.high_priority_clients,
+            &self.endpoints,
+            endpoint,
+            timeout,
+        )
+        .await
     }
 
     async fn fetch_attempt<D: Digest>(
@@ -3049,5 +3062,130 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_fetch_timeouts_retire_stalled_normal_socket_while_stats_stays_healthy() {
+        let ep: Endpoint = "cachey-stalled-normal:4242".parse().unwrap();
+        let blackholed_all_gen = Arc::new(AtomicUsize::new(0));
+        let blackholed_stats_gen = Arc::new(AtomicUsize::new(0));
+        let dial_gen = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_millis(100),
+                    stats: Duration::from_millis(50),
+                },
+                ..ClientConfig::default()
+            },
+            [ep.clone()],
+            {
+                let blackholed_all_gen = Arc::clone(&blackholed_all_gen);
+                let blackholed_stats_gen = Arc::clone(&blackholed_stats_gen);
+                let dial_gen = Arc::clone(&dial_gen);
+                move |_endpoint: Endpoint| {
+                    let conn_gen = dial_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stats_gen = Arc::clone(&blackholed_stats_gen);
+                    let all_gen = Arc::clone(&blackholed_all_gen);
+                    async move { Ok(spawn_blackhole_duplex_server(conn_gen, stats_gen, all_gen)) }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        let fetch = || client.fetch(&profile, "k", 0..6, FetchHints::default());
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+        let normal_gen = dial_gen.load(Ordering::SeqCst);
+        client
+            .poll_stats(&ep, Duration::from_millis(50))
+            .await
+            .unwrap();
+
+        // Blackhole ONLY the normal connection (gen 1) while /stats (gen 2) stays healthy.
+        blackholed_all_gen.store(normal_gen, Ordering::SeqCst);
+        assert!(matches!(
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
+
+        // /stats stays healthy, yet a 2nd consecutive fetch timeout with no progress retires gen 1.
+        client
+            .poll_stats(&ep, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(matches!(
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 0);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_failure_does_not_taint_connection_with_newer_progress() {
+        let ep: Endpoint = "cachey-progress:4242".parse().unwrap();
+        let blackholed_stats_gen = Arc::new(AtomicUsize::new(0));
+        let blackholed_all_gen = Arc::new(AtomicUsize::new(0));
+        let dial_gen = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_millis(100),
+                    stats: Duration::from_millis(80),
+                },
+                ..ClientConfig::default()
+            },
+            [ep.clone()],
+            {
+                let blackholed_stats_gen = Arc::clone(&blackholed_stats_gen);
+                let blackholed_all_gen = Arc::clone(&blackholed_all_gen);
+                let dial_gen = Arc::clone(&dial_gen);
+                move |_endpoint: Endpoint| {
+                    let conn_gen = dial_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stats_gen = Arc::clone(&blackholed_stats_gen);
+                    let all_gen = Arc::clone(&blackholed_all_gen);
+                    async move { Ok(spawn_blackhole_duplex_server(conn_gen, stats_gen, all_gen)) }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        let fetch = || client.fetch(&profile, "k", 0..6, FetchHints::default());
+        client
+            .poll_stats(&ep, Duration::from_millis(80))
+            .await
+            .unwrap();
+        blackholed_stats_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+
+        // Start a slow failing /stats probe, and while it is waiting open & use a fresh normal
+        // connection so its `last_progress_at > probe_started_at`.
+        let (probe_res, fetch_res) =
+            tokio::join!(client.poll_stats(&ep, Duration::from_millis(80)), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                fetch().await
+            });
+        assert!(matches!(
+            probe_res,
+            Err(StatsError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(fetch_res.unwrap().as_ref(), b"fresh!");
+
+        // Because the normal connection made progress after the probe started, a single fetch
+        // timeout afterward must NOT retire it (it was not tainted by the older probe failure).
+        blackholed_all_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        assert!(matches!(
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
     }
 }
