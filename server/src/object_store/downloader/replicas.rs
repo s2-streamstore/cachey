@@ -353,6 +353,7 @@ impl ReplicaRequest<'_> {
                 self.hedged.store(true, Ordering::Relaxed);
             }
             let _in_flight = InFlightCopy(&self.copies_in_flight);
+            let ingress = self.scheduler.ingress_tracker();
             let fetch = self.scheduler.fetch_piece(
                 self.read,
                 ReadAttempt {
@@ -365,6 +366,7 @@ impl ReplicaRequest<'_> {
                     deadline,
                     is_hedge,
                     timeline,
+                    ingress: &ingress,
                 },
             );
             #[cfg(test)]
