@@ -274,41 +274,58 @@ impl EndpointRouter {
         best.map(|(_, _, _, endpoint)| endpoint.clone())
     }
 
+    fn usable_baseline(
+        &self,
+        previous_state: Option<&EndpointState>,
+        recorded_at: Instant,
+        preserve_across_failure: bool,
+    ) -> Option<LoadSample> {
+        let state = previous_state?;
+        let sample = state.last_sample?;
+        if recorded_at.saturating_duration_since(state.recorded_at) > self.bounds.stats_freshness {
+            return None;
+        }
+        let max_sample_age = if preserve_across_failure || state.failed {
+            self.bounds.stats_freshness.saturating_mul(2)
+        } else {
+            self.bounds.stats_freshness
+        };
+        (recorded_at.saturating_duration_since(sample.recorded_at) <= max_sample_age)
+            .then_some(sample)
+    }
+
     fn damp_sample(
         &self,
-        prev_sample: Option<LoadSample>,
+        previous_state: Option<&EndpointState>,
         checked_at: Instant,
         recorded_at: Instant,
         stats: &Stats,
     ) -> LoadSample {
-        let (prev_weights, dt) = match prev_sample {
-            Some(sample)
-                if recorded_at.saturating_duration_since(sample.recorded_at)
-                    <= self.bounds.stats_freshness =>
-            {
-                (
-                    sample.weights,
-                    checked_at.saturating_duration_since(sample.checked_at),
-                )
-            }
-            _ => ([1.0; Priority::COUNT], self.bounds.stats_poll_interval),
+        let (previous_weights, dt) = match self.usable_baseline(previous_state, recorded_at, false)
+        {
+            Some(sample) => (
+                sample.weights,
+                checked_at.saturating_duration_since(sample.checked_at),
+            ),
+            None => ([1.0; Priority::COUNT], self.bounds.stats_poll_interval),
         };
         let alpha = LoadBounds::damping_alpha(dt);
         let min_log_weight = MIN_WEIGHT.ln();
         let mut weights = [1.0; Priority::COUNT];
         for priority in Priority::ALL {
             let idx = priority.index();
-            let prev_lw = prev_weights[idx].ln();
+            let previous_log_weight = previous_weights[idx].ln();
             let target = self.bounds.target_log_weight(stats, priority);
-            let mut lw = prev_lw + alpha * (target - prev_lw);
-            if target == 0.0 && lw > -RECOVERY_SNAP_LOG_EPSILON {
-                lw = 0.0;
+            let mut damped_log_weight =
+                previous_log_weight + alpha * (target - previous_log_weight);
+            if target == 0.0 && damped_log_weight > -RECOVERY_SNAP_LOG_EPSILON {
+                damped_log_weight = 0.0;
             }
-            lw = lw.clamp(min_log_weight, 0.0);
-            weights[idx] = if lw == 0.0 {
+            damped_log_weight = damped_log_weight.clamp(min_log_weight, 0.0);
+            weights[idx] = if damped_log_weight == 0.0 {
                 1.0
             } else {
-                lw.exp().clamp(MIN_WEIGHT, 1.0)
+                damped_log_weight.exp().clamp(MIN_WEIGHT, 1.0)
             };
         }
         LoadSample {
@@ -325,13 +342,17 @@ impl EndpointRouter {
         recorded_at: Instant,
         stats: Option<Stats>,
     ) {
-        let build_state = |prev_sample: Option<LoadSample>| {
-            let (failed, last_sample) = match stats {
-                Some(stats) => (
+        let build_state = |previous_state: Option<&EndpointState>| {
+            let (failed, last_sample) = if let Some(stats) = stats {
+                (
                     false,
-                    Some(self.damp_sample(prev_sample, checked_at, recorded_at, &stats)),
-                ),
-                None => (true, prev_sample),
+                    Some(self.damp_sample(previous_state, checked_at, recorded_at, &stats)),
+                )
+            } else {
+                (
+                    true,
+                    self.usable_baseline(previous_state, recorded_at, true),
+                )
             };
             EndpointState {
                 checked_at,
@@ -343,8 +364,8 @@ impl EndpointRouter {
         match self.states.entry(endpoint) {
             dashmap::Entry::Occupied(mut entry) => {
                 if entry.get().checked_at <= checked_at {
-                    let prev_sample = entry.get().last_sample;
-                    entry.insert(build_state(prev_sample));
+                    let next = build_state(Some(entry.get()));
+                    entry.insert(next);
                 }
             }
             dashmap::Entry::Vacant(entry) => {
@@ -627,7 +648,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn router_enforces_monotonicity_failure_history_alpha_cap_and_expiry() {
+    async fn router_preserves_load_history_across_transient_and_missed_round_failures() {
         let ep: Endpoint = "10.0.0.1:443".parse().unwrap();
         let bounds = LoadBounds {
             network_bps: Some(100.0),
@@ -652,14 +673,12 @@ mod tests {
             let now = Instant::now();
             router.record_poll(ep.clone(), now, now, Some(saturated));
         }
-        let prev_normal = match router.routing(&ep, Priority::Normal) {
-            EndpointRouting::Reachable(w) => w,
-            EndpointRouting::Failed => panic!("expected reachable"),
+        let reachable_weight = |priority| match router.routing(&ep, priority) {
+            EndpointRouting::Reachable(weight) => weight,
+            EndpointRouting::Failed => panic!("expected reachable for {priority:?}"),
         };
-        let prev_high = match router.routing(&ep, Priority::High) {
-            EndpointRouting::Reachable(w) => w,
-            EndpointRouting::Failed => panic!("expected reachable"),
-        };
+        let prev_normal = reachable_weight(Priority::Normal);
+        let prev_high = reachable_weight(Priority::High);
         assert!(prev_normal < 0.25 && prev_high < 0.25);
 
         // Transient failure must reject older outstanding polls and preserve load history so an
@@ -686,13 +705,79 @@ mod tests {
         let recovered_at = Instant::now();
         router.record_poll(ep.clone(), recovered_at, recovered_at, Some(saturated));
         for (priority, prev) in [(Priority::Normal, prev_normal), (Priority::High, prev_high)] {
-            let EndpointRouting::Reachable(w) = router.routing(&ep, priority) else {
-                panic!("expected reachable after recovery");
-            };
+            let weight = reachable_weight(priority);
             assert!(
-                w <= prev + 1e-9,
-                "{priority:?}: weight jumped from {prev} to {w} after transient failure"
+                weight <= prev + 1e-9,
+                "{priority:?}: weight jumped from {prev} to {weight} after transient failure"
             );
+        }
+
+        // A missed large-pool round (t=0 good -> t=20 failed -> t=32 overloaded recovery) spans
+        // more than one stats_freshness window since the last success, yet the endpoint stayed
+        // continuously monitored; retain the baseline so recovery does not jump back toward 1.0.
+        let before_missed_round = reachable_weight(Priority::Normal);
+        advance(Duration::from_secs(20)).await;
+        let failed_at = Instant::now();
+        router.record_poll(ep.clone(), failed_at, failed_at, None);
+        assert_eq!(
+            router.routing(&ep, Priority::Normal),
+            EndpointRouting::Failed
+        );
+        advance(Duration::from_secs(12)).await;
+        let recovered_after_missed = Instant::now();
+        router.record_poll(
+            ep.clone(),
+            recovered_after_missed,
+            recovered_after_missed,
+            Some(saturated),
+        );
+        let after_missed_round = reachable_weight(Priority::Normal);
+        assert!(
+            after_missed_round <= before_missed_round + 1e-9,
+            "weight jumped from {before_missed_round} to {after_missed_round} after missed round"
+        );
+
+        // An extended failure streak past 2 * stats_freshness still expires genuinely old history.
+        for _ in 0..2 {
+            advance(Duration::from_secs(15)).await;
+            let now = Instant::now();
+            router.record_poll(ep.clone(), now, now, None);
+        }
+        advance(Duration::from_secs(15)).await;
+        let long_recovery = Instant::now();
+        router.record_poll(
+            ep.clone(),
+            long_recovery,
+            long_recovery,
+            Some(Stats::default()),
+        );
+        assert_eq!(
+            router.routing(&ep, Priority::Normal),
+            EndpointRouting::Reachable(1.0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn router_caps_delayed_poll_alpha_and_expires_stale_state() {
+        let ep: Endpoint = "10.0.0.1:443".parse().unwrap();
+        let bounds = LoadBounds {
+            network_bps: Some(100.0),
+            stats_freshness: Duration::from_secs(20),
+            stats_poll_interval: Duration::from_secs(5),
+            ..LoadBounds::default()
+        };
+        let router = EndpointRouter::new(bounds);
+        let saturated = Stats {
+            egress_throughput_10s_bps: 500.0,
+            ..Stats::default()
+        };
+
+        for step in 0..4 {
+            if step > 0 {
+                advance(bounds.stats_poll_interval).await;
+            }
+            let now = Instant::now();
+            router.record_poll(ep.clone(), now, now, Some(saturated));
         }
 
         // A delayed poll just before stats_freshness expiry must still obey MAX_DAMPING_ALPHA.
@@ -872,7 +957,7 @@ mod tests {
             ..LoadBounds::default()
         };
         let router = EndpointRouter::new(bounds);
-        let fx = two_node_fixture("skew", demand_a, demand_b);
+        let fixture = two_node_fixture("skew", demand_a, demand_b);
 
         let mut ring_a = [demand_a; 10];
         let mut ring_b = [demand_b; 10];
@@ -882,7 +967,7 @@ mod tests {
         for sec in 0..150usize {
             if sec.is_multiple_of(poll_secs as usize) {
                 let now = Instant::now();
-                for (ep, ring) in [(&fx.ep_a, &ring_a), (&fx.ep_b, &ring_b)] {
+                for (ep, ring) in [(&fixture.ep_a, &ring_a), (&fixture.ep_b, &ring_b)] {
                     router.record_poll(
                         ep.clone(),
                         now,
@@ -897,11 +982,11 @@ mod tests {
 
             let mut load_a = 0.0;
             let mut load_b = 0.0;
-            for (key, &demand) in fx.keys.iter().zip(&fx.demands) {
+            for (key, &demand) in fixture.keys.iter().zip(&fixture.demands) {
                 if router
-                    .select(&fx.endpoints, "chunks", key, None, Priority::Normal)
+                    .select(&fixture.endpoints, "chunks", key, None, Priority::Normal)
                     .as_ref()
-                    == Some(&fx.ep_a)
+                    == Some(&fixture.ep_a)
                 {
                     load_a += demand;
                 } else {
@@ -946,17 +1031,17 @@ mod tests {
     ) {
         let bounds = LoadBounds::default();
         let router = EndpointRouter::new(bounds);
-        let fx = two_node_fixture("mem", demand_a, demand_b);
+        let fixture = two_node_fixture("mem", demand_a, demand_b);
 
         let mut load_a = demand_a;
         let mut load_b = demand_b;
-        let mut prev_owner = fx.pure_a;
+        let mut prev_owner = fixture.pure_a;
         let mut history_a = Vec::with_capacity(40);
         let mut steady_max_flips = 0usize;
 
         for poll in 0..40usize {
             let now = Instant::now();
-            for (ep, offered) in [(&fx.ep_a, load_a), (&fx.ep_b, load_b)] {
+            for (ep, offered) in [(&fixture.ep_a, load_a), (&fixture.ep_b, load_b)] {
                 let util = offered.min(1.0);
                 let mem = match priority {
                     Priority::Normal => ResponseMemoryUtilization {
@@ -982,11 +1067,16 @@ mod tests {
             let mut next_a = 0.0;
             let mut next_b = 0.0;
             let mut flips = 0usize;
-            for ((key, &demand), owner_a) in fx.keys.iter().zip(&fx.demands).zip(&mut prev_owner) {
+            for ((key, &demand), owner_a) in fixture
+                .keys
+                .iter()
+                .zip(&fixture.demands)
+                .zip(&mut prev_owner)
+            {
                 let routed_a = router
-                    .select(&fx.endpoints, "chunks", key, None, priority)
+                    .select(&fixture.endpoints, "chunks", key, None, priority)
                     .as_ref()
-                    == Some(&fx.ep_a);
+                    == Some(&fixture.ep_a);
                 if routed_a != *owner_a {
                     flips += 1;
                     *owner_a = routed_a;
