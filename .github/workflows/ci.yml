@@ -90,6 +90,7 @@ jobs:
         run: |
           cargo nextest run --locked --workspace --all-features
           cargo nextest run --locked -p cachey --no-default-features
+          cargo nextest run --locked -p cachey-dst
           cargo test --locked --workspace --doc
           cargo test --locked -p cachey --no-default-features --doc
 
@@ -139,6 +140,7 @@ jobs:
           cargo check --locked -p cachey-client --features metrics
           cargo clippy --locked -p cachey-client --no-default-features --all-targets -- -D warnings --allow deprecated
           cargo clippy --locked -p cachey --no-default-features --all-targets -- -D warnings --allow deprecated
+          cargo clippy --locked -p cachey-dst --all-targets -- -D warnings --allow deprecated
           cargo check --locked -p cachey --no-default-features --features s3
           cargo check --locked -p cachey --no-default-features --features server
           cargo check --locked -p cachey --no-default-features --features prometheus

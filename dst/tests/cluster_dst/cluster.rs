@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     convert::Infallible,
     future::Future,
     io,
@@ -53,6 +53,145 @@ pub const MULTI_PAGE_RESET_OBJECT: &str = "multi-page-reset";
 pub const MULTI_PAGE_TAIL_BYTES: u64 = 8 * 1024;
 pub const MULTI_PAGE_SIZE: u64 = PAGE_SIZE + MULTI_PAGE_TAIL_BYTES;
 pub const OBJECT_COUNT: usize = 60;
+
+#[derive(Debug, Clone)]
+pub struct PodLimits {
+    pub download: DownloadLimits,
+    pub response: ResponseLimits,
+}
+
+impl Default for PodLimits {
+    fn default() -> Self {
+        Self {
+            download: DownloadLimits {
+                replica_timeout: Duration::from_millis(600),
+                download_timeout: Duration::from_millis(1800),
+                hedge_budget_percent: 25,
+                max_inflight_requests: 64,
+                max_inflight_bytes: 4 * PAGE_SIZE,
+                high_priority_reserve_percent: 50,
+            },
+            response: ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE + 2 * HOLD_CAP_BYTES,
+                admission_timeout: Duration::from_millis(500),
+                high_priority_reserve_percent: 50,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChaosSimParams {
+    pub min_latency_ms: u64,
+    pub max_latency_ms: u64,
+    pub pod_limits: PodLimits,
+    pub client_config: ClientConfig,
+    pub poll_interval: Duration,
+}
+
+impl ChaosSimParams {
+    pub fn from_seed(seed: u64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0xc0ff_ee12_3456_789a);
+        let min_latency_ms = rng.random_range(2..=8);
+        let max_latency_ms = min_latency_ms + rng.random_range(6..=22);
+
+        let poll_secs = rng.random_range(2..=5u64);
+        let poll_interval = Duration::from_secs(poll_secs);
+        let stats_timeout = Duration::from_millis(rng.random_range(180..=350));
+        let stats_freshness = Duration::from_secs(poll_secs * rng.random_range(3..=4));
+        let network_bps = if rng.random_bool(0.5) {
+            Some(f64::from(rng.random_range(200..=360u32)) * 1024.0)
+        } else {
+            None
+        };
+        let normal_mem = f64::from(rng.random_range(70..=86u32)) / 100.0;
+        let high_mem = f64::from(rng.random_range(90..=98u32)) / 100.0;
+
+        let max_conns = rng.random_range(2..=4usize);
+        let spill_streams = rng.random_range(2..=6usize);
+        let idle_conn_timeout = Duration::from_secs(rng.random_range(6..=25));
+        let connect_timeout = Duration::from_millis(rng.random_range(180..=400));
+        let fetch_timeout = Duration::from_millis(rng.random_range(900..=1800));
+
+        let hedge_budget_percent = rng.random_range(0..=30u8);
+        let response_extra = u64::from(rng.random_range(1..=3u32)) * HOLD_CAP_BYTES;
+
+        let pod_limits = PodLimits {
+            download: DownloadLimits {
+                replica_timeout: Duration::from_millis(rng.random_range(450..=750)),
+                download_timeout: Duration::from_millis(rng.random_range(1400..=2200)),
+                hedge_budget_percent,
+                max_inflight_requests: 64,
+                max_inflight_bytes: 4 * PAGE_SIZE,
+                high_priority_reserve_percent: 50,
+            },
+            response: ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE + response_extra,
+                admission_timeout: Duration::from_millis(rng.random_range(350..=650)),
+                high_priority_reserve_percent: 50,
+            },
+        };
+
+        let client_config = ClientConfig {
+            tls: TlsMode::Plaintext,
+            timeouts: Timeouts {
+                connect: connect_timeout,
+                fetch: fetch_timeout,
+                stats: stats_timeout,
+            },
+            normal_pool: PoolConfig {
+                max_conns,
+                spill_streams,
+                ..PoolConfig::normal()
+            },
+            high_priority_pool: PoolConfig {
+                max_conns,
+                spill_streams,
+                ..PoolConfig::high_priority()
+            },
+            idle_conn_timeout,
+            load_bounds: LoadBounds {
+                network_bps,
+                normal_response_memory_utilization: normal_mem,
+                high_response_memory_utilization: high_mem,
+                stats_freshness,
+                stats_poll_interval: poll_interval,
+            },
+        };
+
+        Self {
+            min_latency_ms,
+            max_latency_ms,
+            pod_limits,
+            client_config,
+            poll_interval,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "lat={}..{}ms poll={}s net_bps={:?} mem=({:.2},{:.2}) pool=({},{}) idle={}s fetch={}ms hedge={}%",
+            self.min_latency_ms,
+            self.max_latency_ms,
+            self.poll_interval.as_secs(),
+            self.client_config
+                .load_bounds
+                .network_bps
+                .map(|bps| bps as u64),
+            self.client_config
+                .load_bounds
+                .normal_response_memory_utilization,
+            self.client_config
+                .load_bounds
+                .high_response_memory_utilization,
+            self.client_config.normal_pool.max_conns,
+            self.client_config.normal_pool.spill_streams,
+            self.client_config.idle_conn_timeout.as_secs(),
+            self.client_config.timeouts.fetch.as_millis(),
+            self.pod_limits.download.hedge_budget_percent,
+        )
+    }
+}
 
 #[derive(Default)]
 pub struct Xxh3Digest(Xxh3);
@@ -116,10 +255,19 @@ pub struct ClusterState {
     pub multi_page_p0: Bytes,
     pub multi_page_p1: Bytes,
     pub pod_boots: [AtomicU64; 3],
-    pub pod_active_conns: [AtomicUsize; 3],
+    pub pod_next_conn_id: [AtomicU64; 3],
+    pub pod_accepts: [AtomicU64; 3],
+    pub pod_active_conn_ids: [Mutex<BTreeSet<u64>>; 3],
+    pub pod_graceful_drains: [AtomicU64; 3],
+    pub pod_path_conns: [Mutex<BTreeMap<String, Vec<u64>>>; 3],
     pub pod_fetch_hits: [[AtomicU64; 2]; 3],
     pub pod_stats_hits: [AtomicU64; 3],
     pub replica_reads: [[AtomicU64; 3]; 3],
+    pub replica_hedge_reads: [[AtomicU64; 3]; 3],
+    pub replica_hedge_completions: [[AtomicU64; 3]; 3],
+    pub replica_overlapped_hedges: [AtomicU64; 3],
+    pub replica_completions: [[AtomicU64; 3]; 3],
+    pub inflight_object_reads: [Mutex<BTreeMap<String, usize>>; 3],
     pub object_reads: Mutex<BTreeMap<String, u64>>,
     pub object_delays_ms: Mutex<BTreeMap<String, u64>>,
     pub fail_multi_page1_pod: Mutex<Option<usize>>,
@@ -130,8 +278,11 @@ pub struct ClusterState {
     pub bounces: BounceQueue,
     pub chaos_start: Notify,
     pub chaos_started: AtomicBool,
+    pub nemesis_done: AtomicBool,
     pub chaos_done: Notify,
     pub chaos_finished: AtomicBool,
+    pub client0_converged_notify: Notify,
+    pub client0_converged: AtomicBool,
     pub client_chaos: Mutex<[ChaosClientSummary; 2]>,
     pub transcript: Mutex<Vec<String>>,
 }
@@ -190,10 +341,25 @@ impl ClusterState {
             multi_page_p0,
             multi_page_p1,
             pod_boots: std::array::from_fn(|_| AtomicU64::new(0)),
-            pod_active_conns: std::array::from_fn(|_| AtomicUsize::new(0)),
+            pod_next_conn_id: std::array::from_fn(|_| AtomicU64::new(1)),
+            pod_accepts: std::array::from_fn(|_| AtomicU64::new(0)),
+            pod_active_conn_ids: std::array::from_fn(|_| Mutex::new(BTreeSet::new())),
+            pod_graceful_drains: std::array::from_fn(|_| AtomicU64::new(0)),
+            pod_path_conns: std::array::from_fn(|_| Mutex::new(BTreeMap::new())),
             pod_fetch_hits: std::array::from_fn(|_| [AtomicU64::new(0), AtomicU64::new(0)]),
             pod_stats_hits: std::array::from_fn(|_| AtomicU64::new(0)),
             replica_reads: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            replica_hedge_reads: std::array::from_fn(|_| {
+                std::array::from_fn(|_| AtomicU64::new(0))
+            }),
+            replica_hedge_completions: std::array::from_fn(|_| {
+                std::array::from_fn(|_| AtomicU64::new(0))
+            }),
+            replica_overlapped_hedges: std::array::from_fn(|_| AtomicU64::new(0)),
+            replica_completions: std::array::from_fn(|_| {
+                std::array::from_fn(|_| AtomicU64::new(0))
+            }),
+            inflight_object_reads: std::array::from_fn(|_| Mutex::new(BTreeMap::new())),
             object_reads: Mutex::new(BTreeMap::new()),
             object_delays_ms: Mutex::new(BTreeMap::new()),
             fail_multi_page1_pod: Mutex::new(None),
@@ -204,8 +370,11 @@ impl ClusterState {
             bounces: BounceQueue::default(),
             chaos_start: Notify::new(),
             chaos_started: AtomicBool::new(false),
+            nemesis_done: AtomicBool::new(false),
             chaos_done: Notify::new(),
             chaos_finished: AtomicBool::new(false),
+            client0_converged_notify: Notify::new(),
+            client0_converged: AtomicBool::new(false),
             client_chaos: Mutex::new([
                 ChaosClientSummary::default(),
                 ChaosClientSummary::default(),
@@ -228,17 +397,43 @@ impl ClusterState {
         self.pod_boots[pod_idx].load(Ordering::Acquire)
     }
 
-    pub fn active_conns(&self, pod_idx: usize) -> usize {
-        self.pod_active_conns[pod_idx].load(Ordering::Relaxed)
+    pub fn accept_count(&self, pod_idx: usize) -> u64 {
+        self.pod_accepts[pod_idx].load(Ordering::Relaxed)
     }
 
-    pub fn record_http_request(&self, pod_idx: usize, path: &str) {
+    pub fn active_conn_ids(&self, pod_idx: usize) -> BTreeSet<u64> {
+        self.pod_active_conn_ids[pod_idx].lock().clone()
+    }
+
+    pub fn graceful_drains(&self, pod_idx: usize) -> u64 {
+        self.pod_graceful_drains[pod_idx].load(Ordering::Relaxed)
+    }
+
+    pub fn conn_ids_for_path(&self, pod_idx: usize, path: &str) -> Vec<u64> {
+        self.pod_path_conns[pod_idx]
+            .lock()
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn record_http_request(&self, pod_idx: usize, conn_id: u64, path: &str) {
         if path == STATS_PATH {
             self.pod_stats_hits[pod_idx].fetch_add(1, Ordering::Relaxed);
         } else if path.starts_with("/fetch/bulk/") {
             self.pod_fetch_hits[pod_idx][0].fetch_add(1, Ordering::Relaxed);
+            self.pod_path_conns[pod_idx]
+                .lock()
+                .entry(path.to_owned())
+                .or_default()
+                .push(conn_id);
         } else if path.starts_with("/fetch/fast/") {
             self.pod_fetch_hits[pod_idx][1].fetch_add(1, Ordering::Relaxed);
+            self.pod_path_conns[pod_idx]
+                .lock()
+                .entry(path.to_owned())
+                .or_default()
+                .push(conn_id);
         }
     }
 
@@ -265,6 +460,26 @@ impl ClusterState {
 
     pub fn pod_replica_reads_by_replica(&self, pod_idx: usize) -> [u64; 3] {
         std::array::from_fn(|r| self.replica_reads[pod_idx][r].load(Ordering::Relaxed))
+    }
+
+    pub fn pod_hedge_reads_total(&self, pod_idx: usize) -> u64 {
+        (0..3)
+            .map(|r| self.replica_hedge_reads[pod_idx][r].load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub fn pod_hedge_completions_total(&self, pod_idx: usize) -> u64 {
+        (0..3)
+            .map(|r| self.replica_hedge_completions[pod_idx][r].load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub fn pod_overlapped_hedges(&self, pod_idx: usize) -> u64 {
+        self.replica_overlapped_hedges[pod_idx].load(Ordering::Relaxed)
+    }
+
+    pub fn pod_replica_completions_for(&self, pod_idx: usize, replica_idx: usize) -> u64 {
+        self.replica_completions[pod_idx][replica_idx].load(Ordering::Relaxed)
     }
 
     pub fn object_read_count(&self, key: &str) -> u64 {
@@ -391,16 +606,21 @@ impl Backend for SimBackend {
         let replica_idx = *request.replica;
         let object = request.object.as_ref().to_owned();
         let range = request.range.clone();
+        let is_hedge = request.is_hedge;
         let backend = self.clone();
 
         async move {
             let state = &backend.state;
+            let _inflight_guard =
+                InflightReadGuard::enter(state, pod_idx, object.clone(), is_hedge);
             state.replica_reads[pod_idx][replica_idx].fetch_add(1, Ordering::Relaxed);
-            if !request.is_hedge {
+            if is_hedge {
+                state.replica_hedge_reads[pod_idx][replica_idx].fetch_add(1, Ordering::Relaxed);
+            } else {
                 *state.object_reads.lock().entry(object.clone()).or_insert(0) += 1;
             }
 
-            if object.starts_with("dl-hold-") {
+            if object == "dl-hold-0" || object == "dl-hold-1" {
                 let gate = state.download_gate.lock().clone();
                 if let Some(notify) = gate {
                     state.download_gate_entered.fetch_add(1, Ordering::Release);
@@ -451,10 +671,7 @@ impl Backend for SimBackend {
                 } => {
                     if partial_bytes > 0 {
                         request.received_headers(partial_bytes as u64);
-                        let half = partial_bytes / 2;
-                        request.received_bytes(half);
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        request.received_bytes(partial_bytes - half);
+                        request.received_bytes(partial_bytes);
                     }
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     return Err(DownloadError::Overloaded(
@@ -483,7 +700,46 @@ impl Backend for SimBackend {
                 request.received_bytes(first_chunk);
                 request.received_bytes(len - first_chunk);
             }
+            state.replica_completions[pod_idx][replica_idx].fetch_add(1, Ordering::Relaxed);
+            if is_hedge {
+                state.replica_hedge_completions[pod_idx][replica_idx]
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             Ok(ObjectPiece::new(1_700_000_000, slice, object_size))
+        }
+    }
+}
+
+struct InflightReadGuard {
+    state: Arc<ClusterState>,
+    pod_idx: usize,
+    object: String,
+}
+
+impl InflightReadGuard {
+    fn enter(state: &Arc<ClusterState>, pod_idx: usize, object: String, is_hedge: bool) -> Self {
+        let mut inflight = state.inflight_object_reads[pod_idx].lock();
+        let entry = inflight.entry(object.clone()).or_insert(0);
+        if is_hedge && *entry >= 1 {
+            state.replica_overlapped_hedges[pod_idx].fetch_add(1, Ordering::Relaxed);
+        }
+        *entry += 1;
+        Self {
+            state: Arc::clone(state),
+            pod_idx,
+            object,
+        }
+    }
+}
+
+impl Drop for InflightReadGuard {
+    fn drop(&mut self) {
+        let mut inflight = self.state.inflight_object_reads[self.pod_idx].lock();
+        if let Some(count) = inflight.get_mut(&self.object) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inflight.remove(&self.object);
+            }
         }
     }
 }
@@ -492,24 +748,33 @@ struct ConnGuard {
     pod_conns: Arc<AtomicUsize>,
     state: Arc<ClusterState>,
     pod_idx: usize,
+    conn_id: u64,
 }
 
 impl ConnGuard {
-    fn new(pod_conns: Arc<AtomicUsize>, state: Arc<ClusterState>, pod_idx: usize) -> Self {
-        let count = pod_conns.fetch_add(1, Ordering::Relaxed) + 1;
-        state.pod_active_conns[pod_idx].store(count, Ordering::Relaxed);
+    fn new(
+        pod_conns: Arc<AtomicUsize>,
+        state: Arc<ClusterState>,
+        pod_idx: usize,
+        conn_id: u64,
+    ) -> Self {
+        pod_conns.fetch_add(1, Ordering::Relaxed);
+        state.pod_active_conn_ids[pod_idx].lock().insert(conn_id);
         Self {
             pod_conns,
             state,
             pod_idx,
+            conn_id,
         }
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        let prev = self.pod_conns.fetch_sub(1, Ordering::Relaxed);
-        self.state.pod_active_conns[self.pod_idx].store(prev.saturating_sub(1), Ordering::Relaxed);
+        self.pod_conns.fetch_sub(1, Ordering::Relaxed);
+        self.state.pod_active_conn_ids[self.pod_idx]
+            .lock()
+            .remove(&self.conn_id);
     }
 }
 
@@ -528,9 +793,13 @@ where
     router.call(req).await
 }
 
-pub async fn run_cachey_pod(pod_idx: usize, state: Arc<ClusterState>) -> turmoil::Result {
+pub async fn run_cachey_pod(
+    pod_idx: usize,
+    state: Arc<ClusterState>,
+    limits: PodLimits,
+) -> turmoil::Result {
     let active_conns = Arc::new(AtomicUsize::new(0));
-    state.pod_active_conns[pod_idx].store(0, Ordering::Relaxed);
+    state.pod_active_conn_ids[pod_idx].lock().clear();
     let backend = SimBackend {
         pod_idx,
         state: Arc::clone(&state),
@@ -542,19 +811,8 @@ pub async fn run_cachey_pod(pod_idx: usize, state: Arc<ClusterState>) -> turmoil
             disk_cache: None,
             ttl: None,
         },
-        download_limits: DownloadLimits {
-            replica_timeout: Duration::from_millis(600),
-            download_timeout: Duration::from_millis(1800),
-            hedge_budget_percent: 25,
-            max_inflight_requests: 64,
-            max_inflight_bytes: 4 * PAGE_SIZE,
-            high_priority_reserve_percent: 50,
-        },
-        response_limits: ResponseLimits {
-            max_inflight_bytes: 2 * PAGE_SIZE + 2 * HOLD_CAP_BYTES,
-            admission_timeout: Duration::from_millis(500),
-            high_priority_reserve_percent: 50,
-        },
+        download_limits: limits.download,
+        response_limits: limits.response,
         backends: vec![
             RegisteredBackend::new("bulk", backend.clone()).with_priority(Priority::Normal),
             RegisteredBackend::new("fast", backend).with_priority(Priority::High),
@@ -572,17 +830,19 @@ pub async fn run_cachey_pod(pod_idx: usize, state: Arc<ClusterState>) -> turmoil
 
     loop {
         let (stream, _peer) = listener.accept().await?;
+        let conn_id = state.pod_next_conn_id[pod_idx].fetch_add(1, Ordering::Relaxed);
+        state.pod_accepts[pod_idx].fetch_add(1, Ordering::Relaxed);
         let router = router.clone();
         let state = Arc::clone(&state);
         let active_conns = Arc::clone(&active_conns);
         tokio::spawn(async move {
-            let _guard = ConnGuard::new(active_conns, Arc::clone(&state), pod_idx);
+            let _guard = ConnGuard::new(active_conns, Arc::clone(&state), pod_idx, conn_id);
             let svc_state = Arc::clone(&state);
             let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                 let mut router = router.clone();
                 let state = Arc::clone(&svc_state);
                 async move {
-                    state.record_http_request(pod_idx, req.uri().path());
+                    state.record_http_request(pod_idx, conn_id, req.uri().path());
                     call_router(&mut router, req.map(axum::body::Body::new)).await
                 }
             });
@@ -599,6 +859,7 @@ pub async fn run_cachey_pod(pod_idx: usize, state: Arc<ClusterState>) -> turmoil
                 () = drain => {
                     conn.as_mut().graceful_shutdown();
                     let _ = conn.await;
+                    state.pod_graceful_drains[pod_idx].fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
@@ -769,6 +1030,46 @@ pub async fn fetch_raw_stats(pod_idx: usize) -> Stats {
     serde_json::from_slice(&body).expect("valid Stats JSON")
 }
 
+pub async fn try_hold_normal_response(
+    pod_idx: usize,
+    object: &str,
+    size: u64,
+) -> Option<(
+    http::Response<hyper::body::Incoming>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let addr = format!("{}:{POD_PORT}", POD_NAMES[pod_idx]);
+    let stream = turmoil::net::TcpStream::connect(addr).await.ok()?;
+    let mut builder = client_h2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .initial_stream_window_size(4096)
+        .initial_connection_window_size(4096);
+    let (mut sender, conn) = builder.handshake(TokioIo::new(stream)).await.ok()?;
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .version(Version::HTTP_2)
+        .uri(format!(
+            "http://{}:{POD_PORT}/fetch/bulk/{object}",
+            POD_NAMES[pod_idx]
+        ))
+        .header(RANGE, format!("bytes=0-{}", size - 1))
+        .header(&C0_BACKEND, "bulk")
+        .header(&C0_REPLICA, "r0")
+        .header(&C0_OBJECT_SIZE, HeaderValue::from(size))
+        .body(Empty::<Bytes>::new())
+        .expect("hold request");
+    let resp = sender.send_request(req).await.ok()?;
+    if resp.status() != StatusCode::PARTIAL_CONTENT {
+        driver.abort();
+        return None;
+    }
+    Some((resp, driver))
+}
+
 pub async fn hold_normal_response(
     pod_idx: usize,
     object: &str,
@@ -825,9 +1126,66 @@ pub fn parse_c0_status_cached_at(headers: &http::HeaderMap) -> u32 {
         .expect("numeric cached_at")
 }
 
+#[derive(Debug, Clone)]
 pub struct PodKeySets {
     pub bulk: [Vec<usize>; 3],
     pub fast: [Vec<usize>; 3],
+    pub bulk_owner: Vec<usize>,
+    pub fast_owner: Vec<usize>,
+}
+
+pub async fn discover_primary_key_sets(
+    state: &ClusterState,
+    client: &CacheyClient,
+    bulk: &Profile,
+    fast: &Profile,
+) -> PodKeySets {
+    let mut bulk_sets: [Vec<usize>; 3] = Default::default();
+    let mut fast_sets: [Vec<usize>; 3] = Default::default();
+    let mut bulk_owner = Vec::with_capacity(state.catalog.len());
+    let mut fast_owner = Vec::with_capacity(state.catalog.len());
+
+    for (idx, entry) in state.catalog.iter().enumerate() {
+        let len = entry.data.len() as u64;
+        let digest = xxh3_64(&entry.data);
+        let hints = FetchHints {
+            object_size: Some(len),
+            checksum: Some(entry.crc),
+            exact: idx % 3 == 0,
+        };
+
+        let before_bulk = state.fetch_hits(Priority::Normal);
+        let got = client
+            .fetch_verified::<_, Xxh3Digest>(bulk, &entry.key, 0..len, &digest, hints)
+            .await
+            .expect("warmup bulk fetch");
+        assert_eq!(got, entry.data);
+        let pod_b = diff_single_pod(before_bulk, state.fetch_hits(Priority::Normal));
+        bulk_sets[pod_b].push(idx);
+        bulk_owner.push(pod_b);
+
+        let before_fast = state.fetch_hits(Priority::High);
+        let got_fast = client
+            .fetch_verified::<_, Xxh3Digest>(fast, &entry.key, 0..len, &digest, hints)
+            .await
+            .expect("warmup fast fetch");
+        assert_eq!(got_fast, entry.data);
+        let pod_f = diff_single_pod(before_fast, state.fetch_hits(Priority::High));
+        fast_sets[pod_f].push(idx);
+        fast_owner.push(pod_f);
+    }
+
+    for pod in 0..3 {
+        assert!(bulk_sets[pod].len() >= 10, "pod {pod} bulk keys too few");
+        assert!(fast_sets[pod].len() >= 10, "pod {pod} fast keys too few");
+    }
+
+    PodKeySets {
+        bulk: bulk_sets,
+        fast: fast_sets,
+        bulk_owner,
+        fast_owner,
+    }
 }
 
 pub fn diff_single_pod(before: [u64; 3], after: [u64; 3]) -> usize {

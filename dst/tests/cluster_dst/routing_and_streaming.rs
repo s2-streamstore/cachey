@@ -17,8 +17,8 @@ use crate::cluster::{
     CLIENT_NAMES, ClusterState, HOLD_CAP_BYTES, HOLD_CAP_OBJECT, HOLD_PAGE_OBJECT,
     MULTI_PAGE_OBJECT, MULTI_PAGE_RESET_OBJECT, MULTI_PAGE_SIZE, POD_NAMES, POD_PORT, PodKeySets,
     ReplicaFault, Xxh3Digest, all_endpoints, build_client, count_hits_on_pod, diff_single_pod,
-    fetch_raw_stats, hold_normal_response, parse_c0_status_cached_at, raw_h2_request,
-    wait_for_stats_polls, wait_until_response_memory_clear,
+    discover_primary_key_sets, fetch_raw_stats, hold_normal_response, parse_c0_status_cached_at,
+    raw_h2_request, wait_for_stats_polls, wait_until_response_memory_clear,
 };
 
 pub async fn phase1_steady_state_and_streaming_ingress(
@@ -29,58 +29,23 @@ pub async fn phase1_steady_state_and_streaming_ingress(
 ) -> PodKeySets {
     verify_unix_epoch_memory_hit(state).await;
 
-    let mut bulk_sets: [Vec<usize>; 3] = Default::default();
-    let mut fast_sets: [Vec<usize>; 3] = Default::default();
-
-    for (idx, entry) in state.catalog.iter().enumerate() {
-        let len = entry.data.len() as u64;
-        let digest = xxh3_64(&entry.data);
-        let hints = FetchHints {
-            object_size: Some(len),
-            checksum: Some(entry.crc),
-            exact: idx % 3 == 0,
-        };
-
-        let before_bulk = state.fetch_hits(Priority::Normal);
-        let got = client
-            .fetch_verified::<_, Xxh3Digest>(bulk, &entry.key, 0..len, &digest, hints)
-            .await
-            .expect("phase1 bulk fetch");
-        assert_eq!(got, entry.data);
-        bulk_sets[diff_single_pod(before_bulk, state.fetch_hits(Priority::Normal))].push(idx);
-
-        let before_fast = state.fetch_hits(Priority::High);
-        let got_fast = client
-            .fetch_verified::<_, Xxh3Digest>(fast, &entry.key, 0..len, &digest, hints)
-            .await
-            .expect("phase1 fast fetch");
-        assert_eq!(got_fast, entry.data);
-        fast_sets[diff_single_pod(before_fast, state.fetch_hits(Priority::High))].push(idx);
-    }
-
-    for pod in 0..3 {
-        assert!(bulk_sets[pod].len() >= 10, "pod {pod} bulk keys too few");
-        assert!(fast_sets[pod].len() >= 10, "pod {pod} fast keys too few");
-    }
+    let keys = discover_primary_key_sets(state, client, bulk, fast).await;
 
     verify_ranges_and_conclusive_errors(state, client, bulk).await;
     verify_backend_replica_fallbacks_and_partial_ingress(state, client, bulk).await;
-    verify_multi_page_streaming_and_midstream_reset(state, client, bulk).await;
+    verify_multi_page_streaming_and_midstream_reset(state, client, bulk, &keys).await;
 
     state.log(format!(
         "phase1: ok t={}ms bulk_counts=[{},{},{}] fast_counts=[{},{},{}]",
         turmoil::elapsed().as_millis(),
-        bulk_sets[0].len(),
-        bulk_sets[1].len(),
-        bulk_sets[2].len(),
-        fast_sets[0].len(),
-        fast_sets[1].len(),
-        fast_sets[2].len(),
+        keys.bulk[0].len(),
+        keys.bulk[1].len(),
+        keys.bulk[2].len(),
+        keys.fast[0].len(),
+        keys.fast[1].len(),
+        keys.fast[2].len(),
     ));
-    PodKeySets {
-        bulk: bulk_sets,
-        fast: fast_sets,
-    }
+    keys
 }
 
 async fn verify_unix_epoch_memory_hit(state: &ClusterState) {
@@ -120,9 +85,9 @@ async fn verify_unix_epoch_memory_hit(state: &ClusterState) {
     let (hit_resp, hit_driver) = raw_h2_request(0, make_req(), None).await;
     assert_eq!(hit_resp.status(), StatusCode::PARTIAL_CONTENT);
     let cached_at = parse_c0_status_cached_at(hit_resp.headers());
-    assert!(
-        cached_at >= 1,
-        "expected clamped cached_at >= 1 at UNIX_EPOCH, got {cached_at}"
+    assert_eq!(
+        cached_at, 1,
+        "expected clamped cached_at == 1 at UNIX_EPOCH, got {cached_at}"
     );
     let hit_body = hit_resp
         .into_body()
@@ -215,8 +180,18 @@ async fn verify_backend_replica_fallbacks_and_partial_ingress(
     assert_eq!(got_overload, overload_expected);
     assert!(state.replica_reads_for(1) > r1_before);
 
+    // Drain the 10s sliding window so warm-up ingress cannot satisfy the stalled-ingress check.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    for (pod, pod_name) in POD_NAMES.iter().enumerate() {
+        let stats = fetch_raw_stats(pod).await;
+        assert_eq!(
+            stats.ingress_throughput_10s_bps, 0.0,
+            "expected cleared 10s ingress window on {pod_name}, got {stats:?}"
+        );
+    }
+
     let r2_before = state.replica_reads_for(2);
-    let partial_bytes = 256 * 1024;
+    let partial_bytes = 512 * 1024;
     state.set_replica_fault(0, ReplicaFault::Missing);
     state.set_replica_fault(
         1,
@@ -256,6 +231,7 @@ async fn verify_multi_page_streaming_and_midstream_reset(
     state: &ClusterState,
     client: &CacheyClient,
     bulk: &Profile,
+    keys: &PodKeySets,
 ) {
     let half = 4096usize;
     let straddle = (PAGE_SIZE - half as u64)..(PAGE_SIZE + half as u64);
@@ -306,6 +282,23 @@ async fn verify_multi_page_streaming_and_midstream_reset(
     assert_eq!(collected.to_bytes(), expected);
     raw_driver.abort();
 
+    verify_midstream_reset_keeps_connection(
+        state, client, bulk, keys, straddle, &expected, digest, hints,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_midstream_reset_keeps_connection(
+    state: &ClusterState,
+    client: &CacheyClient,
+    bulk: &Profile,
+    keys: &PodKeySets,
+    straddle: std::ops::Range<u64>,
+    expected: &bytes::Bytes,
+    digest: u64,
+    hints: FetchHints,
+) {
     // Mid-stream page-1 failure after 206 headers + page 0 -> H2 per-stream RST_STREAM ->
     // client fails over to peer pod while leaving the primary pod's H2 connection alive.
     *state.fail_multi_page1_pod.lock() = Some(usize::MAX);
@@ -314,7 +307,7 @@ async fn verify_multi_page_streaming_and_midstream_reset(
         .fetch_verified::<_, Xxh3Digest>(bulk, MULTI_PAGE_RESET_OBJECT, straddle, &digest, hints)
         .await
         .expect("mid-stream page-1 reset must fail over to peer pod");
-    assert_eq!(got_failover, expected);
+    assert_eq!(got_failover, *expected);
 
     let failed_pod = state
         .fail_multi_page1_pod
@@ -325,9 +318,47 @@ async fn verify_multi_page_streaming_and_midstream_reset(
     let hits_after = state.fetch_hits(Priority::Normal);
     let touched_pods: usize = (0..3).filter(|&i| hits_after[i] > hits_before[i]).count();
     assert_eq!(touched_pods, 2, "expected primary attempt + peer failover");
+
+    let reset_path = format!("/fetch/bulk/{MULTI_PAGE_RESET_OBJECT}");
+    let reset_conns = state.conn_ids_for_path(failed_pod, &reset_path);
+    assert_eq!(
+        reset_conns.len(),
+        1,
+        "expected exactly one primary attempt on {}",
+        POD_NAMES[failed_pod]
+    );
+    let reset_conn_id = reset_conns[0];
     assert!(
-        state.active_conns(failed_pod) >= 1,
-        "per-stream mid-body RST_STREAM must keep primary H2 connection alive"
+        state.active_conn_ids(failed_pod).contains(&reset_conn_id),
+        "per-stream mid-body RST_STREAM must keep primary H2 connection {reset_conn_id} alive"
+    );
+
+    let accepts_before = state.accept_count(failed_pod);
+    let followup_entry = &state.catalog[keys.bulk[failed_pod][0]];
+    let followup_path = format!("/fetch/bulk/{}", followup_entry.key);
+    let prev_len = state.conn_ids_for_path(failed_pod, &followup_path).len();
+    let got_followup = client
+        .fetch_verified::<_, Xxh3Digest>(
+            bulk,
+            &followup_entry.key,
+            0..followup_entry.data.len() as u64,
+            &xxh3_64(&followup_entry.data),
+            FetchHints::default(),
+        )
+        .await
+        .expect("follow-up fetch on primary pod after mid-stream reset");
+    assert_eq!(got_followup, followup_entry.data);
+    assert_eq!(
+        state.accept_count(failed_pod),
+        accepts_before,
+        "mid-stream RST_STREAM must reuse existing H2 connection without redialing"
+    );
+    let after_conns = state.conn_ids_for_path(failed_pod, &followup_path);
+    assert_eq!(after_conns.len(), prev_len + 1);
+    assert_eq!(
+        after_conns.last().copied(),
+        Some(reset_conn_id),
+        "follow-up fetch must reuse exact H2 connection {reset_conn_id} (saw {after_conns:?})"
     );
 }
 

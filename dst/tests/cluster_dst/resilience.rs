@@ -1,10 +1,14 @@
 use std::{
+    collections::BTreeSet,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 use cachey::{
-    common::headers::{C0_BACKEND, C0_REPLICA},
+    common::{
+        PAGE_SIZE,
+        headers::{C0_BACKEND, C0_REPLICA},
+    },
     service::Checksum,
 };
 use cachey_client::{
@@ -22,15 +26,15 @@ use tokio::{
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cluster::{
-    CLIENT_NAMES, CatalogEntry, ChaosClientSummary, ClusterState, POD_NAMES, POD_PORT, PodKeySets,
-    REPLICAS, ReplicaFault, Xxh3Digest, all_endpoints, build_client, build_client_with_config,
-    default_sim_load_bounds, deterministic_bytes, diff_single_pod, pod_endpoint, raw_h2_request,
-    spill_pool_config, wait_for_boot, wait_for_stats_polls,
+    CLIENT_NAMES, CatalogEntry, ChaosClientSummary, ClusterState, HOLD_PAGE_OBJECT, POD_NAMES,
+    POD_PORT, PodKeySets, REPLICAS, ReplicaFault, Xxh3Digest, all_endpoints, build_client,
+    build_client_with_config, default_sim_load_bounds, deterministic_bytes, diff_single_pod,
+    pod_endpoint, raw_h2_request, spill_pool_config, try_hold_normal_response, wait_for_boot,
+    wait_for_stats_polls, wait_until_response_memory_clear,
 };
 
-pub const CHAOS_ROUNDS: usize = 12;
+pub const DEFAULT_CHAOS_ROUNDS: usize = 16;
 pub const CHAOS_WORKERS: usize = 4;
-pub const CHAOS_OPS_PER_WORKER: usize = 16;
 
 pub async fn phase3_coalescing_hedging_and_pool(
     state: &ClusterState,
@@ -39,12 +43,13 @@ pub async fn phase3_coalescing_hedging_and_pool(
     fast: &Profile,
 ) {
     verify_singleflight_coalescing_and_cancellation(state, client).await;
-    let (skew_peer_reads, rec_r0_reads) = verify_latency_skew_hedging(state, bulk).await;
-    verify_download_admission_priority_reserve(state, fast).await;
-    let (spill_peak, post_evict) = verify_pool_pack_spill_and_idle_eviction(state, bulk).await;
+    let (skew_peer_reads, hedge_wins, rec_r0_completions) =
+        verify_latency_skew_hedging(state, bulk).await;
+    verify_download_admission_priority_reserve(state, bulk, fast).await;
+    let (spill_conns, post_evict) = verify_pool_pack_spill_and_idle_eviction(state, bulk).await;
 
     state.log(format!(
-        "phase3_core: ok t={}ms skew_peers={skew_peer_reads} rec_r0={rec_r0_reads} spill_peak={spill_peak} post_evict={post_evict}",
+        "phase3_core: ok t={}ms skew_peers={skew_peer_reads} hedge_wins={hedge_wins} rec_r0={rec_r0_completions} spill_conns={spill_conns} post_evict={post_evict}",
         turmoil::elapsed().as_millis(),
     ));
 }
@@ -203,7 +208,7 @@ async fn verify_coalesced_conflict_no_poison(
     assert_eq!(got_valid, conflict_data);
 }
 
-async fn verify_latency_skew_hedging(state: &ClusterState, bulk: &Profile) -> (u64, u64) {
+async fn verify_latency_skew_hedging(state: &ClusterState, bulk: &Profile) -> (u64, u64, u64) {
     let (_tx, pod0_rx) = watch::channel(Arc::new(Endpoints::new([pod_endpoint(0)])));
     let pod0_client = build_client(pod0_rx, default_sim_load_bounds());
 
@@ -213,6 +218,9 @@ async fn verify_latency_skew_hedging(state: &ClusterState, bulk: &Profile) -> (u
     state.set_replica_fault(2, ReplicaFault::Healthy { latency_ms: 4 });
 
     let before = state.pod_replica_reads_by_replica(0);
+    let hedges_before = state.pod_hedge_reads_total(0);
+    let overlapped_before = state.pod_overlapped_hedges(0);
+    let hedge_wins_before = state.pod_hedge_completions_total(0);
     for idx in 0..18 {
         let key = format!("skew-{idx:02}");
         let expected = deterministic_bytes(xxh3_64(key.as_bytes()), 8 * 1024, 0x55aa);
@@ -230,6 +238,9 @@ async fn verify_latency_skew_hedging(state: &ClusterState, bulk: &Profile) -> (u
     }
     let after_skew = state.pod_replica_reads_by_replica(0);
     let peer_reads = (after_skew[1] - before[1]) + (after_skew[2] - before[2]);
+    let hedge_reads = state.pod_hedge_reads_total(0) - hedges_before;
+    let overlapped_hedges = state.pod_overlapped_hedges(0) - overlapped_before;
+    let hedge_wins = state.pod_hedge_completions_total(0) - hedge_wins_before;
     assert!(
         peer_reads >= 8,
         "latency skew on r0 must shift/hedge reads to fast peers r1/r2 (deltas={:?})",
@@ -239,10 +250,66 @@ async fn verify_latency_skew_hedging(state: &ClusterState, bulk: &Profile) -> (u
             after_skew[2] - before[2],
         ]
     );
+    assert!(
+        hedge_reads > 0 && overlapped_hedges > 0 && hedge_wins > 0,
+        "latency skew must fire overlapping hedges that win (hedges={hedge_reads}, overlapped={overlapped_hedges}, wins={hedge_wins})"
+    );
 
-    // Restore r0 to fast latency and verify recovery probing returns traffic to r0.
+    let rec_r0 = verify_replica_failure_recovery(state, &pod0_client, bulk).await;
+    drop(pod0_client);
+    (peer_reads, hedge_wins, rec_r0)
+}
+
+async fn verify_replica_failure_recovery(
+    state: &ClusterState,
+    pod0_client: &CacheyClient,
+    bulk: &Profile,
+) -> u64 {
+    // Force explicit failures on r0 so it enters the 24..36s failure recovery backoff.
+    let only_r0 = Profile::new("bulk", ["r0"])
+        .expect("r0-only profile")
+        .with_backend("bulk")
+        .expect("bulk backend")
+        .with_priority(Priority::Normal);
+    state.set_replica_fault(0, ReplicaFault::Overloaded);
+    state.set_replica_fault(1, ReplicaFault::Healthy { latency_ms: 4 });
+    state.set_replica_fault(2, ReplicaFault::Healthy { latency_ms: 4 });
+    for idx in 0..2 {
+        let key = format!("skew-fail-{idx:02}");
+        let res = pod0_client
+            .fetch(&only_r0, &key, 0..1024, FetchHints::default())
+            .await;
+        assert!(res.is_err(), "overloaded r0-only fetch must fail");
+    }
+
+    // Restore r0, verify it is still held back before the 24..36s recovery delay elapses.
     state.reset_replica_faults();
-    for idx in 0..24 {
+    let r0_before_backoff = state.pod_replica_completions_for(0, 0);
+    for idx in 0..4 {
+        let key = format!("skew-backoff-{idx:02}");
+        let expected = deterministic_bytes(xxh3_64(key.as_bytes()), 8 * 1024, 0x55aa);
+        let got = pod0_client
+            .fetch_verified::<_, Xxh3Digest>(
+                bulk,
+                &key,
+                0..expected.len() as u64,
+                &xxh3_64(&expected),
+                FetchHints::default(),
+            )
+            .await
+            .expect("backoff fetch served by peers");
+        assert_eq!(got, expected);
+    }
+    assert_eq!(
+        state.pod_replica_completions_for(0, 0),
+        r0_before_backoff,
+        "failed r0 must remain in backoff before the 24..36s recovery delay elapses"
+    );
+
+    // Advance past the 24..36s recovery delay and verify r0 actually completes reads again.
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let r0_completed_before = state.pod_replica_completions_for(0, 0);
+    for idx in 0..12 {
         let key = format!("skew-rec-{idx:02}");
         let expected = deterministic_bytes(xxh3_64(key.as_bytes()), 8 * 1024, 0x55aa);
         let got = pod0_client
@@ -254,20 +321,22 @@ async fn verify_latency_skew_hedging(state: &ClusterState, bulk: &Profile) -> (u
                 FetchHints::default(),
             )
             .await
-            .expect("post-skew recovery fetch");
+            .expect("post-recovery fetch");
         assert_eq!(got, expected);
     }
-    let after_rec = state.pod_replica_reads_by_replica(0);
-    let rec_r0 = after_rec[0] - after_skew[0];
+    let rec_r0 = state.pod_replica_completions_for(0, 0) - r0_completed_before;
     assert!(
         rec_r0 > 0,
-        "restored fast r0 must be probed and resume serving reads"
+        "restored r0 must probe and complete reads after the 24..36s recovery delay"
     );
-    drop(pod0_client);
-    (peer_reads, rec_r0)
+    rec_r0
 }
 
-async fn verify_download_admission_priority_reserve(state: &ClusterState, fast: &Profile) {
+async fn verify_download_admission_priority_reserve(
+    state: &ClusterState,
+    bulk: &Profile,
+    fast: &Profile,
+) {
     let gate = Arc::new(Notify::new());
     state.download_gate_entered.store(0, Ordering::Release);
     *state.download_gate.lock() = Some(Arc::clone(&gate));
@@ -339,12 +408,39 @@ async fn verify_download_admission_priority_reserve(state: &ClusterState, fast: 
         blocked.is_err(),
         "3rd unsized normal download must be blocked while normal download budget is saturated"
     );
+    assert_eq!(
+        state.download_gate_entered.load(Ordering::Acquire),
+        2,
+        "only the first two downloads may enter the backend gate"
+    );
+    assert_eq!(
+        state.object_read_count("dl-hold-2"),
+        0,
+        "3rd unsized normal download must be blocked by download admission before reaching backend"
+    );
 
     *state.download_gate.lock() = None;
     gate.notify_waiters();
     while let Some(res) = parked.join_next().await {
         res.expect("parked download task");
     }
+
+    let expected_third = deterministic_bytes(xxh3_64(b"dl-hold-2"), 8 * 1024, 0x55aa);
+    let got_third = pod0_client
+        .fetch_verified::<_, Xxh3Digest>(
+            bulk,
+            "dl-hold-2",
+            0..expected_third.len() as u64,
+            &xxh3_64(&expected_third),
+            FetchHints::default(),
+        )
+        .await
+        .expect("3rd normal download must succeed once parked downloads release");
+    assert_eq!(got_third, expected_third);
+    assert!(
+        state.object_read_count("dl-hold-2") >= 1,
+        "3rd normal download must execute against backend after admission clears"
+    );
     drop(pod0_client);
 }
 
@@ -377,6 +473,7 @@ async fn verify_pool_pack_spill_and_idle_eviction(
 
     tokio::time::sleep(Duration::from_millis(2200)).await;
     let warm_entry = &state.catalog[0];
+    let warm_path = format!("/fetch/bulk/{}", warm_entry.key);
     let warm_got = spill_client
         .fetch_verified::<_, Xxh3Digest>(
             bulk,
@@ -388,56 +485,83 @@ async fn verify_pool_pack_spill_and_idle_eviction(
         .await
         .expect("warm slot 0");
     assert_eq!(warm_got, warm_entry.data);
-    let conns_warmed = state.active_conns(0);
+    let warm_conn_id = *state
+        .conn_ids_for_path(0, &warm_path)
+        .last()
+        .expect("warm slot connection ID recorded");
 
     for idx in 0..5 {
-        state.set_object_delay_ms(format!("spill-{idx}"), 260);
+        state.set_object_delay_ms(format!("spill-{idx}"), 400);
     }
 
+    // Wave 1 saturates warm slot 0 (>= spill_streams=2) and triggers speculative dial of slot 1.
     let mut burst = JoinSet::new();
-    for idx in 0..5 {
-        let spill_client = Arc::clone(&spill_client);
-        let bulk = bulk.clone();
-        burst.spawn(async move {
-            let key = format!("spill-{idx}");
-            let expected = deterministic_bytes(xxh3_64(key.as_bytes()), 8 * 1024, 0x55aa);
-            let got = spill_client
-                .fetch_verified::<_, Xxh3Digest>(
-                    &bulk,
-                    &key,
-                    0..expected.len() as u64,
-                    &xxh3_64(&expected),
-                    FetchHints::default(),
-                )
-                .await
-                .expect("spill burst fetch");
-            assert_eq!(got, expected);
-        });
+    for idx in 0..3 {
+        spawn_spill_fetch(&mut burst, &spill_client, bulk, idx);
     }
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let peak_conns = state.active_conns(0);
-    assert!(
-        peak_conns > conns_warmed,
-        "burst past spill_streams=2 must spill onto an additional connection (warmed={conns_warmed}, peak={peak_conns})"
-    );
+    // Once slot 1 finishes handshaking while wave 1 is still in flight on slot 0, wave 2 must
+    // route its traffic onto the newly spilled connection.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    for idx in 3..5 {
+        spawn_spill_fetch(&mut burst, &spill_client, bulk, idx);
+    }
 
     while let Some(res) = burst.join_next().await {
         res.expect("spill burst task");
     }
     state.clear_object_delays();
 
-    // Wait past idle_conn_timeout (4s) + monitor sweep (2s); idle normal connections evict.
-    tokio::time::sleep(Duration::from_secs(7)).await;
-    let post_evict = state.active_conns(0);
+    let mut burst_conn_ids = BTreeSet::new();
+    for idx in 0..5 {
+        for id in state.conn_ids_for_path(0, &format!("/fetch/bulk/spill-{idx}")) {
+            burst_conn_ids.insert(id);
+        }
+    }
     assert!(
-        post_evict < conns_warmed,
-        "evict_idle must reap all idle normal connections (warmed={conns_warmed}, peak={peak_conns}, post_evict={post_evict})"
+        burst_conn_ids.len() >= 2 && burst_conn_ids.iter().any(|&id| id != warm_conn_id),
+        "burst past spill_streams=2 must carry traffic on at least one spilled connection (warm={warm_conn_id}, burst={burst_conn_ids:?})"
     );
 
+    // Wait past idle_conn_timeout (4s) + monitor sweep (2s); all idle normal connections evict.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let active_after = state.active_conn_ids(0);
+    assert!(
+        !active_after.contains(&warm_conn_id)
+            && burst_conn_ids.iter().all(|id| !active_after.contains(id)),
+        "evict_idle must reap all normal connections used in warm+burst (warm={warm_conn_id}, burst={burst_conn_ids:?}, still_active={active_after:?})"
+    );
+
+    let spill_conns = burst_conn_ids.len();
+    let post_evict = active_after.len();
     drop(spill_client);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    (peak_conns, post_evict)
+    (spill_conns, post_evict)
+}
+
+fn spawn_spill_fetch(
+    burst: &mut JoinSet<()>,
+    spill_client: &Arc<CacheyClient>,
+    bulk: &Profile,
+    idx: usize,
+) {
+    let spill_client = Arc::clone(spill_client);
+    let bulk = bulk.clone();
+    burst.spawn(async move {
+        let key = format!("spill-{idx}");
+        let expected = deterministic_bytes(xxh3_64(key.as_bytes()), 8 * 1024, 0x55aa);
+        let got = spill_client
+            .fetch_verified::<_, Xxh3Digest>(
+                &bulk,
+                &key,
+                0..expected.len() as u64,
+                &xxh3_64(&expected),
+                FetchHints::default(),
+            )
+            .await
+            .expect("spill burst fetch");
+        assert_eq!(got, expected);
+    });
 }
 
 pub async fn phase4_partitions_holds_drain_and_bounce(
@@ -685,6 +809,8 @@ async fn verify_graceful_goaway_drain(
     bulk: &Profile,
     bulk_on_0: &[usize],
 ) {
+    let drains_before = state.graceful_drains(0);
+    let accepts_before = state.accept_count(0);
     let mut tasks = JoinSet::new();
     for (offset, &idx) in bulk_on_0.iter().take(8).enumerate() {
         let client = Arc::clone(client);
@@ -711,6 +837,15 @@ async fn verify_graceful_goaway_drain(
         res.expect("goaway fetch task");
     }
 
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while state.graceful_drains(0) == drains_before && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        state.graceful_drains(0) > drains_before,
+        "graceful GOAWAY drain must actually drain at least one active H2 connection on cachey-0"
+    );
+
     // Graceful GOAWAY(NO_ERROR) must not demote cachey-0.
     let entry0 = &state.catalog[bulk_on_0[0]];
     let before = state.fetch_hits(Priority::Normal);
@@ -729,6 +864,10 @@ async fn verify_graceful_goaway_drain(
         diff_single_pod(before, state.fetch_hits(Priority::Normal)),
         0,
         "graceful GOAWAY drain must not demote cachey-0"
+    );
+    assert!(
+        state.accept_count(0) > accepts_before,
+        "post-GOAWAY fetch must dial a replacement connection after drain"
     );
 }
 
@@ -843,84 +982,118 @@ pub struct ChaosFaultCounts {
     pub bounces: u32,
     pub endpoint_churns: u32,
     pub replica_faults: u32,
+    pub memory_holds: u32,
 }
 
 pub async fn run_nemesis(
     seed: u64,
+    rounds: usize,
+    poll_interval: Duration,
     state: Arc<ClusterState>,
     endpoints_txs: [watch::Sender<Arc<Endpoints>>; 2],
 ) -> ChaosFaultCounts {
     let mut rng = StdRng::seed_from_u64(seed ^ 0xdead_beef_baad_f00d);
     let mut counts = ChaosFaultCounts::default();
 
-    for _round in 0..CHAOS_ROUNDS {
-        let action = rng.random_range(0..7u8);
-        let client_idx = rng.random_range(0..CLIENT_NAMES.len());
-        let pod_idx = rng.random_range(0..POD_NAMES.len());
-
-        match action {
-            0 => {
-                counts.partitions += 1;
-                turmoil::partition(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
-                tokio::time::sleep(Duration::from_millis(rng.random_range(260..=420))).await;
-                turmoil::repair(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
-            }
-            1 => {
-                counts.oneway_partitions += 1;
-                turmoil::partition_oneway(POD_NAMES[pod_idx], CLIENT_NAMES[client_idx]);
-                tokio::time::sleep(Duration::from_millis(rng.random_range(260..=420))).await;
-                turmoil::repair_oneway(POD_NAMES[pod_idx], CLIENT_NAMES[client_idx]);
-            }
-            2 => {
-                counts.holds += 1;
-                turmoil::hold(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
-                tokio::time::sleep(Duration::from_millis(rng.random_range(260..=420))).await;
-                turmoil::release(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
-            }
-            3 => {
-                counts.drains += 1;
-                state.trigger_graceful_drain(pod_idx);
-                tokio::time::sleep(Duration::from_millis(rng.random_range(180..=320))).await;
-            }
-            4 => {
-                counts.bounces += 1;
-                let next_boot = state.boot_count(pod_idx) + 1;
-                state.bounces.request(pod_idx);
-                wait_for_boot(&state, pod_idx, next_boot).await;
-                tokio::time::sleep(Duration::from_millis(rng.random_range(220..=380))).await;
-            }
-            5 => {
-                counts.endpoint_churns += 1;
-                let kept: Vec<Endpoint> =
-                    (0..3).filter(|&i| i != pod_idx).map(pod_endpoint).collect();
-                let _ = endpoints_txs[client_idx].send(Arc::new(Endpoints::new(kept)));
-                tokio::time::sleep(Duration::from_millis(rng.random_range(260..=420))).await;
-                let _ = endpoints_txs[client_idx].send(all_endpoints());
-            }
-            _ => {
-                counts.replica_faults += 1;
-                let replica_idx = rng.random_range(0..REPLICAS.len());
-                let fault = match rng.random_range(0..3u8) {
-                    0 => ReplicaFault::Overloaded,
-                    1 => ReplicaFault::Missing,
-                    _ => ReplicaFault::Stall {
-                        delay_ms: 850,
-                        partial_bytes: 32 * 1024,
-                    },
-                };
-                state.set_replica_fault(replica_idx, fault);
-                tokio::time::sleep(Duration::from_millis(rng.random_range(260..=420))).await;
-                state.reset_replica_faults();
-            }
-        }
+    for _round in 0..rounds {
+        execute_nemesis_round(&mut rng, poll_interval, &state, &endpoints_txs, &mut counts).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
-    heal_all_faults(&state, &endpoints_txs).await;
+    heal_all_faults(&state, &endpoints_txs, poll_interval).await;
+    state.nemesis_done.store(true, Ordering::Release);
     counts
 }
 
-async fn heal_all_faults(state: &ClusterState, endpoints_txs: &[watch::Sender<Arc<Endpoints>>; 2]) {
+async fn execute_nemesis_round(
+    rng: &mut StdRng,
+    poll_interval: Duration,
+    state: &ClusterState,
+    endpoints_txs: &[watch::Sender<Arc<Endpoints>>; 2],
+    counts: &mut ChaosFaultCounts,
+) {
+    let action = rng.random_range(0..8u8);
+    let client_idx = rng.random_range(0..CLIENT_NAMES.len());
+    let pod_idx = rng.random_range(0..POD_NAMES.len());
+    let fault_duration = if rng.random_bool(0.35) {
+        poll_interval + Duration::from_millis(rng.random_range(150..=450))
+    } else {
+        Duration::from_millis(rng.random_range(250..=550))
+    };
+
+    match action {
+        0 => {
+            counts.partitions += 1;
+            turmoil::partition(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
+            tokio::time::sleep(fault_duration).await;
+            turmoil::repair(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
+        }
+        1 => {
+            counts.oneway_partitions += 1;
+            turmoil::partition_oneway(POD_NAMES[pod_idx], CLIENT_NAMES[client_idx]);
+            tokio::time::sleep(fault_duration).await;
+            turmoil::repair_oneway(POD_NAMES[pod_idx], CLIENT_NAMES[client_idx]);
+        }
+        2 => {
+            counts.holds += 1;
+            turmoil::hold(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
+            tokio::time::sleep(fault_duration).await;
+            turmoil::release(CLIENT_NAMES[client_idx], POD_NAMES[pod_idx]);
+        }
+        3 => {
+            counts.drains += 1;
+            state.trigger_graceful_drain(pod_idx);
+            tokio::time::sleep(Duration::from_millis(rng.random_range(180..=340))).await;
+        }
+        4 => {
+            counts.bounces += 1;
+            let next_boot = state.boot_count(pod_idx) + 1;
+            state.bounces.request(pod_idx);
+            wait_for_boot(state, pod_idx, next_boot).await;
+            tokio::time::sleep(Duration::from_millis(rng.random_range(220..=400))).await;
+        }
+        5 => {
+            counts.endpoint_churns += 1;
+            let kept: Vec<Endpoint> = (0..3).filter(|&i| i != pod_idx).map(pod_endpoint).collect();
+            let _ = endpoints_txs[client_idx].send(Arc::new(Endpoints::new(kept)));
+            tokio::time::sleep(fault_duration).await;
+            let _ = endpoints_txs[client_idx].send(all_endpoints());
+        }
+        6 => {
+            counts.replica_faults += 1;
+            let replica_idx = rng.random_range(0..REPLICAS.len());
+            let fault = match rng.random_range(0..4u8) {
+                0 => ReplicaFault::Overloaded,
+                1 => ReplicaFault::Missing,
+                2 => ReplicaFault::Healthy { latency_ms: 260 },
+                _ => ReplicaFault::Stall {
+                    delay_ms: 750,
+                    partial_bytes: 512 * 1024,
+                },
+            };
+            state.set_replica_fault(replica_idx, fault);
+            tokio::time::sleep(Duration::from_millis(rng.random_range(260..=480))).await;
+            state.reset_replica_faults();
+        }
+        _ => {
+            counts.memory_holds += 1;
+            if let Some((resp, driver)) =
+                try_hold_normal_response(pod_idx, HOLD_PAGE_OBJECT, PAGE_SIZE).await
+            {
+                tokio::time::sleep(poll_interval + Duration::from_millis(350)).await;
+                drop(resp);
+                driver.abort();
+                wait_until_response_memory_clear(pod_idx).await;
+            }
+        }
+    }
+}
+
+async fn heal_all_faults(
+    state: &ClusterState,
+    endpoints_txs: &[watch::Sender<Arc<Endpoints>>; 2],
+    poll_interval: Duration,
+) {
     for client_name in CLIENT_NAMES {
         for pod_name in POD_NAMES {
             turmoil::repair(client_name, pod_name);
@@ -931,7 +1104,7 @@ async fn heal_all_faults(state: &ClusterState, endpoints_txs: &[watch::Sender<Ar
     for tx in endpoints_txs {
         let _ = tx.send(all_endpoints());
     }
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(poll_interval.saturating_mul(2) + Duration::from_secs(1)).await;
 }
 
 pub async fn run_chaos_workload(
@@ -953,7 +1126,7 @@ pub async fn run_chaos_workload(
             let mut rng = StdRng::seed_from_u64(seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut summary = ChaosClientSummary::default();
 
-            for _ in 0..CHAOS_OPS_PER_WORKER {
+            while !state.nemesis_done.load(Ordering::Acquire) {
                 let entry = &state.catalog[rng.random_range(0..state.catalog.len())];
                 let profile = if rng.random_bool(0.5) { &bulk } else { &fast };
                 let len = entry.data.len() as u64;
@@ -971,7 +1144,7 @@ pub async fn run_chaos_workload(
                         summary.transient_err += 1;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(rng.random_range(10..=45))).await;
+                tokio::time::sleep(Duration::from_millis(rng.random_range(25..=70))).await;
             }
             summary
         });
@@ -1071,30 +1244,129 @@ async fn execute_chaos_op(
     }
 }
 
-pub async fn verify_full_convergence(
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_strict_convergence(
+    client_idx: usize,
     state: &ClusterState,
     client: &CacheyClient,
     bulk: &Profile,
     fast: &Profile,
+    keys: &PodKeySets,
+    max_conns: usize,
+    initial_drain_wait: Duration,
 ) {
-    for (idx, entry) in state.catalog.iter().enumerate() {
-        let len = entry.data.len() as u64;
-        let digest = xxh3_64(&entry.data);
-        let profile = if idx % 2 == 0 { bulk } else { fast };
-        let got = client
-            .fetch_verified::<_, Xxh3Digest>(
-                profile,
-                &entry.key,
-                0..len,
-                &digest,
-                FetchHints {
-                    object_size: Some(len),
-                    checksum: Some(entry.crc),
-                    exact: false,
-                },
-            )
+    // Allow the 10s sliding throughput window to clear before strict ownership checks.
+    if !initial_drain_wait.is_zero() {
+        tokio::time::sleep(initial_drain_wait).await;
+    }
+
+    let mut last_issue = String::new();
+    for attempt in 0..20 {
+        let max_allowed_slow = if attempt == 0 { 2 * max_conns } else { 0 };
+        match check_strict_catalog_ownership(state, client, bulk, fast, keys, max_allowed_slow)
             .await
-            .unwrap_or_else(|err| panic!("convergence fetch failed for {}: {err:?}", entry.key));
-        assert_eq!(got, entry.data);
+        {
+            Ok(()) => return,
+            Err((had_slow, issue)) => {
+                assert!(
+                    attempt == 0 || !had_slow,
+                    "post-heal stall persisted on {} (attempt {attempt}): {issue}",
+                    CLIENT_NAMES[client_idx],
+                );
+                last_issue = issue;
+                if attempt + 1 < 20 {
+                    let wait = if had_slow {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+    panic!(
+        "strict convergence failed on {}: {last_issue}",
+        CLIENT_NAMES[client_idx]
+    );
+}
+
+async fn check_strict_catalog_ownership(
+    state: &ClusterState,
+    client: &CacheyClient,
+    bulk: &Profile,
+    fast: &Profile,
+    keys: &PodKeySets,
+    max_allowed_slow_per_bucket: usize,
+) -> Result<(), (bool, String)> {
+    let mut slow_counts = [[0usize; 2]; 3];
+    let mut first_issue: Option<(bool, String)> = None;
+    for (idx, entry) in state.catalog.iter().enumerate() {
+        for (prio_idx, (profile, expected_pod)) in
+            [(bulk, keys.bulk_owner[idx]), (fast, keys.fast_owner[idx])]
+                .into_iter()
+                .enumerate()
+        {
+            let len = entry.data.len() as u64;
+            let digest = xxh3_64(&entry.data);
+            let before = state.fetch_hits(profile.priority());
+            let start = turmoil::elapsed();
+            let got = client
+                .fetch_verified::<_, Xxh3Digest>(
+                    profile,
+                    &entry.key,
+                    0..len,
+                    &digest,
+                    FetchHints {
+                        object_size: Some(len),
+                        checksum: Some(entry.crc),
+                        exact: false,
+                    },
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "convergence fetch failed for {} ({:?}): {err:?}",
+                        entry.key,
+                        profile.priority()
+                    )
+                });
+            assert_eq!(got, entry.data);
+            let elapsed = turmoil::elapsed().saturating_sub(start);
+            let after = state.fetch_hits(profile.priority());
+            let deltas: [u64; 3] = std::array::from_fn(|p| after[p].saturating_sub(before[p]));
+            let total_hits: u64 = deltas.iter().sum();
+
+            if elapsed >= Duration::from_millis(300) {
+                slow_counts[expected_pod][prio_idx] += 1;
+                let count = slow_counts[expected_pod][prio_idx];
+                let msg = format!(
+                    "{} ({:?}) took {}ms (deltas={deltas:?}, expected pod {expected_pod}, slow_count={count})",
+                    entry.key,
+                    profile.priority(),
+                    elapsed.as_millis(),
+                );
+                assert!(
+                    count <= max_allowed_slow_per_bucket,
+                    "wedged connection during convergence (limit {max_allowed_slow_per_bucket}): {msg}"
+                );
+                first_issue.get_or_insert((true, msg));
+            } else if total_hits != 1 || deltas[expected_pod] != 1 {
+                first_issue.get_or_insert_with(|| {
+                    (
+                        false,
+                        format!(
+                            "{} ({:?}) routed to deltas={deltas:?} instead of primary pod {expected_pod}",
+                            entry.key,
+                            profile.priority(),
+                        ),
+                    )
+                });
+            }
+        }
+    }
+    match first_issue {
+        Some(issue) => Err(issue),
+        None => Ok(()),
     }
 }
