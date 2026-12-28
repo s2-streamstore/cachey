@@ -35,7 +35,7 @@ async fn serve(s3_client: aws_sdk_s3::Client) -> eyre::Result<()> {
 
 Include `RegisteredBackend::new("s3", client)` if requests omitting `C0-Backend` should succeed; otherwise they return HTTP 400 even on cache hits.
 
-To build your own router, put **all** clients in `ServiceConfig::backends` and call `CacheyService::new(config, server_handle)`.
+To build your own router, put **all** clients in `ServiceConfig::backends` and call `CacheyService::new(config, server_handle)`, or use `CacheyService::from_config(config)` (with optional `.with_connection_counter(...)`) when serving `into_router()` on a custom listener. Embedders that do not need the standalone binary, AWS S3 backend, `axum-server` listener, or built-in Prometheus exporter can depend on `cachey` with `default-features = false` (enabling only `s3`, `server`, `prometheus`, `bin`, or `mimalloc` as needed).
 
 Register at least one client. Names must be unique and match `[a-z][a-z0-9_]{0,63}`. For example, `r2` and `archive_west` are valid.
 

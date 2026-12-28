@@ -658,7 +658,9 @@ impl CacheyService {
             metrics::observe_throughput(direction, &windowed_bps);
         }
 
-        metrics::set_connection_count(self.connection_count.as_ref().map_or(0, |count| count()));
+        if let Some(count) = &self.connection_count {
+            metrics::set_connection_count(count());
+        }
         metrics::observe_download_memory(&self.backends.download_resources.download_memory());
         metrics::observe_response_memory(&self.response_admission.memory_stats());
         self.cache.observe_metrics();
@@ -2077,7 +2079,8 @@ mod tests {
     async fn metrics_facade_exports_cachey_and_custom_metrics_together() -> eyre::Result<()> {
         crate::metrics::ensure_installed();
         let fetch = RegisteredBackend::new("fetch", TestBackend::default());
-        let service = service_with_backends(ByteSize::mib(16), vec![fetch])?;
+        let service =
+            service_with_backends(ByteSize::mib(16), vec![fetch])?.with_connection_counter(|| 0);
         metrics::fetch_request_bytes(&ObjectKind::new("test").unwrap(), 42);
         ::metrics::counter!("custom_backend_retries_total", "backend" => "fetch").increment(3);
         let snapshot = service.metrics_text();
