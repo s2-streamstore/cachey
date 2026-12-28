@@ -33,6 +33,7 @@ use crate::{
 };
 
 mod replicas;
+#[cfg(feature = "s3")]
 mod s3;
 mod timeline;
 
@@ -773,7 +774,7 @@ impl<B: Backend> Downloader<B> {
         self.scheduler.observe_replica_metrics(f);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     pub(super) fn new_shared(
         backend: B,
         limits: DownloadLimits,
@@ -786,14 +787,14 @@ impl<B: Backend> Downloader<B> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     pub(super) fn with_priority(&self, priority: Priority) -> Self {
         let mut clone = self.clone();
         clone.scheduler.priority = priority;
         clone
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     pub(super) fn with_test_limits(mut self, mut limits: DownloadLimits) -> eyre::Result<Self> {
         limits.validate()?;
         limits.high_priority_reserve_percent = 0;
@@ -808,7 +809,7 @@ impl<B: Backend> Downloader<B> {
         Ok(self)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     pub(super) fn simulation_histograms(&self) -> Vec<(u64, usize)> {
         self.scheduler.stats.simulation_histograms()
     }
@@ -1070,7 +1071,7 @@ impl DownloadScheduler {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "s3"))]
 mod tests {
     use std::{
         collections::{HashMap, VecDeque},

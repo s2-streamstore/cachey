@@ -684,7 +684,7 @@ impl KindMetricsHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prometheus"))]
 mod tests {
     use std::time::Duration;
 

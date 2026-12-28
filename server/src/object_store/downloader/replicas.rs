@@ -20,7 +20,7 @@ use super::{
     HedgeTimer, ObjectPiece, PreparedRead, ReadAttempt, ReplicaDeadline, ReplicaOperation,
     RequestTimeline,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "s3"))]
 use crate::object_store::simulation::{self, AttemptKind};
 use crate::{
     object_store::{
@@ -256,7 +256,7 @@ struct CopyAttempt {
     model: LatencyModel,
     is_primary: bool,
     has_escape_peers: bool,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     kind: AttemptKind,
     probe: Option<ProbePermit>,
     permits: Option<AttemptPermits>,
@@ -308,7 +308,7 @@ impl ReplicaRequest<'_> {
             model,
             is_primary,
             has_escape_peers,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "s3"))]
             kind,
             probe,
             permits,
@@ -369,7 +369,7 @@ impl ReplicaRequest<'_> {
                     ingress: &ingress,
                 },
             );
-            #[cfg(test)]
+            #[cfg(all(test, feature = "s3"))]
             let fetch = simulation::record_copy(
                 self.download.object,
                 replica,
@@ -763,7 +763,7 @@ impl Followups<'_> {
             model: routing.model(index).clone(),
             is_primary: false,
             has_escape_peers,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "s3"))]
             kind: match trigger {
                 Trigger::Hedge(_) => AttemptKind::EarlyHedge,
                 Trigger::Rescue(_) => AttemptKind::DeadlineRescue,
@@ -978,7 +978,7 @@ impl DownloadScheduler {
                             has_escape_peers: (0..replicas.len()).any(|peer| {
                                 peer != probe_idx && routing.worth_escaping_to(peer, remaining)
                             }),
-                            #[cfg(test)]
+                            #[cfg(all(test, feature = "s3"))]
                             kind: AttemptKind::Primary,
                             probe: Some(probe),
                             permits: Some(AttemptPermits {
@@ -1044,7 +1044,7 @@ impl DownloadScheduler {
                 is_primary: true,
                 has_escape_peers: (0..replicas.len())
                     .any(|peer| peer != index && routing.worth_escaping_to(peer, remaining)),
-                #[cfg(test)]
+                #[cfg(all(test, feature = "s3"))]
                 kind: AttemptKind::Primary,
                 probe: None,
                 permits,

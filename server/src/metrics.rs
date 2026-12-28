@@ -1,27 +1,19 @@
-//! Prometheus metrics exporter setup, histogram bucket tables, and metric descriptions for Cachey.
+//! Metrics exporter setup, histogram bucket tables, and metric descriptions for Cachey.
 //!
 //! Cachey records all server, replica, and cache metrics through the [`metrics`] (`0.24`) facade.
-//! Call [`builder`] before constructing storage clients or calling [`crate::server::run`] /
-//! [`crate::server::run_with_backends`] when you need custom histogram buckets for backend or
-//! application metrics:
+//! With the `prometheus` feature enabled (default), call `builder()` before constructing storage
+//! clients or calling `server::run` / `server::run_with_backends` when you need custom histogram
+//! buckets for backend or application metrics.
 //!
-//! ```no_run
-//! fn init_metrics() -> eyre::Result<()> {
-//!     cachey::metrics::builder()
-//!         .with_histogram_buckets("my_backend_latency_seconds", [0.0005, 0.002, 0.01, 0.1, 1.0])
-//!         .install()?;
-//!     Ok(())
-//! }
-//! ```
-//!
-//! [`crate::server::run`] and [`crate::server::run_with_backends`] lazily install the default
-//! Prometheus recorder if none is pre-installed so `/metrics` works out of the box. Callers
-//! constructing [`crate::service::CacheyService`] directly should either call
-//! `cachey::metrics::builder().install()?` at startup or install their own [`metrics`] recorder
-//! (applying [`HISTOGRAMS`] and calling [`describe`], plus
+//! `server::run` and `server::run_with_backends` lazily install the default Prometheus recorder if
+//! none is pre-installed so `/metrics` works out of the box. Callers constructing
+//! [`crate::service::CacheyService`] directly should either call
+//! `cachey::metrics::builder().install()?` at startup (requires `prometheus`) or install their own
+//! [`metrics`] recorder (applying [`HISTOGRAMS`] and calling [`describe`], plus
 //! [`crate::service::CacheyService::observe_metrics`] before each scrape; with the `mimalloc`
 //! feature, call `encode_mimalloc` to append process-wide `mimalloc_*` series).
 
+#[cfg(feature = "prometheus")]
 use std::{
     sync::{
         LazyLock, OnceLock,
@@ -31,8 +23,11 @@ use std::{
 };
 
 use bytes::Bytes;
+#[cfg(feature = "prometheus")]
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+#[cfg(feature = "prometheus")]
 use parking_lot::Mutex;
+#[cfg(feature = "prometheus")]
 use tracing::warn;
 
 use crate::{cache, service};
@@ -44,7 +39,7 @@ mod mimalloc;
 /// `(metric_name, buckets)` pairs.
 ///
 /// Embedders installing their own [`metrics`] recorder instead of calling
-/// [`MetricsBuilder::install`] can apply these buckets directly to their exporter.
+/// `MetricsBuilder::install` can apply these buckets directly to their exporter.
 pub const HISTOGRAMS: &[(&str, &[f64])] = &[
     (
         "cachey_fetch_request_bytes",
@@ -68,14 +63,20 @@ pub const HISTOGRAMS: &[(&str, &[f64])] = &[
     ),
 ];
 
+#[cfg(feature = "prometheus")]
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
+#[cfg(feature = "prometheus")]
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(feature = "prometheus")]
 static PROMETHEUS_HANDLE: OnceLock<Option<PrometheusHandle>> = OnceLock::new();
+#[cfg(feature = "prometheus")]
 static WARNED_UNINSTALLED_EXPORTER: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "prometheus")]
 static PROCESS_COLLECTOR: LazyLock<metrics_process::Collector> =
     LazyLock::new(metrics_process::Collector::default);
 
+#[cfg(feature = "prometheus")]
 fn spawn_upkeep(handle: PrometheusHandle) {
     let _ = std::thread::Builder::new()
         .name("cachey-metrics-upkeep".to_owned())
@@ -87,6 +88,7 @@ fn spawn_upkeep(handle: PrometheusHandle) {
         });
 }
 
+#[cfg(feature = "prometheus")]
 fn validate_histogram_buckets(name: &str, buckets: &[f64]) -> eyre::Result<()> {
     eyre::ensure!(
         !buckets.is_empty(),
@@ -109,17 +111,29 @@ fn validate_histogram_buckets(name: &str, buckets: &[f64]) -> eyre::Result<()> {
 
 /// Builder for Cachey's global Prometheus exporter, pre-configured with Cachey's histogram
 /// buckets.
+#[cfg(feature = "prometheus")]
 #[derive(Debug, Default, Clone)]
 pub struct MetricsBuilder {
     extra_buckets: Vec<(String, Vec<f64>)>,
 }
 
 /// Returns a new [`MetricsBuilder`] pre-configured with Cachey's histogram buckets.
+///
+/// ```no_run
+/// fn init_metrics() -> eyre::Result<()> {
+///     cachey::metrics::builder()
+///         .with_histogram_buckets("my_backend_latency_seconds", [0.0005, 0.002, 0.01, 0.1, 1.0])
+///         .install()?;
+///     Ok(())
+/// }
+/// ```
+#[cfg(feature = "prometheus")]
 #[must_use]
 pub fn builder() -> MetricsBuilder {
     MetricsBuilder::default()
 }
 
+#[cfg(feature = "prometheus")]
 impl MetricsBuilder {
     /// Configures explicit Prometheus histogram buckets for `metric_name` (exact metric name
     /// match).
@@ -186,18 +200,20 @@ impl MetricsBuilder {
     }
 }
 
-/// Registers descriptions and units for all `cachey_*` and `process_*` metrics with the currently
-/// installed [`metrics`] recorder.
+/// Registers descriptions and units for all `cachey_*` metrics (and `process_*` metrics when the
+/// `prometheus` feature is enabled) with the currently installed [`metrics`] recorder.
 ///
 /// Embedders installing their own [`metrics`] recorder instead of calling
-/// [`MetricsBuilder::install`] should call `describe()` once after installing the recorder and call
+/// `MetricsBuilder::install` should call `describe()` once after installing the recorder and call
 /// [`crate::service::CacheyService::observe_metrics`] before each scrape.
 pub fn describe() {
     service::metrics::describe();
     cache::describe_metrics();
+    #[cfg(feature = "prometheus")]
     PROCESS_COLLECTOR.describe();
 }
 
+#[cfg(all(feature = "prometheus", any(feature = "server", test)))]
 pub(crate) fn ensure_installed() {
     if PROMETHEUS_HANDLE.get().is_some() {
         return;
@@ -218,6 +234,7 @@ pub(crate) fn ensure_installed() {
 }
 
 pub(crate) fn observe_process_metrics() {
+    #[cfg(feature = "prometheus")]
     PROCESS_COLLECTOR.collect();
 }
 
@@ -235,6 +252,7 @@ pub fn encode_mimalloc(buf: &mut String) {
     mimalloc::encode(buf);
 }
 
+#[cfg(feature = "prometheus")]
 pub(crate) fn render() -> Bytes {
     if let Some(handle) = PROMETHEUS_HANDLE.get().and_then(Option::as_ref) {
         #[allow(unused_mut)]
@@ -254,7 +272,12 @@ pub(crate) fn render() -> Bytes {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(feature = "prometheus"))]
+pub(crate) fn render() -> Bytes {
+    Bytes::new()
+}
+
+#[cfg(all(test, feature = "prometheus"))]
 mod tests {
     use std::collections::HashSet;
 

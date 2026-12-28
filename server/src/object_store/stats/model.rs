@@ -357,7 +357,7 @@ impl SizeHistogram {
     }
 
     fn band_capacity(&self) -> usize {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "s3"))]
         if let Some(capacity) = crate::object_store::simulation::histogram_capacity() {
             return capacity;
         }

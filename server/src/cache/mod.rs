@@ -533,19 +533,28 @@ where
     E: Clone + Send + Sync + 'static,
 {
     pub(crate) fn new(config: &CacheConfig, layout: CacheLayout) -> eyre::Result<Self> {
-        Self::new_with_clock(config, layout, CacheClock::new())
+        Self::new_with_clock_fn(config, layout, CacheClock::new)
     }
 
+    #[cfg(test)]
     fn new_with_clock(
         config: &CacheConfig,
         layout: CacheLayout,
         clock: CacheClock,
     ) -> eyre::Result<Self> {
+        Self::new_with_clock_fn(config, layout, move || clock)
+    }
+
+    fn new_with_clock_fn(
+        config: &CacheConfig,
+        layout: CacheLayout,
+        make_clock: impl FnOnce() -> CacheClock,
+    ) -> eyre::Result<Self> {
         let (normal_bytes, high_bytes) =
             config.partition_bytes(layout.normal.is_some(), layout.high.is_some())?;
         let ttl = config
             .ttl
-            .map(|d| Ok::<_, eyre::Report>(Ttl::new(TtlPolicy::new(d)?, clock)))
+            .map(|d| Ok::<_, eyre::Report>(Ttl::new(TtlPolicy::new(d)?, make_clock())))
             .transpose()?;
         if let Some(ttl) = &ttl {
             let policy = ttl.policy();
@@ -1022,17 +1031,23 @@ mod tests {
             .unwrap();
         assert_eq!(*entry, val);
 
-        let recorder = crate::metrics::builder().build_recorder().unwrap();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || cache.observe_metrics());
-        let metrics = handle.render();
+        #[cfg(feature = "prometheus")]
+        let metrics = {
+            let recorder = crate::metrics::builder().build_recorder().unwrap();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || cache.observe_metrics());
+            handle.render()
+        };
 
         match tier {
             CacheTier::MemoryAndDisk => {
                 assert_eq!(outcome, LookupOutcome::Disk);
                 assert_eq!(calls.load(Ordering::Relaxed), 0);
-                assert!(metrics.contains("cachey_disk_entries 1\n"), "{metrics}");
-                assert!(metrics.contains("cachey_disk_capacity_bytes "), "{metrics}");
+                #[cfg(feature = "prometheus")]
+                {
+                    assert!(metrics.contains("cachey_disk_entries 1\n"), "{metrics}");
+                    assert!(metrics.contains("cachey_disk_capacity_bytes "), "{metrics}");
+                }
 
                 // Even when resident on disk, MemoryOnly lookup in the same partition bypasses
                 // disk.
@@ -1050,6 +1065,7 @@ mod tests {
             CacheTier::MemoryOnly => {
                 assert_eq!(outcome, LookupOutcome::Backend);
                 assert_eq!(calls.load(Ordering::Relaxed), 1);
+                #[cfg(feature = "prometheus")]
                 assert!(metrics.contains("cachey_disk_entries 0\n"), "{metrics}");
             }
         }

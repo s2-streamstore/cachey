@@ -256,7 +256,7 @@ impl LatencyEstimates {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     fn retention(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
         [&self.first_byte, &self.body, &self.request]
             .into_iter()
@@ -584,14 +584,13 @@ impl Drop for ReplicaObservation<'_> {
 }
 
 fn recovery_delay() -> Duration {
-    use std::hash::{BuildHasher, RandomState};
-
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     if let Some(delay) = super::simulation::recovery_delay() {
         return delay;
     }
-    // Each new hasher is randomly seeded, independently across processes.
-    Duration::from_millis(24_000 + RandomState::new().hash_one(()) % 12_001)
+    // Sample OS entropy directly so deterministic simulation `getrandom` overrides apply
+    // instead of std's cached thread-local `RandomState` seed.
+    Duration::from_millis(24_000 + getrandom::u64().unwrap_or(0) % 12_001)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1080,7 +1079,7 @@ impl ReplicaStats {
         stats.estimates.model()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     pub(super) fn simulation_histograms(&self) -> Vec<(u64, usize)> {
         self.by_replica
             .iter()
