@@ -38,34 +38,158 @@ jobs:
   soak:
     name: nightly dst soak
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Checkout repository
+        timeout-minutes: 2
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Install Rust
+        timeout-minutes: 5
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
 
       - name: Install Rust cache
+        timeout-minutes: 5
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
 
       - name: Install nextest
+        timeout-minutes: 3
         uses: taiki-e/install-action@d5f9268ff7620505a81ada10ddf18cdd72240185 # nextest
 
       - name: Run scripted scenarios with random seed + replay check
+        timeout-minutes: 10
+        shell: bash
         run: |
-          cargo nextest run --locked --release -p cachey-dst --no-capture -E 'test(=scripted_cluster_scenarios)'
+          set -o pipefail
+          cargo nextest run --locked --release -p cachey-dst --no-capture -E 'test(=scripted_cluster_scenarios)' 2>&1 | tee "$RUNNER_TEMP/dst-scripted.log"
 
       - name: Run randomized chaos soak
+        timeout-minutes: 20
+        shell: bash
         env:
           CACHEY_DST_COUNT: ${{ inputs.seed_count || '200' }}
           CACHEY_DST_CHAOS_ROUNDS: ${{ inputs.chaos_rounds || '60' }}
           CACHEY_DST_REPLAY_CHECKS: "3"
           INPUT_BASE_SEED: ${{ inputs.base_seed || '' }}
         run: |
+          set -o pipefail
           if [ -n "$INPUT_BASE_SEED" ]; then
             export CACHEY_DST_BASE_SEED="$INPUT_BASE_SEED"
           fi
-          cargo nextest run --locked --release -p cachey-dst --no-capture -E 'test(=randomized_cluster_chaos)'
+          cargo nextest run --locked --release -p cachey-dst --no-capture -E 'test(=randomized_cluster_chaos)' 2>&1 | tee "$RUNNER_TEMP/dst-chaos.log"
+
+      - name: Report DST failure
+        if: failure()
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          CLEAN_LOG="$RUNNER_TEMP/dst-clean.log"
+          REPORT_FILE="$RUNNER_TEMP/dst-report.md"
+          : > "$CLEAN_LOG"
+
+          for log_file in "$RUNNER_TEMP/dst-scripted.log" "$RUNNER_TEMP/dst-chaos.log"; do
+            if [ -f "$log_file" ]; then
+              printf '=== %s ===\n' "$(basename "$log_file")" >> "$CLEAN_LOG"
+              perl -pe 's/\e(?:\[[0-9;?]*[ -\/]*[@-~]|\][^\a\e]*(?:\a|\e\\))//g; s/[\r\0]//g' "$log_file" >> "$CLEAN_LOG"
+              printf '\n' >> "$CLEAN_LOG"
+            fi
+          done
+
+          REPRO_FILE="$RUNNER_TEMP/dst-repro.log"
+          (grep -aoE 'CACHEY_DST_SEED=[0-9]+( CACHEY_DST_CHAOS_ROUNDS=[0-9]+)? cargo test [^)"'\''[:cntrl:]]{1,240}' "$CLEAN_LOG" || true) \
+            | awk '!seen[$0]++' > "$REPRO_FILE"
+          REPRO_TOTAL=$(wc -l < "$REPRO_FILE" | tr -d ' ')
+
+          EXCERPT_FILE="$RUNNER_TEMP/dst-excerpt.log"
+          if [ -s "$CLEAN_LOG" ]; then
+            tail -n 80 "$CLEAN_LOG" | perl -Mopen=:std,:encoding\(UTF-8\) -e '
+              my $buf = "";
+              while (my $line = <STDIN>) {
+                chomp $line;
+                if (length($line) > 2000) {
+                  $line = substr($line, 0, 2000) . " ... [line truncated]";
+                }
+                $buf .= "$line\n";
+              }
+              if (length($buf) > 32000) {
+                $buf = "[... log excerpt truncated to last 32000 chars ...]\n" . substr($buf, -32000);
+              }
+              print $buf;
+            ' > "$EXCERPT_FILE"
+          else
+            printf '(no test log captured)\n' > "$EXCERPT_FILE"
+          fi
+
+          {
+            echo "## Nightly DST soak failed"
+            echo ""
+            echo "- **Run:** ${RUN_URL}"
+            echo "- **Commit:** \`${COMMIT_SHA}\`"
+            echo "- **Trigger:** \`${TRIGGER_EVENT}\`"
+            if [ "$REPRO_TOTAL" -gt 0 ]; then
+              echo ""
+              echo "### Reproduce"
+              echo '```sh'
+              awk 'NR <= 25' "$REPRO_FILE"
+              if [ "$REPRO_TOTAL" -gt 25 ]; then
+                echo "# ... and $((REPRO_TOTAL - 25)) more failing seed(s); see full run log"
+              fi
+              echo '```'
+            else
+              echo ""
+              echo "_No failing \`CACHEY_DST_SEED\` command was found in the captured logs (the failure may have occurred during setup, build, or timeout)._"
+            fi
+            echo ""
+            echo "<details>"
+            echo "<summary>Last 80 lines of log output</summary>"
+            echo ""
+            echo '~~~~~~text'
+            cat "$EXCERPT_FILE"
+            echo '~~~~~~'
+            echo ""
+            echo "</details>"
+          } > "$REPORT_FILE"
+
+          cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$TRIGGER_EVENT" = "schedule" ]; then
+            gh label create dst-failure \
+              --repo "$GITHUB_REPOSITORY" \
+              --color d73a4a \
+              --description "Nightly deterministic simulation test failure" \
+              --force
+
+            EXISTING_ISSUE=$(
+              gh issue list \
+                --repo "$GITHUB_REPOSITORY" \
+                --label dst-failure \
+                --state open \
+                --limit 1 \
+                --json number \
+                --jq '.[0].number // empty'
+            )
+
+            if [ -n "$EXISTING_ISSUE" ]; then
+              gh issue comment "$EXISTING_ISSUE" \
+                --repo "$GITHUB_REPOSITORY" \
+                --body-file "$REPORT_FILE"
+            else
+              gh issue create \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "Nightly DST soak failed" \
+                --label dst-failure \
+                --body-file "$REPORT_FILE"
+            fi
+          fi
