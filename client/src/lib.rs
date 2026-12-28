@@ -390,6 +390,7 @@ fn spawn_stats_monitor(
                     let endpoints = endpoints_rx.borrow_and_update().clone();
                     poll_stats_round(
                         &router,
+                        &normal_clients,
                         &high_priority_clients,
                         &endpoints,
                         &endpoints_rx,
@@ -429,6 +430,7 @@ fn random_initial_delay(cadence: Duration) -> Duration {
 
 async fn poll_stats_round(
     router: &EndpointRouter,
+    normal_clients: &Arc<ClientPool>,
     high_priority_clients: &Arc<ClientPool>,
     endpoints: &Endpoints,
     endpoints_rx: &watch::Receiver<Arc<Endpoints>>,
@@ -444,15 +446,20 @@ async fn poll_stats_round(
         if !endpoints_rx.borrow().contains(endpoint) {
             continue;
         }
-        let clients = Arc::clone(high_priority_clients);
+        let normal_clients = Arc::clone(normal_clients);
+        let high_clients = Arc::clone(high_priority_clients);
         let router = router.clone();
         let endpoints_rx = endpoints_rx.clone();
         let endpoint = endpoint.clone();
         tasks.spawn(async move {
             let checked_at = Instant::now();
-            let stats = match fetch_stats_inner(&clients, &endpoint, stats_timeout).await {
+            let stats = match fetch_stats_inner(&high_clients, &endpoint, stats_timeout).await {
                 Ok(stats) => Some(stats),
                 Err(err) => {
+                    if matches!(err, StatsError::Transport(_)) {
+                        high_clients.retire_endpoint(&endpoint);
+                        normal_clients.retire_endpoint(&endpoint);
+                    }
                     tracing::warn!(%endpoint, %err, "failed to get Cachey /stats");
                     None
                 }
@@ -724,6 +731,10 @@ impl CacheyClient {
     ) -> Result<Stats, StatsError> {
         let checked_at = Instant::now();
         let result = self.fetch_stats(endpoint, timeout).await;
+        if matches!(result, Err(StatsError::Transport(_))) {
+            self.high_priority_clients.retire_endpoint(endpoint);
+            self.normal_clients.retire_endpoint(endpoint);
+        }
         if self.current_endpoints().contains(endpoint) {
             self.router.record_poll(
                 endpoint.clone(),
@@ -2495,6 +2506,7 @@ mod tests {
             let round_start = Instant::now();
             poll_stats_round(
                 &client.router,
+                &client.normal_clients,
                 &client.high_priority_clients,
                 &current,
                 &client.endpoints,
@@ -2565,6 +2577,7 @@ mod tests {
         for _ in 0..2 {
             poll_stats_round(
                 &client.router,
+                &client.normal_clients,
                 &client.high_priority_clients,
                 &current,
                 &client.endpoints,
@@ -2788,38 +2801,28 @@ mod tests {
             .unwrap();
         assert!((stats.egress_throughput_10s_bps - 128.0).abs() < f64::EPSILON);
 
-        // Connect refusal fails over to peer and demotes ep_a so subsequent fetches skip it.
+        let routing = || client.router.routing(&ep_a, Priority::Normal);
         client.normal_clients.clear();
         mode_a.store(MODE_REFUSE, Ordering::SeqCst);
         assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
-        assert_eq!(
-            client.router.routing(&ep_a, Priority::Normal),
-            EndpointRouting::Failed
-        );
+        assert_eq!(routing(), EndpointRouting::Failed);
         let dials_after_refuse = dials_a.load(Ordering::SeqCst);
         assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
         assert_eq!(dials_a.load(Ordering::SeqCst), dials_after_refuse);
 
-        // Healthy /stats recovers ep_a; a stalled custom dial trips connect timeout and demotes.
         mode_a.store(MODE_OK, Ordering::SeqCst);
         client
             .poll_stats(&ep_a, Duration::from_secs(1))
             .await
             .unwrap();
-        assert_eq!(
-            client.router.routing(&ep_a, Priority::Normal),
-            EndpointRouting::Reachable(1.0)
-        );
+        assert_eq!(routing(), EndpointRouting::Reachable(1.0));
 
         client.normal_clients.clear();
         mode_a.store(MODE_HANG, Ordering::SeqCst);
         let start = Instant::now();
         assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
         assert_eq!(start.elapsed(), Duration::from_millis(50));
-        assert_eq!(
-            client.router.routing(&ep_a, Priority::Normal),
-            EndpointRouting::Failed
-        );
+        assert_eq!(routing(), EndpointRouting::Failed);
         assert_eq!(hits_a.load(Ordering::SeqCst), 1);
         assert_eq!(hits_b.load(Ordering::SeqCst), 3);
     }
@@ -2865,5 +2868,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got.as_ref(), b"tls-duplex");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_probe_timeout_retires_blackholed_connections_for_immediate_recovery() {
+        use hyper::{server::conn::http2 as server_h2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let ep: Endpoint = "cachey-blackhole:4242".parse().unwrap();
+        let blackholed_gen = Arc::new(AtomicUsize::new(0));
+        let dial_gen = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_millis(100),
+                    stats: Duration::from_millis(50),
+                },
+                ..ClientConfig::default()
+            },
+            [ep.clone()],
+            {
+                let blackholed_gen = Arc::clone(&blackholed_gen);
+                let dial_gen = Arc::clone(&dial_gen);
+                move |_endpoint: Endpoint| {
+                    let conn_gen = dial_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let blackholed_gen = Arc::clone(&blackholed_gen);
+                    async move {
+                        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                        tokio::spawn(async move {
+                            let svc =
+                                service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                                    let blackholed_gen = Arc::clone(&blackholed_gen);
+                                    async move {
+                                        if conn_gen <= blackholed_gen.load(Ordering::SeqCst) {
+                                            std::future::pending::<()>().await;
+                                        }
+                                        if req.uri().path() == super::STATS_PATH {
+                                            Ok::<_, Infallible>(full_resp(
+                                                StatusCode::OK,
+                                                serde_json::to_string(&Stats::default()).unwrap(),
+                                            ))
+                                        } else {
+                                            Ok(partial_resp("fresh!"))
+                                        }
+                                    }
+                                });
+                            let _ = server_h2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(server_io), svc)
+                                .await;
+                        });
+                        Ok(client_io)
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        assert_eq!(
+            client
+                .fetch(&profile, "k", 0..6, FetchHints::default())
+                .await
+                .unwrap()
+                .as_ref(),
+            b"fresh!"
+        );
+        client
+            .poll_stats(&ep, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
+        assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 1);
+
+        // Silently blackhole all already-open sockets while new dials remain healthy.
+        blackholed_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        let err = client
+            .poll_stats(&ep, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StatsError::Transport(TransportError::RequestTimeout(_))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 0);
+        assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 0);
+
+        // Next /stats poll and fetch immediately dial fresh connections without waiting for H2
+        // keepalive.
+        client
+            .poll_stats(&ep, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.router.routing(&ep, Priority::Normal),
+            EndpointRouting::Reachable(1.0)
+        );
+        assert_eq!(
+            client
+                .fetch(&profile, "k", 0..6, FetchHints::default())
+                .await
+                .unwrap()
+                .as_ref(),
+            b"fresh!"
+        );
     }
 }

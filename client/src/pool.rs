@@ -300,6 +300,19 @@ impl EndpointState {
         }
         evicted
     }
+
+    fn retire_ready(&mut self) -> SmallVec<[ReadyConn; 4]> {
+        let mut retired = SmallVec::new();
+        for slot in &mut self.slots {
+            if matches!(slot.state, SlotState::Ready { .. })
+                && let SlotState::Ready { conn, .. } =
+                    std::mem::replace(&mut slot.state, SlotState::Idle)
+            {
+                retired.push(conn);
+            }
+        }
+        retired
+    }
 }
 
 struct EndpointSlotGroup {
@@ -791,6 +804,14 @@ impl ClientPool {
                 group.evict_idle(now, max_idle);
             }
         }
+    }
+
+    pub(crate) fn retire_endpoint(&self, endpoint: &Endpoint) {
+        let Some(group) = self.endpoints.get(endpoint) else {
+            return;
+        };
+        let retired = group.state.lock().retire_ready();
+        drop(retired);
     }
 
     #[cfg(test)]
