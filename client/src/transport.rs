@@ -38,7 +38,7 @@ const HTTP2_MAX_FRAME_SIZE: u32 = 256 * 1024 - 9;
 pub(crate) const HTTP2_INITIAL_MAX_SEND_STREAMS: usize = MAX_CONCURRENT_STREAMS as usize;
 
 /// HTTP/2 PING keepalive for idle or silently dropped Cachey server connections. Active
-/// connections reset the timer on every received frame, and 20s stays above the default 10s
+/// connections reset the timer on every received frame, and 20s stays above the default 5s
 /// `/stats` cadence.
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);

@@ -15,6 +15,7 @@
 mod endpoints;
 mod metrics;
 mod pool;
+mod routing;
 #[cfg(test)]
 mod test_util;
 mod transport;
@@ -32,7 +33,6 @@ use cachey_common::{
         range_header_value, validate_checksum_request,
     },
 };
-use dashmap::DashMap;
 use http::{
     HeaderMap, HeaderValue, Method, StatusCode, Version,
     header::{CONTENT_RANGE, RANGE},
@@ -45,17 +45,18 @@ use smol_str::SmolStrBuilder;
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 use tokio_util::task::AbortOnDropHandle;
 
-use self::{
-    endpoints::rendezvous_hash,
-    metrics::ProfileMetrics,
-    pool::{ClientPool, RequestMode, with_deadline},
-    transport::{EmptyBody, build_connector},
-};
 pub use self::{
     endpoints::{Endpoint, Endpoints, InvalidEndpoint},
     metrics::{HISTOGRAMS, describe},
     pool::PoolConfig,
+    routing::LoadBounds,
     transport::{TlsMode, TransportError},
+};
+use self::{
+    metrics::ProfileMetrics,
+    pool::{ClientPool, RequestMode, with_deadline},
+    routing::EndpointRouter,
+    transport::{EmptyBody, build_connector},
 };
 
 const MAX_STATS_BODY_BYTES: usize = 64 * 1024;
@@ -105,88 +106,6 @@ impl Timeouts {
             return Err("stats timeout must be positive");
         }
         Ok(())
-    }
-}
-
-/// Soft per-endpoint load bounds used for load-aware rendezvous routing based on `/stats`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LoadBounds {
-    /// Optional soft 10s ingress/egress network throughput cap per endpoint in bytes/sec (default:
-    /// `None`, no throughput cap).
-    pub network_bps: Option<f64>,
-    /// Soft response-memory utilization cap for normal-priority profiles (default: `0.80`).
-    pub normal_response_memory_utilization: f64,
-    /// Soft response-memory utilization cap for high-priority profiles (default: `0.95`).
-    pub high_response_memory_utilization: f64,
-    /// Maximum age of a `/stats` sample before optimistically assuming an endpoint is under
-    /// bounds.
-    pub stats_freshness: Duration,
-    /// Interval between `/stats` polling rounds.
-    pub stats_poll_interval: Duration,
-}
-
-impl Default for LoadBounds {
-    fn default() -> Self {
-        Self {
-            network_bps: None,
-            normal_response_memory_utilization: 0.80,
-            high_response_memory_utilization: 0.95,
-            stats_freshness: Duration::from_secs(20),
-            stats_poll_interval: Duration::from_secs(10),
-        }
-    }
-}
-
-impl LoadBounds {
-    fn validate(self, stats_timeout: Duration) -> Result<(), &'static str> {
-        if let Some(network_bps) = self.network_bps
-            && (!network_bps.is_finite() || network_bps <= 0.0)
-        {
-            return Err("network_bps must be finite and positive");
-        }
-        if !self.normal_response_memory_utilization.is_finite()
-            || self.normal_response_memory_utilization <= 0.0
-            || self.normal_response_memory_utilization > 1.0
-        {
-            return Err("normal_response_memory_utilization must be in (0.0, 1.0]");
-        }
-        if !self.high_response_memory_utilization.is_finite()
-            || self.high_response_memory_utilization <= 0.0
-            || self.high_response_memory_utilization > 1.0
-        {
-            return Err("high_response_memory_utilization must be in (0.0, 1.0]");
-        }
-        if self.stats_freshness.is_zero() {
-            return Err("stats_freshness must be positive");
-        }
-        if self.stats_poll_interval.is_zero() {
-            return Err("stats_poll_interval must be positive");
-        }
-        let now = Instant::now();
-        if now.checked_add(self.stats_poll_interval).is_none()
-            || now.checked_add(self.stats_freshness).is_none()
-        {
-            return Err("stats intervals exceed the clock's supported range");
-        }
-        if self.stats_freshness < self.stats_poll_interval.saturating_add(stats_timeout) {
-            return Err("stats_freshness must be at least stats_poll_interval + stats timeout");
-        }
-        Ok(())
-    }
-
-    fn is_under_bounds(&self, stats: &Stats, priority: Priority) -> bool {
-        let under_network = self.network_bps.is_none_or(|limit| {
-            stats.ingress_throughput_10s_bps < limit && stats.egress_throughput_10s_bps < limit
-        });
-        let under_response_memory = match priority {
-            Priority::Normal => {
-                stats.response_memory_utilization.normal < self.normal_response_memory_utilization
-            }
-            Priority::High => {
-                stats.response_memory_utilization.high < self.high_response_memory_utilization
-            }
-        };
-        under_network && under_response_memory
     }
 }
 
@@ -437,173 +356,64 @@ enum StatsError {
     Json(serde_json::Error),
 }
 
-#[derive(Debug)]
-struct ThroughputInfo {
-    /// Timestamp when the `/stats` poll started (or failure was observed), used to prevent an
-    /// older slow poll from overwriting a newer sample.
-    checked_at: Instant,
-    /// Timestamp when the sample was recorded (at poll completion), used for freshness expiry so
-    /// a slow or timed-out poll starts fresh when recorded.
-    recorded_at: Instant,
-    stats: Option<Stats>,
-}
-
-#[derive(Debug, Clone)]
-struct EndpointThroughputs {
-    entries: Arc<DashMap<Endpoint, ThroughputInfo>>,
-    bounds: LoadBounds,
-}
-
-impl EndpointThroughputs {
-    fn new(bounds: LoadBounds) -> Self {
-        Self {
-            entries: Arc::new(DashMap::new()),
-            bounds,
-        }
-    }
-
-    fn endpoint_tier(&self, endpoint: &Endpoint, priority: Priority) -> u8 {
-        let Some(info) = self.entries.get(endpoint) else {
-            return 0;
+fn spawn_stats_monitor(
+    router: EndpointRouter,
+    normal_clients: Arc<ClientPool>,
+    high_priority_clients: Arc<ClientPool>,
+    stats_timeout: Duration,
+    idle_conn_timeout: Duration,
+    mut endpoints_rx: watch::Receiver<Arc<Endpoints>>,
+) -> AbortOnDropHandle<()> {
+    let cadence = router.poll_interval();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let initial_delay = rand::rng().random_range(Duration::ZERO..cadence);
+        let Some(mut next_poll) = Instant::now().checked_add(initial_delay) else {
+            return;
         };
-        if info.recorded_at.elapsed() > self.bounds.stats_freshness {
-            return 0;
-        }
-        match info.stats.as_ref() {
-            None => 2,
-            Some(stats) if self.bounds.is_under_bounds(stats, priority) => 0,
-            Some(_) => 1,
-        }
-    }
+        let mut watch_open = true;
+        let prune = |endpoints: &Endpoints| {
+            router.retain_endpoints(endpoints);
+            normal_clients.retain_endpoints(endpoints);
+            high_priority_clients.retain_endpoints(endpoints);
+        };
 
-    /// Selects the highest-preference endpoint in a single zero-allocation pass over `endpoints`
-    /// (tier 0: healthy/unknown/stale, tier 1: overloaded, tier 2: stats-failed; lowest
-    /// rendezvous hash over `(kind, object)` wins within a tier).
-    fn select_endpoint(
-        &self,
-        endpoints: &Endpoints,
-        kind: &str,
-        object: &str,
-        excl: Option<&Endpoint>,
-        priority: Priority,
-    ) -> Option<Endpoint> {
-        let mut best: Option<(u8, u64, &Endpoint)> = None;
-        for endpoint in endpoints.iter() {
-            if excl == Some(endpoint) {
-                continue;
-            }
-            let hash = rendezvous_hash(kind, object, endpoint);
-            if let Some((0, best_hash, _)) = best
-                && hash >= best_hash
-            {
-                continue;
-            }
-            let tier = self.endpoint_tier(endpoint, priority);
-            let better = match best {
-                None => true,
-                Some((best_tier, best_hash, _)) => (tier, hash) < (best_tier, best_hash),
-            };
-            if better {
-                best = Some((tier, hash, endpoint));
-            }
-        }
-        best.map(|(_, _, endpoint)| endpoint.clone())
-    }
-
-    fn update(
-        &self,
-        endpoint: Endpoint,
-        checked_at: Instant,
-        recorded_at: Instant,
-        stats: Option<Stats>,
-    ) {
-        match self.entries.entry(endpoint) {
-            dashmap::Entry::Occupied(mut entry) => {
-                if entry.get().checked_at <= checked_at {
-                    entry.insert(ThroughputInfo {
-                        checked_at,
-                        recorded_at,
-                        stats,
-                    });
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(next_poll) => {
+                    let round_start = Instant::now();
+                    let endpoints = endpoints_rx.borrow_and_update().clone();
+                    poll_stats_round(
+                        &router,
+                        &high_priority_clients,
+                        &endpoints,
+                        &endpoints_rx,
+                        stats_timeout,
+                    )
+                    .await;
+                    let current = endpoints_rx.borrow_and_update().clone();
+                    prune(&current);
+                    normal_clients.evict_idle(idle_conn_timeout);
+                    high_priority_clients.evict_idle(idle_conn_timeout);
+                    let Some(next) = round_start.checked_add(cadence) else {
+                        break;
+                    };
+                    next_poll = next;
                 }
-            }
-            dashmap::Entry::Vacant(entry) => {
-                entry.insert(ThroughputInfo {
-                    checked_at,
-                    recorded_at,
-                    stats,
-                });
-            }
-        }
-    }
-
-    fn mark_failed(&self, endpoint: Endpoint) {
-        let now = Instant::now();
-        self.update(endpoint, now, now, None);
-    }
-
-    fn spawn_monitor(
-        &self,
-        normal_clients: Arc<ClientPool>,
-        high_priority_clients: Arc<ClientPool>,
-        stats_timeout: Duration,
-        idle_conn_timeout: Duration,
-        mut endpoints_rx: watch::Receiver<Arc<Endpoints>>,
-    ) -> AbortOnDropHandle<()> {
-        let throughputs = self.clone();
-        let cadence = self.bounds.stats_poll_interval;
-        AbortOnDropHandle::new(tokio::spawn(async move {
-            let initial_delay = rand::rng().random_range(Duration::ZERO..cadence);
-            let Some(mut next_poll) = Instant::now().checked_add(initial_delay) else {
-                return;
-            };
-            let mut watch_open = true;
-            let prune = |endpoints: &Endpoints| {
-                throughputs
-                    .entries
-                    .retain(|endpoint, _info| endpoints.contains(endpoint));
-                normal_clients.retain_endpoints(endpoints);
-                high_priority_clients.retain_endpoints(endpoints);
-            };
-
-            loop {
-                tokio::select! {
-                    () = tokio::time::sleep_until(next_poll) => {
-                        let round_start = Instant::now();
-                        let endpoints = endpoints_rx.borrow_and_update().clone();
-                        poll_stats_round(
-                            &throughputs,
-                            &high_priority_clients,
-                            &endpoints,
-                            &endpoints_rx,
-                            stats_timeout,
-                        )
-                        .await;
+                res = endpoints_rx.changed(), if watch_open => {
+                    if res.is_ok() {
                         let current = endpoints_rx.borrow_and_update().clone();
                         prune(&current);
-                        normal_clients.evict_idle(idle_conn_timeout);
-                        high_priority_clients.evict_idle(idle_conn_timeout);
-                        let Some(next) = round_start.checked_add(cadence) else {
-                            break;
-                        };
-                        next_poll = next;
-                    }
-                    res = endpoints_rx.changed(), if watch_open => {
-                        if res.is_ok() {
-                            let current = endpoints_rx.borrow_and_update().clone();
-                            prune(&current);
-                        } else {
-                            watch_open = false;
-                        }
+                    } else {
+                        watch_open = false;
                     }
                 }
             }
-        }))
-    }
+        }
+    }))
 }
 
 async fn poll_stats_round(
-    throughputs: &EndpointThroughputs,
+    router: &EndpointRouter,
     high_priority_clients: &Arc<ClientPool>,
     endpoints: &Endpoints,
     endpoints_rx: &watch::Receiver<Arc<Endpoints>>,
@@ -620,7 +430,7 @@ async fn poll_stats_round(
             continue;
         }
         let clients = Arc::clone(high_priority_clients);
-        let throughputs = throughputs.clone();
+        let router = router.clone();
         let endpoints_rx = endpoints_rx.clone();
         let endpoint = endpoint.clone();
         tasks.spawn(async move {
@@ -633,7 +443,7 @@ async fn poll_stats_round(
                 }
             };
             if endpoints_rx.borrow().contains(&endpoint) {
-                throughputs.update(endpoint, checked_at, Instant::now(), stats);
+                router.record_poll(endpoint, checked_at, Instant::now(), stats);
             }
         });
     }
@@ -641,14 +451,14 @@ async fn poll_stats_round(
 }
 
 /// HTTP/2 client for a cluster of Cachey servers with pack-and-spill connection pooling,
-/// load-aware rendezvous routing, and `/stats`-driven endpoint demotion.
+/// damped weighted-rendezvous routing, and `/stats`-driven health monitoring.
 #[derive(Debug)]
 pub struct CacheyClient {
     normal_clients: Arc<ClientPool>,
     high_priority_clients: Arc<ClientPool>,
     fetch_timeout: Duration,
     endpoints: watch::Receiver<Arc<Endpoints>>,
-    throughputs: EndpointThroughputs,
+    router: EndpointRouter,
     _monitor: Option<AbortOnDropHandle<()>>,
 }
 
@@ -738,10 +548,11 @@ impl CacheyClient {
             connector,
             config.timeouts.connect,
         ));
-        let throughputs = EndpointThroughputs::new(config.load_bounds);
+        let router = EndpointRouter::new(config.load_bounds);
 
         let monitor = spawn_monitor.then(|| {
-            throughputs.spawn_monitor(
+            spawn_stats_monitor(
+                router.clone(),
                 Arc::clone(&normal_clients),
                 Arc::clone(&high_priority_clients),
                 config.timeouts.stats,
@@ -755,7 +566,7 @@ impl CacheyClient {
             high_priority_clients,
             fetch_timeout: config.timeouts.fetch,
             endpoints,
-            throughputs,
+            router,
             _monitor: monitor,
         })
     }
@@ -773,7 +584,7 @@ impl CacheyClient {
 
     fn demote_endpoint(&self, endpoint: &Endpoint) {
         if self.current_endpoints().contains(endpoint) {
-            self.throughputs.mark_failed(endpoint.clone());
+            self.router.mark_failed(endpoint.clone());
         }
     }
 
@@ -833,7 +644,7 @@ impl CacheyClient {
         let checked_at = Instant::now();
         let result = self.fetch_stats(endpoint, timeout).await;
         if self.current_endpoints().contains(endpoint) {
-            self.throughputs.update(
+            self.router.record_poll(
                 endpoint.clone(),
                 checked_at,
                 Instant::now(),
@@ -931,7 +742,7 @@ impl CacheyClient {
         };
 
         let endpoints = self.current_endpoints();
-        let Some(orig_endpoint) = self.throughputs.select_endpoint(
+        let Some(orig_endpoint) = self.router.select(
             &endpoints,
             profile.kind(),
             object.as_str(),
@@ -955,7 +766,7 @@ impl CacheyClient {
             Err(err) if err.is_conclusive() => Err(err),
             Err(orig_err) => {
                 let endpoints = self.current_endpoints();
-                match self.throughputs.select_endpoint(
+                match self.router.select(
                     &endpoints,
                     profile.kind(),
                     object.as_str(),
@@ -1450,25 +1261,24 @@ mod tests {
     };
     use http::{Response, StatusCode, uri::Scheme};
     use http_body::{Body, Frame};
-    use proptest::{collection, prop_assert_eq, proptest};
     use rstest::rstest;
     use rustls::RootCertStore;
     use rustls_pki_types::pem::PemObject as _;
-    use tokio::{
-        net::TcpListener,
-        time::{Instant, advance},
-    };
+    use tokio::{net::TcpListener, time::Instant};
     use xxhash_rust::xxh3::xxh3_64;
 
     use super::{
-        CacheyClient, ClientConfig, ClientError, ConfigError, Digest, Endpoint,
-        EndpointThroughputs, Endpoints, FetchHints, LoadBounds, MAX_ERROR_BODY_BYTES,
-        MAX_PROFILE_REPLICAS, MAX_STATS_BODY_BYTES, Profile, StatsError, Timeouts, TlsMode,
-        TransportError, build_fetch_request, build_object_and_path, poll_stats_round,
+        CacheyClient, ClientConfig, ClientError, ConfigError, Digest, Endpoint, FetchHints,
+        LoadBounds, MAX_ERROR_BODY_BYTES, MAX_PROFILE_REPLICAS, MAX_STATS_BODY_BYTES, Profile,
+        StatsError, Timeouts, TlsMode, TransportError, build_fetch_request, build_object_and_path,
+        poll_stats_round,
     };
-    use crate::test_util::{
-        ChunkedBody, Xxh3Digest, find_primary_key, full_resp, partial_resp, spawn_h2, spawn_h2_on,
-        spawn_h2c, test_client,
+    use crate::{
+        routing::{EndpointRouting, MIN_WEIGHT},
+        test_util::{
+            ChunkedBody, Xxh3Digest, find_primary_key, full_resp, partial_resp, spawn_h2,
+            spawn_h2_on, spawn_h2c, test_client,
+        },
     };
 
     #[derive(Default)]
@@ -1629,113 +1439,6 @@ mod tests {
         assert_eq!(path.as_str(), "/fetch/chunks/tenant/01234567/01234567");
     }
 
-    proptest! {
-        #[test]
-        fn select_endpoint_matches_sorted_reference_across_tiers_priorities_and_exclusions(
-            states in collection::vec(0u8..6, 0..=8),
-            kind in "[a-z0-9-]{1,12}",
-            key in "[a-z0-9-]{1,16}",
-            excl_idx in 0usize..10,
-            high_priority in proptest::arbitrary::any::<bool>(),
-            cap_network in proptest::arbitrary::any::<bool>(),
-        ) {
-            let priority = if high_priority { Priority::High } else { Priority::Normal };
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .start_paused(true)
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let bounds = LoadBounds {
-                    network_bps: cap_network.then_some(100.0),
-                    normal_response_memory_utilization: 0.80,
-                    high_response_memory_utilization: 0.95,
-                    stats_freshness: Duration::from_secs(10),
-                    stats_poll_interval: Duration::from_secs(5),
-                };
-                let tp = EndpointThroughputs::new(bounds);
-                let endpoints: Endpoints = (0..states.len())
-                    .map(|i| Endpoint::new(format!("10.0.0.{}:443", i + 1)).unwrap())
-                    .collect();
-                let t0 = Instant::now();
-                for (ep, &state) in endpoints.iter().zip(&states) {
-                    let sample = match state {
-                        0 => continue,
-                        1 => Some(Stats::default()),
-                        2 => Some(Stats {
-                            response_memory_utilization: ResponseMemoryUtilization {
-                                normal: 0.85,
-                                high: 0.50,
-                            },
-                            ..Stats::default()
-                        }),
-                        3 => Some(Stats {
-                            egress_throughput_10s_bps: 150.0,
-                            ..Stats::default()
-                        }),
-                        4 => None,
-                        _ => {
-                            tp.update(
-                                ep.clone(),
-                                t0,
-                                t0,
-                                Some(Stats {
-                                    egress_throughput_10s_bps: 200.0,
-                                    ..Stats::default()
-                                }),
-                            );
-                            continue;
-                        }
-                    };
-                    let t1 = t0 + Duration::from_secs(12);
-                    tp.update(ep.clone(), t1, t1, sample);
-                }
-                advance(Duration::from_secs(12)).await;
-
-                let excl = endpoints.iter().nth(excl_idx);
-                let ranked = endpoints.rendezvous_hash_sorted(&kind, &key);
-                let expected = ranked
-                    .iter()
-                    .filter(|ep| excl != Some(*ep))
-                    .min_by_key(|ep| tp.endpoint_tier(ep, priority))
-                    .cloned();
-                prop_assert_eq!(
-                    tp.select_endpoint(&endpoints, &kind, &key, excl, priority),
-                    expected
-                );
-                Ok(())
-            })?;
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn endpoint_throughputs_enforces_timestamp_monotonicity_and_freshness_expiry() {
-        let ep: Endpoint = "10.0.0.1:443".parse().unwrap();
-        let tp = EndpointThroughputs::new(LoadBounds {
-            stats_freshness: Duration::from_secs(10),
-            ..LoadBounds::default()
-        });
-        let t0 = Instant::now();
-        advance(Duration::from_secs(2)).await;
-        let t1 = Instant::now();
-        tp.update(
-            ep.clone(),
-            t1,
-            t1,
-            Some(Stats {
-                egress_throughput_10s_bps: 1e12,
-                ..Stats::default()
-            }),
-        );
-        tp.update(ep.clone(), t0, t0, None);
-        assert_eq!(tp.endpoint_tier(&ep, Priority::Normal), 0);
-
-        tp.update(ep.clone(), t1, t1, None);
-        assert_eq!(tp.endpoint_tier(&ep, Priority::Normal), 2);
-        advance(Duration::from_secs(11)).await;
-        assert_eq!(tp.endpoint_tier(&ep, Priority::Normal), 0);
-    }
-
     #[tokio::test]
     async fn tls_modes_enforce_verification_custom_ca_alpn_and_ipv6() {
         let payload = Bytes::from_static(b"tls-verified");
@@ -1860,38 +1563,36 @@ mod tests {
         );
     }
 
+    async fn spawn_stats_endpoint(
+        stats: Stats,
+        payload: Bytes,
+    ) -> (crate::test_util::TestH2Server, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let srv = spawn_h2({
+            let hits = Arc::clone(&hits);
+            move |req| {
+                let (hits, payload) = (Arc::clone(&hits), payload.clone());
+                async move {
+                    if req.uri().path() == "/stats" {
+                        return full_resp(StatusCode::OK, serde_json::to_vec(&stats).unwrap());
+                    }
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    match req.uri().path() {
+                        "/fetch/test/notfound" => full_resp(StatusCode::NOT_FOUND, ""),
+                        "/fetch/test/conflict" => full_resp(StatusCode::CONFLICT, ""),
+                        _ => partial_resp(payload),
+                    }
+                }
+            }
+        })
+        .await;
+        (srv, hits)
+    }
+
     #[tokio::test]
     async fn client_sheds_overloaded_endpoint_and_skips_conclusive_retries() {
         let payload = Bytes::from(vec![b'z'; 4096]);
         let expected_hash = xxh3_64(&payload);
-        let spawn_endpoint = |stats: Stats| {
-            let (hits, payload) = (Arc::new(AtomicUsize::new(0)), payload.clone());
-            async move {
-                let srv = spawn_h2({
-                    let hits = Arc::clone(&hits);
-                    move |req| {
-                        let (hits, payload) = (Arc::clone(&hits), payload.clone());
-                        async move {
-                            if req.uri().path() == "/stats" {
-                                return full_resp(
-                                    StatusCode::OK,
-                                    serde_json::to_vec(&stats).unwrap(),
-                                );
-                            }
-                            hits.fetch_add(1, Ordering::Relaxed);
-                            match req.uri().path() {
-                                "/fetch/test/notfound" => full_resp(StatusCode::NOT_FOUND, ""),
-                                "/fetch/test/conflict" => full_resp(StatusCode::CONFLICT, ""),
-                                _ => partial_resp(payload),
-                            }
-                        }
-                    }
-                })
-                .await;
-                (srv, hits)
-            }
-        };
-
         let normal_saturated = Stats {
             response_memory_utilization: ResponseMemoryUtilization {
                 normal: 0.90,
@@ -1899,11 +1600,11 @@ mod tests {
             },
             ..Stats::default()
         };
-        let (srv_a, hits_a) = spawn_endpoint(normal_saturated).await;
-        let (srv_b, hits_b) = spawn_endpoint(Stats::default()).await;
+        let (srv_a, hits_a) = spawn_stats_endpoint(normal_saturated, payload.clone()).await;
+        let (srv_b, hits_b) = spawn_stats_endpoint(Stats::default(), payload.clone()).await;
         let profile = Profile::new("test", ["r0"]).unwrap();
-        assert_eq!(profile.priority(), Priority::Normal);
         let high_profile = profile.clone().with_priority(Priority::High);
+        assert_eq!(profile.priority(), Priority::Normal);
         assert_eq!(high_profile.priority(), Priority::High);
         let client = test_client([srv_a.endpoint.clone(), srv_b.endpoint.clone()]);
         let hints = FetchHints::default();
@@ -1912,40 +1613,57 @@ mod tests {
         for ep in [&srv_a.endpoint, &srv_b.endpoint] {
             client.poll_stats(ep, Duration::from_secs(2)).await.unwrap();
         }
-        // Normal-only traffic + /stats probes ride normal_clients without pinning
-        // high_priority_clients.
-        for i in 0..6 {
+        assert!(matches!(
+            client.router.routing(&srv_a.endpoint, Priority::Normal),
+            EndpointRouting::Reachable(w) if w < 1.0 && w > MIN_WEIGHT
+        ));
+        assert_eq!(
+            client.router.routing(&srv_a.endpoint, Priority::High),
+            EndpointRouting::Reachable(1.0)
+        );
+
+        let endpoints = client.current_endpoints();
+        let find_key = |want_pure: &Endpoint, want_normal: &Endpoint| {
+            (0..2048)
+                .map(|i| format!("key-{i}"))
+                .find(|key| {
+                    endpoints.rendezvous_hash_sorted(profile.kind(), key)[0] == *want_pure
+                        && client
+                            .router
+                            .select(&endpoints, profile.kind(), key, None, Priority::Normal)
+                            .as_ref()
+                            == Some(want_normal)
+                })
+                .expect("found deterministic key matching pure and weighted endpoints")
+        };
+        let kept_a = find_key(&srv_a.endpoint, &srv_a.endpoint);
+        let spilled_a = find_key(&srv_a.endpoint, &srv_b.endpoint);
+        let peer_b = find_key(&srv_b.endpoint, &srv_b.endpoint);
+
+        // Normal priority keeps high-affinity keys on srv_a while spilling lower-affinity ones to
+        // srv_b, whereas High priority routes the exact same spilled key back to srv_a.
+        for key in [&kept_a, &spilled_a, &peer_b] {
             let got = client
-                .fetch_verified::<_, Xxh3Digest>(
-                    &profile,
-                    &format!("key-{i}"),
-                    0..len,
-                    &expected_hash,
-                    hints,
-                )
+                .fetch_verified::<_, Xxh3Digest>(&profile, key, 0..len, &expected_hash, hints)
                 .await
                 .unwrap();
             assert_eq!(got, payload);
         }
-        assert_eq!(hits_a.load(Ordering::Relaxed), 0);
-        assert_eq!(hits_b.load(Ordering::Relaxed), 6);
+        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+        assert_eq!(hits_b.load(Ordering::Relaxed), 2);
         assert_eq!(client.normal_clients.ready_slot_count(&srv_b.endpoint), 1);
         assert_eq!(client.normal_clients.in_flight_streams(&srv_b.endpoint), 0);
 
-        // High-priority profile uses high_priority_clients and checks the high bucket (0.50 <
-        // 0.95).
-        let key_a = find_primary_key(&client, profile.kind(), &srv_a.endpoint, Priority::High);
         assert_eq!(
             client
-                .fetch(&high_profile, &key_a, 0..len, hints)
+                .fetch(&high_profile, &spilled_a, 0..len, hints)
                 .await
                 .unwrap(),
             payload
         );
-        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+        assert_eq!(hits_a.load(Ordering::Relaxed), 2);
 
-        // Conclusive 404/409 do not retry on peer; single-frame digest mismatch formats both
-        // values.
+        let before_conclusive = hits_a.load(Ordering::Relaxed) + hits_b.load(Ordering::Relaxed);
         assert!(matches!(
             client.fetch(&profile, "notfound", 0..16, hints).await,
             Err(ClientError::NotFound)
@@ -1954,8 +1672,10 @@ mod tests {
             client.fetch(&profile, "conflict", 0..16, hints).await,
             Err(ClientError::Conflict)
         ));
-        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
-        assert_eq!(hits_b.load(Ordering::Relaxed), 8);
+        assert_eq!(
+            hits_a.load(Ordering::Relaxed) + hits_b.load(Ordering::Relaxed),
+            before_conclusive + 2
+        );
         let wrong_hash = expected_hash ^ 1;
         assert!(matches!(
             client
@@ -2034,10 +1754,8 @@ mod tests {
             payload
         );
         assert_eq!(
-            failover
-                .throughputs
-                .endpoint_tier(&dead_ep, Priority::Normal),
-            2
+            failover.router.routing(&dead_ep, Priority::Normal),
+            EndpointRouting::Failed
         );
 
         let srv_503 = spawn_h2(|_| async { full_resp(StatusCode::SERVICE_UNAVAILABLE, "") }).await;
@@ -2055,10 +1773,90 @@ mod tests {
             payload
         );
         assert_eq!(
-            c503.throughputs
-                .endpoint_tier(&srv_503.endpoint, Priority::Normal),
-            0
+            c503.router.routing(&srv_503.endpoint, Priority::Normal),
+            EndpointRouting::Reachable(1.0)
         );
+    }
+
+    #[tokio::test]
+    async fn retry_avoids_memory_saturated_peer_when_headroom_peer_exists() {
+        let payload = Bytes::from_static(b"idle-peer-ok");
+        let saturated_stats = Stats {
+            response_memory_utilization: ResponseMemoryUtilization {
+                normal: 1.0,
+                high: 1.0,
+            },
+            ..Stats::default()
+        };
+        let spawn_saturated = || async move {
+            let stats_body = Bytes::from(serde_json::to_vec(&saturated_stats).unwrap());
+            spawn_h2(move |req| {
+                let stats_body = stats_body.clone();
+                async move {
+                    if req.uri().path() == "/stats" {
+                        full_resp(StatusCode::OK, stats_body)
+                    } else {
+                        full_resp(StatusCode::SERVICE_UNAVAILABLE, "")
+                    }
+                }
+            })
+            .await
+        };
+        let sat_a = spawn_saturated().await;
+        let sat_b = spawn_saturated().await;
+        let (idle_c, idle_hits) = spawn_stats_endpoint(Stats::default(), payload.clone()).await;
+
+        let client = test_client([
+            sat_a.endpoint.clone(),
+            sat_b.endpoint.clone(),
+            idle_c.endpoint.clone(),
+        ]);
+        for ep in [&sat_a.endpoint, &sat_b.endpoint, &idle_c.endpoint] {
+            client.poll_stats(ep, Duration::from_secs(2)).await.unwrap();
+        }
+        let endpoints = client.current_endpoints();
+        let normal_profile = Profile::new("test", ["r0"]).unwrap();
+        let high_profile = normal_profile.clone().with_priority(Priority::High);
+
+        for profile in [&normal_profile, &high_profile] {
+            let priority = profile.priority();
+            // Primary selection stays soft-weighted (can still select a saturated peer), while
+            // every failover retry strictly prefers the idle peer over the other saturated peer.
+            let sat_primary_key = (0..1024)
+                .map(|i| format!("sat-{priority:?}-{i}"))
+                .find(|key| {
+                    client
+                        .router
+                        .select(&endpoints, profile.kind(), key, None, priority)
+                        .as_ref()
+                        == Some(&sat_a.endpoint)
+                })
+                .expect("found key hashing to saturated primary");
+            assert_eq!(
+                client.router.select(
+                    &endpoints,
+                    profile.kind(),
+                    &sat_primary_key,
+                    Some(&sat_a.endpoint),
+                    priority,
+                ),
+                Some(idle_c.endpoint.clone())
+            );
+            for i in 0..32 {
+                let key = format!("batch-{priority:?}-{i}");
+                let got = client
+                    .fetch(
+                        profile,
+                        &key,
+                        0..payload.len() as u64,
+                        FetchHints::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(got, payload);
+            }
+        }
+        assert_eq!(idle_hits.load(Ordering::Relaxed), 64);
     }
 
     fn chunked_resp(
@@ -2465,8 +2263,8 @@ mod tests {
             .map(|i| format!("k-{i}/late-422"))
             .find(|k| {
                 client
-                    .throughputs
-                    .select_endpoint(
+                    .router
+                    .select(
                         &client.current_endpoints(),
                         profile.kind(),
                         k,
@@ -2586,32 +2384,128 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stats_poll_round_runs_concurrently_so_hung_endpoints_stay_demoted() {
         let mut listeners = Vec::new();
-        let mut endpoints = Vec::new();
-        for _ in 0..88 {
-            // Bound TCP listeners that never accept/handshake hang until stats timeout.
+        let mut hung = Vec::new();
+        for _ in 0..97 {
+            // Bound TCP listeners that never accept/handshake hang until connect/stats timeout.
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            endpoints.push(Endpoint::try_from(listener.local_addr().unwrap()).unwrap());
+            hung.push(Endpoint::try_from(listener.local_addr().unwrap()).unwrap());
             listeners.push(listener);
         }
-        let client = test_client(endpoints.clone());
-        let current = client.current_endpoints();
-        let start = Instant::now();
-        poll_stats_round(
-            &client.throughputs,
-            &client.high_priority_clients,
-            &current,
-            &client.endpoints,
-            Duration::from_secs(2),
+        let stats_timeout = Duration::from_secs(4);
+        let client = CacheyClient::from_static_without_monitor(
+            ClientConfig {
+                tls: TlsMode::InsecureSelfSigned,
+                timeouts: Timeouts {
+                    connect: stats_timeout,
+                    stats: stats_timeout,
+                    ..Timeouts::default()
+                },
+                ..ClientConfig::default()
+            },
+            hung.clone(),
         )
-        .await;
-        // 88 hung endpoints at concurrency 32 finish in 3 waves (~6s), well under 20s freshness.
-        assert!(
-            start.elapsed() <= Duration::from_secs(7),
-            "{:?}",
-            start.elapsed()
-        );
-        for ep in &endpoints {
-            assert_eq!(client.throughputs.endpoint_tier(ep, Priority::Normal), 2);
+        .unwrap();
+        let current = client.current_endpoints();
+        let freshness = LoadBounds::default().stats_freshness;
+
+        // 97 hung endpoints at 32-way concurrency take 4 full 4s waves (~16s < 20s default
+        // freshness), so Wave 1 stays Failed until its next round completes without expiring.
+        for _ in 0..2 {
+            let round_start = Instant::now();
+            poll_stats_round(
+                &client.router,
+                &client.high_priority_clients,
+                &current,
+                &client.endpoints,
+                stats_timeout,
+            )
+            .await;
+            let elapsed = round_start.elapsed();
+            assert!(
+                elapsed >= Duration::from_secs(15) && elapsed < freshness,
+                "round took {elapsed:?} (expected 4 waves of {stats_timeout:?} under {freshness:?})"
+            );
+            let max_age = client.router.oldest_record_age().unwrap();
+            assert!(
+                max_age + stats_timeout < freshness,
+                "oldest failed entry ({max_age:?}) would expire before next wave ({stats_timeout:?} vs {freshness:?})"
+            );
+            for ep in &hung {
+                assert_eq!(
+                    client.router.routing(ep, Priority::Normal),
+                    EndpointRouting::Failed
+                );
+            }
+        }
+        drop(listeners);
+    }
+
+    #[tokio::test]
+    async fn stats_poll_round_keeps_responsive_peer_fresh_alongside_hung_endpoints() {
+        let overloaded = Stats {
+            response_memory_utilization: ResponseMemoryUtilization {
+                normal: 0.90,
+                high: 0.50,
+            },
+            ..Stats::default()
+        };
+        let (healthy, _) = spawn_stats_endpoint(overloaded, Bytes::new()).await;
+        let mut listeners = Vec::new();
+        let mut hung = Vec::new();
+        for _ in 0..35 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            hung.push(Endpoint::try_from(listener.local_addr().unwrap()).unwrap());
+            listeners.push(listener);
+        }
+        let mut endpoints = vec![healthy.endpoint.clone()];
+        endpoints.extend(hung.iter().cloned());
+        let stats_timeout = Duration::from_millis(500);
+        let client = CacheyClient::from_static_without_monitor(
+            ClientConfig {
+                tls: TlsMode::InsecureSelfSigned,
+                timeouts: Timeouts {
+                    connect: stats_timeout,
+                    stats: stats_timeout,
+                    ..Timeouts::default()
+                },
+                load_bounds: LoadBounds {
+                    stats_poll_interval: Duration::from_secs(1),
+                    stats_freshness: Duration::from_secs(10),
+                    ..LoadBounds::default()
+                },
+                ..ClientConfig::default()
+            },
+            endpoints,
+        )
+        .unwrap();
+        let current = client.current_endpoints();
+
+        let mut prev_weight = 1.0;
+        for _ in 0..2 {
+            poll_stats_round(
+                &client.router,
+                &client.high_priority_clients,
+                &current,
+                &client.endpoints,
+                stats_timeout,
+            )
+            .await;
+            let EndpointRouting::Reachable(weight) =
+                client.router.routing(&healthy.endpoint, Priority::Normal)
+            else {
+                panic!("responsive peer unexpectedly marked Failed");
+            };
+            assert!(
+                weight < prev_weight && weight > MIN_WEIGHT,
+                "expected fresh damped weight < {prev_weight}, got {weight}"
+            );
+            prev_weight = weight;
+            for ep in &hung {
+                assert_eq!(
+                    client.router.routing(ep, Priority::Normal),
+                    EndpointRouting::Failed
+                );
+            }
         }
         drop(listeners);
     }

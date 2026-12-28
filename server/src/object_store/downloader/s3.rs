@@ -177,6 +177,9 @@ impl Backend for aws_sdk_s3::Client {
             |len| {
                 request.received_headers(len);
             },
+            |bytes| {
+                request.received_bytes(bytes);
+            },
         )
         .await
     }
@@ -245,6 +248,7 @@ pub(super) async fn read_response(
     output: GetObjectOutput,
     checksum_observer: Option<&Crc64NvmeObserver>,
     received_headers: impl FnOnce(u64),
+    mut received_bytes: impl FnMut(usize),
 ) -> Result<ObjectPiece, DownloadError> {
     let req_range = target.range;
     let invalid_range = || {
@@ -288,6 +292,7 @@ pub(super) async fn read_response(
         .await
         .map_err(|error| DownloadError::BodyStreaming(error.to_string()))?
     {
+        received_bytes(chunk.len());
         if chunk.len() as u64 > expected_data_len.saturating_sub(data.len() as u64) {
             return Err(DownloadError::InvalidResponse(format!(
                 "Body exceeds expected {expected_data_len} bytes"

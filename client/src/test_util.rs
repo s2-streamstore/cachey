@@ -218,8 +218,8 @@ pub(crate) fn find_primary_key(
         .map(|i| format!("key-{i}"))
         .find(|k| {
             client
-                .throughputs
-                .select_endpoint(&client.current_endpoints(), kind, k, None, priority)
+                .router
+                .select(&client.current_endpoints(), kind, k, None, priority)
                 .as_ref()
                 == Some(target)
         })

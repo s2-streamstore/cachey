@@ -1,4 +1,12 @@
-use std::{ops::Range, pin::pin, sync::Arc, time::Duration};
+use std::{
+    ops::Range,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -243,6 +251,32 @@ pub trait Backend: std::fmt::Debug + Send + Sync + 'static {
     ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send;
 }
 
+pub(super) struct IngressTracker<'a> {
+    throughput: &'a Mutex<SlidingThroughput>,
+    recorded_bytes: AtomicUsize,
+}
+
+impl<'a> IngressTracker<'a> {
+    pub(super) const fn new(throughput: &'a Mutex<SlidingThroughput>) -> Self {
+        Self {
+            throughput,
+            recorded_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn record(&self, bytes: usize) {
+        if bytes > 0 {
+            self.recorded_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.throughput.lock().record(bytes);
+        }
+    }
+
+    fn finish(&self, total_bytes: usize) {
+        let remainder = total_bytes.saturating_sub(self.recorded_bytes.load(Ordering::Relaxed));
+        self.record(remainder);
+    }
+}
+
 pub struct ReadRequest<'a, B: Backend + ?Sized> {
     /// The original name used for routing, metrics and `C0-Status`.
     pub replica_name: &'a ReplicaName,
@@ -261,6 +295,7 @@ pub struct ReadRequest<'a, B: Backend + ?Sized> {
     /// Only an early, latency-triggered hedge. Fallback and rescue copies get normal retries.
     pub is_hedge: bool,
     timeline: &'a RequestTimeline,
+    ingress: &'a IngressTracker<'a>,
 }
 
 pub(crate) struct ReadAttempt<'a> {
@@ -273,6 +308,7 @@ pub(crate) struct ReadAttempt<'a> {
     deadline: Instant,
     is_hedge: bool,
     timeline: &'a RequestTimeline,
+    ingress: &'a IngressTracker<'a>,
 }
 
 impl<'a> ReadAttempt<'a> {
@@ -295,6 +331,7 @@ impl<'a> ReadAttempt<'a> {
             config,
             prepared,
             timeline: self.timeline,
+            ingress: self.ingress,
         }))
     }
 }
@@ -305,6 +342,14 @@ impl<B: Backend + ?Sized> ReadRequest<'_, B> {
     /// trains the first-byte and request models only.
     pub fn received_headers(&self, body_bytes: u64) {
         self.timeline.receive_headers(body_bytes);
+    }
+
+    /// Streaming backends report body bytes as they arrive from object storage so ingress
+    /// throughput reflects in-flight transfers, timed-out attempts, and cancelled hedges.
+    /// Backends that omit this call have their completed `ObjectPiece::data.len()` recorded
+    /// automatically; bytes already reported here are not double-counted.
+    pub fn received_bytes(&self, bytes: usize) {
+        self.ingress.record(bytes);
     }
 }
 
@@ -381,6 +426,7 @@ where
                 prepared: request.prepared,
                 is_hedge: request.is_hedge,
                 timeline: request.timeline,
+                ingress: request.ingress,
             })
             .await
             .map_err(&self.map_error)
@@ -947,6 +993,10 @@ impl DownloadScheduler {
         Ok(output)
     }
 
+    pub(super) fn ingress_tracker(&self) -> IngressTracker<'_> {
+        IngressTracker::new(&self.shared.throughput)
+    }
+
     async fn fetch_piece(
         &self,
         read: &dyn PreparedRead,
@@ -959,10 +1009,12 @@ impl DownloadScheduler {
             object_size: expected_object_size,
             checksum,
             timeline,
+            ingress,
             ..
         } = attempt;
         timeline.start();
         let piece = read.read(attempt).await?;
+        ingress.finish(piece.data.len());
         if piece.object_size > MAX_OBJECT_SIZE {
             return Err(DownloadError::ObjectTooLarge {
                 object_size: piece.object_size,
@@ -1014,7 +1066,6 @@ impl DownloadScheduler {
             }
         }
         let completed_at = Instant::now();
-        self.shared.throughput.lock().record(piece.data.len());
         Ok((piece, completed_at))
     }
 }
@@ -4554,6 +4605,7 @@ mod tests {
             output,
             None,
             |_| {},
+            |_| {},
         )
         .await
     }
@@ -4898,6 +4950,7 @@ mod tests {
                 )
             );
             request.received_headers(9);
+            request.received_bytes(9);
             let result = if request.is_hedge {
                 Err(DownloadError::RangeNotSatisfied {
                     requested: request.range.clone(),
@@ -4958,6 +5011,8 @@ mod tests {
         let range = 0..9;
         for is_hedge in [false, true] {
             let timeline = RequestTimeline::default();
+            let throughput = Mutex::new(SlidingThroughput::default());
+            let ingress = super::IngressTracker::new(&throughput);
             let attempt = super::ReadAttempt {
                 index: 0,
                 replica_name: &replica_name,
@@ -4968,11 +5023,14 @@ mod tests {
                 deadline,
                 is_hedge,
                 timeline: &timeline,
+                ingress: &ingress,
             };
             let result = attempt
                 .execute(&wrapper, &config, &[replica], &prepared)
                 .await;
             assert_eq!(timeline.announced_body_bytes(), Some(9));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!((throughput.lock().bps(Duration::from_secs(1)) - 9.0).abs() < 1e-9);
             if is_hedge {
                 assert!(
                     matches!(result, Err(DownloadError::NoSuchKey)),
@@ -7086,5 +7144,268 @@ mod tests {
         );
         let out = out.expect("completes on healthy peer z1 instead of getting stuck behind z0");
         assert_eq!(out.used_replica_idx, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_ingress_records_in_flight_timed_out_and_failed_bytes_without_double_counting()
+     {
+        let throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
+        let first_chunk = Bytes::from(vec![b'a'; 300 * 1024]);
+        let second_chunk = Bytes::from(vec![b'b'; 100 * 1024]);
+        let total_len = first_chunk.len() + second_chunk.len();
+
+        let slow_complete_body = SdkBody::from_body_1_x(StreamBody::new(async_stream::stream! {
+            yield Ok::<_, io::Error>(Frame::data(first_chunk.clone()));
+            sleep(Duration::from_secs(2)).await;
+            yield Ok(Frame::data(second_chunk.clone()));
+        }));
+        let timed_out_body = SdkBody::from_body_1_x(StreamBody::new(async_stream::stream! {
+            yield Ok::<_, io::Error>(Frame::data(Bytes::from(vec![b'c'; 128 * 1024])));
+            std::future::pending::<()>().await;
+        }));
+        let stream_err_body = SdkBody::from_body_1_x(StreamBody::new(async_stream::stream! {
+            yield Ok::<_, io::Error>(Frame::data(Bytes::from(vec![b'd'; 64 * 1024])));
+            yield Err(io::Error::other("connection reset"));
+        }));
+        let retry_ok_body = SdkBody::from(vec![b'e'; 512 * 1024]);
+
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(VecDeque::from([
+                    ("zone-a", resp_206_body(total_len, &[], slow_complete_body)),
+                    ("zone-a", resp_206_body(512 * 1024, &[], timed_out_body)),
+                    ("zone-a", resp_206_body(512 * 1024, &[], stream_err_body)),
+                    ("zone-a", resp_206_body(512 * 1024, &[], retry_ok_body)),
+                ])),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
+        let limits = DownloadLimits {
+            replica_timeout: Duration::from_secs(12),
+            download_timeout: Duration::from_secs(12),
+            hedge_budget_percent: 0,
+            ..DownloadLimits::default()
+        };
+        let dl = Downloader::new(client, limits, throughput.clone()).unwrap();
+        let replicas = ReplicaList::from(ReplicaName::new("zone-a").unwrap());
+        let config = S3RequestConfig::default();
+
+        // In-flight bytes appear in SlidingThroughput as chunks arrive, and completing does not
+        // double-count them.
+        let streaming_range = 0..total_len as u64;
+        let (out, mid_bps) = tokio::join!(
+            dl.download(
+                &replicas,
+                ObjectKey::new("streaming-ok").unwrap(),
+                &streaming_range,
+                Some(total_len as u64),
+                &config,
+            ),
+            async {
+                sleep(Duration::from_secs(1)).await;
+                throughput.lock().bps(Duration::from_secs(10))
+            }
+        );
+        assert_eq!(out.unwrap().piece.data.len(), total_len);
+        assert!((mid_bps - f64::from(300 * 1024) / 10.0).abs() < 1e-6);
+        sleep(Duration::from_secs(1)).await;
+        let after_ok = throughput.lock().bps(Duration::from_secs(10));
+        assert!((after_ok - total_len as f64 / 10.0).abs() < 1e-6);
+
+        let range_512k = 0..(512 * 1024);
+        // Chunks are charged to their arrival bucket immediately while stalled, never deferred
+        // into a delayed spike when a long timeout cancels the download.
+        sleep(Duration::from_secs(11)).await;
+        let (err, stalled_bps) = tokio::join!(
+            dl.download(
+                &replicas,
+                ObjectKey::new("streaming-timeout").unwrap(),
+                &range_512k,
+                Some(512 * 1024),
+                &config,
+            ),
+            async {
+                sleep(Duration::from_secs(1)).await;
+                throughput.lock().bps(Duration::from_secs(10))
+            }
+        );
+        let err = err.unwrap_err();
+        assert!(matches!(err, DownloadError::Timeout { .. }), "{err:?}");
+        assert!((stalled_bps - f64::from(128 * 1024) / 10.0).abs() < 1e-6);
+        sleep(Duration::from_secs(1)).await;
+        assert!(
+            throughput.lock().bps(Duration::from_secs(10)).abs() < 1e-6,
+            "stalled timeout must not create a delayed spike after arrival window rolled out"
+        );
+
+        // Mid-body streaming errors still retain received bytes when a same-replica retry succeeds.
+        sleep(Duration::from_secs(11)).await;
+        let out = dl
+            .download(
+                &replicas,
+                ObjectKey::new("streaming-err").unwrap(),
+                &range_512k,
+                Some(512 * 1024),
+                &config,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.piece.data.len(), 512 * 1024);
+        sleep(Duration::from_secs(1)).await;
+        assert!(
+            (throughput.lock().bps(Duration::from_secs(10)) - f64::from((64 + 512) * 1024) / 10.0)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_primary_after_body_hedge_win_records_received_ingress_bytes() {
+        let throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
+        let len = 512 * 1024;
+        let partial_primary = SdkBody::from_body_1_x(StreamBody::new(async_stream::stream! {
+            yield Ok::<_, io::Error>(Frame::data(Bytes::from(vec![b'p'; 128 * 1024])));
+            std::future::pending::<()>().await;
+        }));
+        let winning_hedge = SdkBody::from(vec![b'h'; len]);
+
+        let client = s3_client_with_connector(
+            QueuedConnector {
+                responses: Mutex::new(VecDeque::from([
+                    ("zone-a", resp_206_body(len, &[], partial_primary)),
+                    ("zone-b", resp_206_body(len, &[], winning_hedge)),
+                ])),
+                ranges_seen: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
+        let dl = Downloader::new(
+            client,
+            DownloadLimits {
+                hedge_budget_percent: 100,
+                ..DownloadLimits::default()
+            },
+            throughput.clone(),
+        )
+        .unwrap();
+        for replica in ["zone-a", "zone-b"] {
+            let replica = ReplicaName::new(replica).unwrap();
+            for _ in 0..8 {
+                dl.scheduler
+                    .stats
+                    .seed(&replica, Sample::from_millis(10, len as u64, 10));
+            }
+        }
+        let replicas =
+            ReplicaList::new(["zone-a", "zone-b"].map(|r| ReplicaName::new(r).unwrap())).unwrap();
+
+        let out = dl
+            .download(
+                &replicas,
+                ObjectKey::new("hedged-obj").unwrap(),
+                &(0..len as u64),
+                Some(len as u64),
+                &S3RequestConfig::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.used_replica_idx, 1);
+        assert!(out.hedged);
+
+        sleep(Duration::from_secs(1)).await;
+        let expected = (128 * 1024 + len) as f64;
+        let got = throughput.lock().bps(Duration::from_secs(10)) * 10.0;
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "expected winning {len} + cancelled primary 131072 = {expected}, got {got}"
+        );
+    }
+
+    #[rstest]
+    #[case::buffered("buffered", None, 1000.0, true)]
+    #[case::partial("partial", None, 1000.0, true)]
+    #[case::overshot("overshot", None, 1500.0, true)]
+    #[case::rejected_checksum("buffered", Some(Checksum::Crc64Nvme(0)), 1000.0, false)]
+    #[tokio::test(start_paused = true)]
+    async fn backend_ingress_accounting_handles_buffered_partial_overshot_and_rejected_reads(
+        #[case] key: &str,
+        #[case] checksum: Option<Checksum>,
+        #[case] expected_bytes: f64,
+        #[case] expect_ok: bool,
+    ) {
+        #[derive(Debug)]
+        struct CustomIngressBackend;
+
+        impl super::Backend for CustomIngressBackend {
+            type Config = ();
+            type Replica = ();
+            type Request = ();
+
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+                Some(())
+            }
+
+            fn prepare_request(
+                &self,
+                _: super::PrepareRequest<'_, Self>,
+            ) -> Result<(), &'static str> {
+                Ok(())
+            }
+
+            fn read(
+                &self,
+                request: super::ReadRequest<'_, Self>,
+            ) -> impl Future<Output = Result<super::ObjectPiece, DownloadError>> + Send
+            {
+                let data = Bytes::from(vec![b'z'; 1000]);
+                if &**request.object == "partial" {
+                    request.received_bytes(400);
+                } else if &**request.object == "overshot" {
+                    request.received_bytes(1500);
+                }
+                std::future::ready(Ok(super::ObjectPiece::new(0, data, 1000)))
+            }
+        }
+
+        let throughput = Arc::new(Mutex::new(SlidingThroughput::default()));
+        let dl = Downloader::new(
+            CustomIngressBackend,
+            DownloadLimits {
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            throughput.clone(),
+        )
+        .unwrap();
+        let replicas = ReplicaList::from(ReplicaName::new("r0").unwrap());
+        let object = ObjectKey::new(key).unwrap();
+        let range = 0..1000;
+        let read = super::DirectRead {
+            backend: &CustomIngressBackend,
+            config: &(),
+            replicas: vec![()],
+            prepared: &(),
+        };
+        let result = dl
+            .scheduler
+            .download_prepared(
+                super::DownloadRequest {
+                    replicas: &replicas,
+                    object: &object,
+                    range: &range,
+                    object_size: Some(1000),
+                    checksum,
+                },
+                &read,
+            )
+            .await;
+        assert_eq!(result.is_ok(), expect_ok, "{result:?}");
+        sleep(Duration::from_secs(1)).await;
+        let got = throughput.lock().bps(Duration::from_secs(10)) * 10.0;
+        assert!(
+            (got - expected_bytes).abs() < 1e-6,
+            "{key}: expected {expected_bytes}, got {got}"
+        );
     }
 }
