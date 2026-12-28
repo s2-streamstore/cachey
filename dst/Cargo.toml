@@ -10,7 +10,7 @@ description = "Deterministic simulation tests for Cachey and cachey-client using
 
 [[test]]
 name = "cluster_dst"
-path = "tests/cluster_dst.rs"
+path = "tests/cluster_dst/main.rs"
 
 [dev-dependencies]
 axum = { workspace = true }
