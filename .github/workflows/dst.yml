@@ -108,9 +108,35 @@ jobs:
           done
 
           REPRO_CMDS=$(
-            grep -oE 'CACHEY_DST_SEED=[0-9]+( CACHEY_DST_CHAOS_ROUNDS=[0-9]+)? cargo test [^)"'\''[:cntrl:]]+' "$CLEAN_LOG" \
+            grep -oE 'CACHEY_DST_SEED=[0-9]+( CACHEY_DST_CHAOS_ROUNDS=[0-9]+)? cargo test [^)"'\''[:cntrl:]]{1,240}' "$CLEAN_LOG" \
               | awk '!seen[$0]++' || true
           )
+          REPRO_TOTAL=0
+          REPRO_SHOWN=""
+          if [ -n "$REPRO_CMDS" ]; then
+            REPRO_TOTAL=$(printf '%s\n' "$REPRO_CMDS" | wc -l | tr -d ' ')
+            REPRO_SHOWN=$(printf '%s\n' "$REPRO_CMDS" | head -n 25)
+          fi
+
+          EXCERPT_FILE="$RUNNER_TEMP/dst-excerpt.log"
+          if [ -s "$CLEAN_LOG" ]; then
+            tail -n 80 "$CLEAN_LOG" | perl -Mopen=:std,:encoding\(UTF-8\) -e '
+              my $buf = "";
+              while (my $line = <STDIN>) {
+                chomp $line;
+                if (length($line) > 2000) {
+                  $line = substr($line, 0, 2000) . " ... [line truncated]";
+                }
+                $buf .= "$line\n";
+              }
+              if (length($buf) > 32000) {
+                $buf = "[... log excerpt truncated to last 32000 chars ...]\n" . substr($buf, -32000);
+              }
+              print $buf;
+            ' > "$EXCERPT_FILE"
+          else
+            printf '(no test log captured)\n' > "$EXCERPT_FILE"
+          fi
 
           {
             echo "## Nightly DST soak failed"
@@ -118,11 +144,14 @@ jobs:
             echo "- **Run:** ${RUN_URL}"
             echo "- **Commit:** \`${COMMIT_SHA}\`"
             echo "- **Trigger:** \`${TRIGGER_EVENT}\`"
-            if [ -n "$REPRO_CMDS" ]; then
+            if [ -n "$REPRO_SHOWN" ]; then
               echo ""
               echo "### Reproduce"
               echo '```sh'
-              printf '%s\n' "$REPRO_CMDS"
+              printf '%s\n' "$REPRO_SHOWN"
+              if [ "$REPRO_TOTAL" -gt 25 ]; then
+                echo "# ... and $((REPRO_TOTAL - 25)) more failing seed(s); see full run log"
+              fi
               echo '```'
             else
               echo ""
@@ -133,11 +162,7 @@ jobs:
             echo "<summary>Last 80 lines of log output</summary>"
             echo ""
             echo '~~~~text'
-            if [ -s "$CLEAN_LOG" ]; then
-              tail -n 80 "$CLEAN_LOG"
-            else
-              echo "(no test log captured)"
-            fi
+            cat "$EXCERPT_FILE"
             echo '~~~~'
             echo ""
             echo "</details>"
