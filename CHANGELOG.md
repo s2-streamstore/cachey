@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/s2-streamstore/cachey/compare/0.23.0...0.24.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] add custom connector, optional server features, and DST suite ([#296](https://github.com/s2-streamstore/cachey/pull/296))
+- damped weighted rendezvous routing and streaming ingress accounting ([#295](https://github.com/s2-streamstore/cachey/pull/295))
+
 ## [0.23.0](https://github.com/s2-streamstore/cachey/compare/0.22.2...0.23.0) - 2026-12-26
 
 ### Added
