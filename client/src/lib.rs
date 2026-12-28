@@ -20,7 +20,7 @@ mod routing;
 mod test_util;
 mod transport;
 
-use std::{borrow::Cow, fmt, ops::Range, pin::Pin, sync::Arc, time::Duration};
+use std::{borrow::Cow, fmt, io, ops::Range, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 pub use cachey_common as common;
@@ -39,10 +39,15 @@ use http::{
     uri::{Authority, Parts as UriParts, PathAndQuery, Scheme},
 };
 use http_body::Body as _;
-use rand::RngExt as _;
+use rand::{RngExt as _, SeedableRng as _, TryRng as _, rngs::SysRng};
 use smallvec::SmallVec;
 use smol_str::SmolStrBuilder;
-use tokio::{sync::watch, task::JoinSet, time::Instant};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::watch,
+    task::JoinSet,
+    time::Instant,
+};
 use tokio_util::task::AbortOnDropHandle;
 
 pub use self::{
@@ -56,7 +61,7 @@ use self::{
     metrics::ProfileMetrics,
     pool::{ClientPool, RequestMode, with_deadline},
     routing::EndpointRouter,
-    transport::{EmptyBody, build_connector},
+    transport::{EmptyBody, StreamDialer, build_connector, erase_connector},
 };
 
 const MAX_STATS_BODY_BYTES: usize = 64 * 1024;
@@ -366,7 +371,7 @@ fn spawn_stats_monitor(
 ) -> AbortOnDropHandle<()> {
     let cadence = router.poll_interval();
     AbortOnDropHandle::new(tokio::spawn(async move {
-        let initial_delay = rand::rng().random_range(Duration::ZERO..cadence);
+        let initial_delay = random_initial_delay(cadence);
         let Some(mut next_poll) = Instant::now().checked_add(initial_delay) else {
             return;
         };
@@ -379,6 +384,7 @@ fn spawn_stats_monitor(
 
         loop {
             tokio::select! {
+                biased;
                 () = tokio::time::sleep_until(next_poll) => {
                     let round_start = Instant::now();
                     let endpoints = endpoints_rx.borrow_and_update().clone();
@@ -392,8 +398,8 @@ fn spawn_stats_monitor(
                     .await;
                     let current = endpoints_rx.borrow_and_update().clone();
                     prune(&current);
-                    normal_clients.evict_idle(idle_conn_timeout);
-                    high_priority_clients.evict_idle(idle_conn_timeout);
+                    normal_clients.evict_idle(&current, idle_conn_timeout);
+                    high_priority_clients.evict_idle(&current, idle_conn_timeout);
                     let Some(next) = round_start.checked_add(cadence) else {
                         break;
                     };
@@ -410,6 +416,15 @@ fn spawn_stats_monitor(
             }
         }
     }))
+}
+
+fn random_initial_delay(cadence: Duration) -> Duration {
+    let mut seed = [0u8; 32];
+    if SysRng.try_fill_bytes(&mut seed).is_err() {
+        return Duration::ZERO;
+    }
+    let mut rng = rand::rngs::StdRng::from_seed(seed);
+    rng.random_range(Duration::ZERO..cadence)
 }
 
 async fn poll_stats_round(
@@ -487,7 +502,37 @@ impl CacheyClient {
         config: ClientConfig,
         endpoints: watch::Receiver<Arc<Endpoints>>,
     ) -> Result<Self, ConfigError> {
-        Self::new_inner(config, endpoints, true)
+        Self::new_inner(config, endpoints, StreamDialer::Tcp, true)
+    }
+
+    /// Creates a client backed by a dynamic [`Endpoints`] watch channel and a custom async stream
+    /// connector instead of direct `tokio::net::TcpStream` dials.
+    ///
+    /// Each dial receives the target [`Endpoint`] verbatim and returns a connected byte stream.
+    /// TCP socket tuning (`TCP_NODELAY`, TCP keepalive, `TCP_USER_TIMEOUT`) is skipped for custom
+    /// streams, while HTTP/2 pooling, `/stats` polling, rendezvous hashing, load-aware routing,
+    /// [`Timeouts::connect`] enforcement, and endpoint demotion/failover work identically.
+    ///
+    /// [`ClientConfig::tls`] applies on top of the stream returned by `connector`: use
+    /// [`TlsMode::Plaintext`] for plaintext HTTP/2 prior-knowledge (`h2c`) or when `connector`
+    /// manages transport security itself, and [`TlsMode::Standard`],
+    /// [`TlsMode::InsecureSelfSigned`], or [`TlsMode::Custom`] to layer TLS 1.3 + `h2` ALPN over
+    /// the custom stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
+    pub fn new_with_connector<F, Fut, S>(
+        config: ClientConfig,
+        endpoints: watch::Receiver<Arc<Endpoints>>,
+        connector: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(Endpoint) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<S>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::new_inner(config, endpoints, erase_connector(connector), true)
     }
 
     /// Creates a client targeting a static list of Cachey endpoints.
@@ -503,18 +548,54 @@ impl CacheyClient {
         Self::new(config, rx)
     }
 
+    /// Creates a client targeting a static list of Cachey endpoints using a custom async stream
+    /// connector. See [`Self::new_with_connector`] for connector and [`TlsMode`] semantics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
+    pub fn from_static_with_connector<F, Fut, S>(
+        config: ClientConfig,
+        endpoints: impl IntoIterator<Item = Endpoint>,
+        connector: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(Endpoint) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<S>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (_tx, rx) = watch::channel(Arc::new(Endpoints::new(endpoints)));
+        Self::new_with_connector(config, rx, connector)
+    }
+
     #[cfg(test)]
     pub(crate) fn from_static_without_monitor(
         config: ClientConfig,
         endpoints: impl IntoIterator<Item = Endpoint>,
     ) -> Result<Self, ConfigError> {
         let (_tx, rx) = watch::channel(Arc::new(Endpoints::new(endpoints)));
-        Self::new_inner(config, rx, false)
+        Self::new_inner(config, rx, StreamDialer::Tcp, false)
+    }
+
+    #[cfg(test)]
+    fn from_static_with_connector_without_monitor<F, Fut, S>(
+        config: ClientConfig,
+        endpoints: impl IntoIterator<Item = Endpoint>,
+        connector: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(Endpoint) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<S>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (_tx, rx) = watch::channel(Arc::new(Endpoints::new(endpoints)));
+        Self::new_inner(config, rx, erase_connector(connector), false)
     }
 
     fn new_inner(
         config: ClientConfig,
         endpoints: watch::Receiver<Arc<Endpoints>>,
+        dialer: StreamDialer,
         spawn_monitor: bool,
     ) -> Result<Self, ConfigError> {
         config.timeouts.validate().map_err(ConfigError::Invalid)?;
@@ -534,7 +615,7 @@ impl CacheyClient {
             return Err(ConfigError::Invalid("idle_conn_timeout must be positive"));
         }
 
-        let connector = build_connector(config.tls)?;
+        let connector = build_connector(config.tls, dialer)?;
         describe();
         let normal_clients = Arc::new(ClientPool::new(
             Priority::Normal,
@@ -2588,5 +2669,201 @@ mod tests {
             "{err:?}"
         );
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    fn spawn_duplex_h2c_server(
+        tag: &'static str,
+        hits: Arc<AtomicUsize>,
+    ) -> tokio::io::DuplexStream {
+        use hyper::{server::conn::http2 as server_h2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                let hits = Arc::clone(&hits);
+                async move {
+                    if req.uri().path() == cachey_common::STATS_PATH {
+                        let body = serde_json::to_vec(&Stats {
+                            egress_throughput_10s_bps: 128.0,
+                            ingress_throughput_10s_bps: 64.0,
+                            response_memory_utilization: ResponseMemoryUtilization {
+                                normal: 0.25,
+                                high: 0.10,
+                            },
+                        })
+                        .unwrap();
+                        return Ok::<_, Infallible>(full_resp(StatusCode::OK, body));
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, Infallible>(partial_resp(tag))
+                }
+            });
+            let _ = server_h2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await;
+        });
+        client_io
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_connector_supports_fetch_stats_and_connect_demotion() {
+        use std::sync::atomic::AtomicU8;
+
+        const MODE_OK: u8 = 0;
+        const MODE_REFUSE: u8 = 1;
+        const MODE_HANG: u8 = 2;
+
+        let ep_a: Endpoint = "cachey-0:4242".parse().unwrap();
+        let ep_b: Endpoint = "cachey-1:4242".parse().unwrap();
+        let mode_a = Arc::new(AtomicU8::new(MODE_OK));
+        let dials_a = Arc::new(AtomicUsize::new(0));
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_secs(1),
+                    stats: Duration::from_secs(1),
+                },
+                ..ClientConfig::default()
+            },
+            [ep_a.clone(), ep_b.clone()],
+            {
+                let ep_a = ep_a.clone();
+                let mode_a = Arc::clone(&mode_a);
+                let dials_a = Arc::clone(&dials_a);
+                let hits_a = Arc::clone(&hits_a);
+                let hits_b = Arc::clone(&hits_b);
+                move |endpoint: Endpoint| {
+                    let is_a = endpoint == ep_a;
+                    let mode = mode_a.load(Ordering::SeqCst);
+                    let dials_a = Arc::clone(&dials_a);
+                    let hits = Arc::clone(if is_a { &hits_a } else { &hits_b });
+                    async move {
+                        if is_a {
+                            dials_a.fetch_add(1, Ordering::SeqCst);
+                            if mode == MODE_REFUSE {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionRefused,
+                                    "simulated partition",
+                                ));
+                            }
+                            if mode == MODE_HANG {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        Ok(spawn_duplex_h2c_server(
+                            if is_a { "from-a" } else { "from-b" },
+                            hits,
+                        ))
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        let key_a = find_primary_key(&client, "sim", &ep_a, Priority::Normal);
+        let fetch = || client.fetch(&profile, &key_a, 0..6, FetchHints::default());
+
+        let digest_a = xxh3_64(b"from-a");
+        let got = client
+            .fetch_verified::<_, Xxh3Digest>(
+                &profile,
+                &key_a,
+                0..6,
+                &digest_a,
+                FetchHints::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), b"from-a");
+        let stats = client
+            .poll_stats(&ep_a, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!((stats.egress_throughput_10s_bps - 128.0).abs() < f64::EPSILON);
+
+        // Connect refusal fails over to peer and demotes ep_a so subsequent fetches skip it.
+        client.normal_clients.clear();
+        mode_a.store(MODE_REFUSE, Ordering::SeqCst);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
+        assert_eq!(
+            client.router.routing(&ep_a, Priority::Normal),
+            EndpointRouting::Failed
+        );
+        let dials_after_refuse = dials_a.load(Ordering::SeqCst);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
+        assert_eq!(dials_a.load(Ordering::SeqCst), dials_after_refuse);
+
+        // Healthy /stats recovers ep_a; a stalled custom dial trips connect timeout and demotes.
+        mode_a.store(MODE_OK, Ordering::SeqCst);
+        client
+            .poll_stats(&ep_a, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.router.routing(&ep_a, Priority::Normal),
+            EndpointRouting::Reachable(1.0)
+        );
+
+        client.normal_clients.clear();
+        mode_a.store(MODE_HANG, Ordering::SeqCst);
+        let start = Instant::now();
+        assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+        assert_eq!(
+            client.router.routing(&ep_a, Priority::Normal),
+            EndpointRouting::Failed
+        );
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn custom_connector_layers_tls_when_configured() {
+        use hyper::{server::conn::http2 as server_h2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        use crate::test_util::test_tls_acceptor;
+
+        let (acceptor, _cert_der) = test_tls_acceptor();
+        let tls_ep: Endpoint = "localhost:8443".parse().unwrap();
+        let client = CacheyClient::from_static_with_connector(
+            ClientConfig {
+                tls: TlsMode::InsecureSelfSigned,
+                ..ClientConfig::default()
+            },
+            [tls_ep],
+            move |_endpoint| {
+                let acceptor = acceptor.clone();
+                async move {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(server_io).await else {
+                            return;
+                        };
+                        let svc = service_fn(|_req| async {
+                            Ok::<_, Infallible>(partial_resp("tls-duplex"))
+                        });
+                        let _ = server_h2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                    Ok(client_io)
+                }
+            },
+        )
+        .unwrap();
+        let profile = Profile::new("tls-sim", ["r0"]).unwrap();
+        let got = client
+            .fetch(&profile, "k-tls", 0..10, FetchHints::default())
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), b"tls-duplex");
     }
 }

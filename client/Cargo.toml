@@ -43,7 +43,7 @@ hyper = { workspace = true, features = ["http2", "server"] }
 proptest = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 rstest = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

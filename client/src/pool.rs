@@ -772,13 +772,24 @@ impl ClientPool {
     }
 
     pub(crate) fn clear(&self) {
+        let mut keys: SmallVec<[Endpoint; 4]> = self
+            .endpoints
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        keys.sort_unstable();
+        for key in keys {
+            self.endpoints.remove(&key);
+        }
         self.endpoints.clear();
     }
 
-    pub(crate) fn evict_idle(&self, max_idle: Duration) {
+    pub(crate) fn evict_idle(&self, endpoints: &Endpoints, max_idle: Duration) {
         let now = Instant::now();
-        for entry in &self.endpoints {
-            entry.value().evict_idle(now, max_idle);
+        for endpoint in endpoints.iter() {
+            if let Some(group) = self.endpoints.get(endpoint) {
+                group.evict_idle(now, max_idle);
+            }
         }
     }
 
@@ -849,11 +860,11 @@ mod tests {
         TransportError, build_uri,
         endpoints::{Endpoint, Endpoints},
         test_util::{full_resp, spawn_h2, test_tls_acceptor},
-        transport::{EmptyBody, TlsMode, build_connector},
+        transport::{EmptyBody, StreamDialer, TlsMode, build_connector},
     };
 
     fn test_pool(config: PoolConfig) -> Arc<ClientPool> {
-        let connector = build_connector(TlsMode::InsecureSelfSigned).unwrap();
+        let connector = build_connector(TlsMode::InsecureSelfSigned, StreamDialer::Tcp).unwrap();
         Arc::new(ClientPool::new(
             Priority::High,
             config,
@@ -1224,13 +1235,14 @@ mod tests {
         ping(&pool, &srv.endpoint, RequestMode::Fetch, "/ping").await;
         assert_eq!(pool.ready_slot_count(&srv.endpoint), 1);
 
+        let endpoints = Endpoints::new([srv.endpoint.clone()]);
         tokio::time::pause();
         advance(Duration::from_secs(3)).await;
-        pool.evict_idle(Duration::from_secs(5));
+        pool.evict_idle(&endpoints, Duration::from_secs(5));
         assert_eq!(pool.ready_slot_count(&srv.endpoint), 1);
 
         advance(Duration::from_secs(3)).await;
-        pool.evict_idle(Duration::from_secs(5));
+        pool.evict_idle(&endpoints, Duration::from_secs(5));
         assert_eq!(pool.ready_slot_count(&srv.endpoint), 0);
 
         let group = pool.endpoint_group(&srv.endpoint);
