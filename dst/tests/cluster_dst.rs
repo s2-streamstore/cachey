@@ -81,7 +81,15 @@ fn deterministic_cluster_simulation() {
                 h3.join().expect("seed 3 thread"),
             )
         });
-        assert!(!run1a.is_empty(), "simulation transcript must not be empty");
+        assert!(
+            run1a.len() > 1,
+            "simulation transcript must include outcomes"
+        );
+        assert!(
+            run1a[0].starts_with("seed="),
+            "expected seed banner on line 0, got {:?}",
+            run1a[0]
+        );
         assert_eq!(
             run1a,
             run1b,
@@ -90,9 +98,21 @@ fn deterministic_cluster_simulation() {
             run1b.join("\n"),
         );
 
-        assert_ne!(run1a, run2, "distinct seeds 1 and 2 must diverge");
-        assert_ne!(run1a, run3, "distinct seeds 1 and 3 must diverge");
-        assert_ne!(run2, run3, "distinct seeds 2 and 3 must diverge");
+        assert_ne!(
+            &run1a[1..],
+            &run2[1..],
+            "distinct seeds 1 and 2 must diverge in simulation outcomes"
+        );
+        assert_ne!(
+            &run1a[1..],
+            &run3[1..],
+            "distinct seeds 1 and 3 must diverge in simulation outcomes"
+        );
+        assert_ne!(
+            &run2[1..],
+            &run3[1..],
+            "distinct seeds 2 and 3 must diverge in simulation outcomes"
+        );
     }
 }
 

@@ -39,6 +39,16 @@ pub(crate) enum RequestMode {
     Probe,
 }
 
+pub(crate) trait ResponseError {
+    fn transport_error(&self) -> Option<&TransportError>;
+}
+
+impl ResponseError for () {
+    fn transport_error(&self) -> Option<&TransportError> {
+        None
+    }
+}
+
 type SharedDialOutcome = Result<(u64, H2Sender), Arc<TransportError>>;
 
 struct ReadyConn {
@@ -68,6 +78,7 @@ enum SlotState {
     Ready {
         generation: u64,
         opened_at: Instant,
+        timed_out: bool,
         conn: ReadyConn,
     },
 }
@@ -213,6 +224,7 @@ impl EndpointState {
             slot.state = SlotState::Ready {
                 generation,
                 opened_at: now,
+                timed_out: false,
                 conn: ReadyConn::new(sender, metrics),
             };
             self.spill_cooldown_until = None;
@@ -301,12 +313,29 @@ impl EndpointState {
         evicted
     }
 
-    fn retire_ready(&mut self) -> SmallVec<[ReadyConn; 4]> {
+    fn set_timed_out(&mut self, idx: usize, generation: u64, value: bool) {
+        if let SlotState::Ready {
+            generation: g,
+            timed_out,
+            ..
+        } = &mut self.slots[idx].state
+            && *g == generation
+        {
+            *timed_out = value;
+        }
+    }
+
+    fn retire_timed_out(&mut self) -> SmallVec<[ReadyConn; 4]> {
         let mut retired = SmallVec::new();
         for slot in &mut self.slots {
-            if matches!(slot.state, SlotState::Ready { .. })
-                && let SlotState::Ready { conn, .. } =
-                    std::mem::replace(&mut slot.state, SlotState::Idle)
+            if matches!(
+                slot.state,
+                SlotState::Ready {
+                    timed_out: true,
+                    ..
+                }
+            ) && let SlotState::Ready { conn, .. } =
+                std::mem::replace(&mut slot.state, SlotState::Idle)
             {
                 retired.push(conn);
             }
@@ -427,6 +456,10 @@ impl EndpointSlotGroup {
                 );
             }
         }
+    }
+
+    fn set_slot_timed_out(&self, idx: usize, generation: u64, value: bool) {
+        self.state.lock().set_timed_out(idx, generation, value);
     }
 
     fn evict_idle(&self, now: Instant, max_idle: Duration) {
@@ -702,13 +735,15 @@ impl ClientPool {
         &self,
         lease: &mut SlotLease,
         initial: CheckoutHandle,
+        used_generation: &mut Option<u64>,
         build_req: impl Fn(&Authority, Scheme) -> http::Request<EmptyBody>,
-    ) -> Result<http::Response<hyper::body::Incoming>, TransportError> {
+    ) -> Result<(u64, http::Response<hyper::body::Incoming>), TransportError> {
         let scheme = self.dial_ctx.connector.scheme();
         let mut req = build_req(&lease.group.target.authority, scheme.clone());
         let mut next_handle = Some(initial);
         let max_retries = self.config.max_conns;
         for attempt in 0..=max_retries {
+            *used_generation = None;
             let handle = match next_handle.take() {
                 Some(handle) => handle,
                 None => self.reselect_for_retry(lease),
@@ -720,8 +755,12 @@ impl ClientPool {
                     (generation, sender, false)
                 }
             };
+            *used_generation = Some(generation);
             match sender.try_send_request(req).await {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    lease.group.set_slot_timed_out(lease.idx, generation, false);
+                    return Ok((generation, resp));
+                }
                 Err(mut try_err) => {
                     let retryable = try_err.message().is_some()
                         || is_retryable_h2_error(try_err.error(), reused);
@@ -765,18 +804,55 @@ impl ClientPool {
         handle_resp: impl FnOnce(http::Response<hyper::body::Incoming>, Option<Instant>) -> Fut,
     ) -> Result<Result<T, E>, TransportError>
     where
+        E: ResponseError,
         Fut: Future<Output = Result<T, E>>,
     {
         let deadline = Instant::now().checked_add(timeout);
         let (mut lease, initial) =
             self.checkout_slot(endpoint, expected_bytes, mode == RequestMode::Fetch);
-        let resp = match with_deadline(deadline, self.send_on_slot(&mut lease, initial, build_req))
-            .await
+        let mut used_generation = None;
+        let (generation, resp) = if let Ok(res) = with_deadline(
+            deadline,
+            self.send_on_slot(&mut lease, initial, &mut used_generation, build_req),
+        )
+        .await
         {
-            Ok(res) => res?,
-            Err(_) => return Err(TransportError::RequestTimeout(timeout)),
+            res?
+        } else {
+            if let Some(generation) = used_generation {
+                match mode {
+                    RequestMode::Probe => {
+                        lease.group.invalidate_slot(lease.idx, generation, None);
+                    }
+                    RequestMode::Fetch => {
+                        lease.group.set_slot_timed_out(lease.idx, generation, true);
+                    }
+                }
+            }
+            return Err(TransportError::RequestTimeout(timeout));
         };
-        Ok(handle_resp(resp, deadline).await)
+        let outcome = handle_resp(resp, deadline).await;
+        if let Err(err) = &outcome
+            && let Some(transport_err) = err.transport_error()
+        {
+            match transport_err {
+                TransportError::RequestTimeout(_) => match mode {
+                    RequestMode::Probe => {
+                        lease.group.invalidate_slot(lease.idx, generation, None);
+                    }
+                    RequestMode::Fetch => {
+                        lease.group.set_slot_timed_out(lease.idx, generation, true);
+                    }
+                },
+                TransportError::Hyper(hyper_err) if !is_per_stream_reset(hyper_err) => {
+                    lease
+                        .group
+                        .invalidate_slot(lease.idx, generation, Some(hyper_err));
+                }
+                _ => {}
+            }
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn retain_endpoints(&self, endpoints: &Endpoints) {
@@ -806,11 +882,11 @@ impl ClientPool {
         }
     }
 
-    pub(crate) fn retire_endpoint(&self, endpoint: &Endpoint) {
+    pub(crate) fn retire_timed_out(&self, endpoint: &Endpoint) {
         let Some(group) = self.endpoints.get(endpoint) else {
             return;
         };
-        let retired = group.state.lock().retire_ready();
+        let retired = group.state.lock().retire_timed_out();
         drop(retired);
     }
 
