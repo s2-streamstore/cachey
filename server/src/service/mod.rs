@@ -1,5 +1,6 @@
+#[cfg(feature = "server")]
+use std::net::SocketAddr;
 use std::{
-    net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     ops::{Range, RangeInclusive},
     sync::Arc,
@@ -16,7 +17,7 @@ use backend::ErasedBackend;
 pub use backend::RegisteredBackend;
 pub(crate) mod metrics;
 mod response_memory;
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod response_memory_tests;
 mod throughput;
 pub use metrics::EntryRequestType;
@@ -301,7 +302,7 @@ pub struct CacheyService {
     ingress_throughput: Arc<Mutex<SlidingThroughput>>,
     egress_throughput: Arc<Mutex<SlidingThroughput>>,
     kind_metrics: Arc<metrics::KindMetricsCache>,
-    server_handle: axum_server::Handle<SocketAddr>,
+    connection_count: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
 }
 
 pub(crate) struct SingleEntryFetch {
@@ -489,11 +490,27 @@ impl FetchPlan {
 }
 
 impl CacheyService {
-    /// Builds a cache service.
+    /// Builds a cache service bound to an `axum_server` handle for active connection count
+    /// metrics.
+    ///
+    /// Embedders serving [`Self::into_router`] over a custom listener (or compiling without the
+    /// `server` feature) can use [`Self::from_config`] and optionally
+    /// [`Self::with_connection_counter`].
+    #[cfg(feature = "server")]
     pub fn new(
-        mut config: ServiceConfig,
+        config: ServiceConfig,
         server_handle: axum_server::Handle<SocketAddr>,
     ) -> Result<Self> {
+        Self::from_config(config).map(|service| {
+            service.with_connection_counter(move || server_handle.connection_count())
+        })
+    }
+
+    /// Builds a cache service without tying it to `axum_server`.
+    ///
+    /// With `CacheConfig { disk_cache: None, ttl: None, .. }` and without installing the global
+    /// Prometheus exporter, `CacheyService` spawns no OS threads or `spawn_blocking` tasks.
+    pub fn from_config(mut config: ServiceConfig) -> Result<Self> {
         eyre::ensure!(
             !config.backends.is_empty(),
             "At least one backend is required"
@@ -582,8 +599,19 @@ impl CacheyService {
             ingress_throughput,
             egress_throughput,
             kind_metrics: Arc::new(metrics::KindMetricsCache::default()),
-            server_handle,
+            connection_count: None,
         })
+    }
+
+    /// Attaches a callback reporting the current number of active HTTP connections for the
+    /// `cachey_connections` gauge recorded by [`Self::observe_metrics`].
+    #[must_use]
+    pub fn with_connection_counter(
+        mut self,
+        counter: impl Fn() -> usize + Send + Sync + 'static,
+    ) -> Self {
+        self.connection_count = Some(Arc::new(counter));
+        self
     }
 
     pub(crate) fn kind_metrics(&self, kind: &ObjectKind) -> metrics::KindMetricsHandle {
@@ -630,7 +658,9 @@ impl CacheyService {
             metrics::observe_throughput(direction, &windowed_bps);
         }
 
-        metrics::set_connection_count(self.server_handle.connection_count());
+        if let Some(count) = &self.connection_count {
+            metrics::set_connection_count(count());
+        }
         metrics::observe_download_memory(&self.backends.download_resources.download_memory());
         metrics::observe_response_memory(&self.response_admission.memory_stats());
         self.cache.observe_metrics();
@@ -639,10 +669,10 @@ impl CacheyService {
     /// Refreshes scrape-time gauges and renders the Prometheus text served at `/metrics` from
     /// Cachey's installed `metrics` exporter.
     ///
-    /// Returns empty bytes unless Cachey's exporter was installed via [`crate::metrics::builder`]
-    /// or [`crate::server::run`] / [`crate::server::run_with_backends`]. Embedders using their own
-    /// `metrics` recorder should call [`Self::observe_metrics`] before rendering from their own
-    /// exporter.
+    /// Returns empty bytes unless Cachey's exporter was installed via `cachey::metrics::builder`
+    /// or `cachey::server::run` / `cachey::server::run_with_backends` (requires the `prometheus`
+    /// feature). Embedders using their own `metrics` recorder should call [`Self::observe_metrics`]
+    /// before rendering from their own exporter.
     #[must_use]
     pub fn metrics_text(&self) -> Bytes {
         self.observe_metrics();
@@ -1160,10 +1190,11 @@ async fn fetch_single_reserved(
 }
 
 fn now() -> u32 {
-    std::time::SystemTime::now()
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as u32
+        .unwrap_or_default()
+        .as_secs();
+    u32::try_from(secs).unwrap_or(u32::MAX).max(1)
 }
 
 #[cfg(test)]
@@ -1178,24 +1209,37 @@ mod tests {
         time::Duration,
     };
 
+    #[cfg(feature = "s3")]
     use aws_config::BehaviorVersion;
+    #[cfg(feature = "s3")]
     use aws_sdk_s3::config::{Credentials, Region};
+    #[cfg(any(feature = "s3", feature = "prometheus"))]
+    use axum::Router;
+    use axum::http::StatusCode;
+    #[cfg(feature = "s3")]
     use axum::{
-        Router,
         extract::{Path, State},
-        http::{HeaderMap, StatusCode},
+        http::HeaderMap,
         routing::get,
     };
     use bytes::Bytes;
     use bytesize::ByteSize;
     use futures::TryStreamExt;
 
+    #[cfg(feature = "s3")]
+    use super::CachedEntry;
+    #[cfg(feature = "s3")]
+    use super::MAX_OBJECT_SIZE;
+    #[cfg(feature = "prometheus")]
+    use super::metrics;
     use super::{
-        CachedEntry, CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, RegisteredBackend,
-        ResponseLimits, ServiceConfig, ServiceError, metrics, pagerange,
+        CacheyService, FetchRequest, PAGE_SIZE, RegisteredBackend, ResponseLimits, ServiceConfig,
+        ServiceError, pagerange,
     };
+    #[cfg(feature = "s3")]
+    use crate::cache::{CacheKey, CacheValue};
     use crate::{
-        cache::{CacheConfig, CacheKey, CacheTier, CacheValue},
+        cache::{CacheConfig, CacheTier},
         object_store::{
             Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, PrepareRequest,
             ReadRequest, ReplicaLimits,
@@ -1203,6 +1247,7 @@ mod tests {
         types::{Checksum, ObjectKey, ObjectKind, Priority, ReplicaList, ReplicaName},
     };
 
+    #[cfg(feature = "s3")]
     #[derive(Debug, Clone)]
     struct MockS3State {
         expected_bucket: String,
@@ -1212,6 +1257,7 @@ mod tests {
         response_delay: Duration,
     }
 
+    #[cfg(feature = "s3")]
     async fn mock_get_object(
         State(state): State<Arc<MockS3State>>,
         Path((bucket, key)): Path<(String, String)>,
@@ -1242,6 +1288,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "s3")]
     async fn spawn_mock_s3_server(
         bucket: &ReplicaName,
         key: &ObjectKey,
@@ -1263,6 +1310,7 @@ mod tests {
         (endpoint, request_count, handle)
     }
 
+    #[cfg(feature = "s3")]
     async fn serve_mock_s3(app: Router) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1274,6 +1322,7 @@ mod tests {
         (endpoint, handle)
     }
 
+    #[cfg(feature = "s3")]
     fn service(endpoint: &str, memory_size: ByteSize) -> CacheyService {
         service_with_backends(
             memory_size,
@@ -1286,20 +1335,18 @@ mod tests {
         memory_size: ByteSize,
         backends: Vec<RegisteredBackend>,
     ) -> eyre::Result<CacheyService> {
-        CacheyService::new(
-            ServiceConfig {
-                backends,
-                cache: CacheConfig {
-                    memory_size,
-                    ..CacheConfig::default()
-                },
-                download_limits: DownloadLimits::default(),
-                response_limits: ResponseLimits::default(),
+        CacheyService::from_config(ServiceConfig {
+            backends,
+            cache: CacheConfig {
+                memory_size,
+                ..CacheConfig::default()
             },
-            axum_server::Handle::new(),
-        )
+            download_limits: DownloadLimits::default(),
+            response_limits: ResponseLimits::default(),
+        })
     }
 
+    #[cfg(feature = "s3")]
     fn mock_s3_client(endpoint: &str) -> aws_sdk_s3::Client {
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
@@ -1340,21 +1387,18 @@ mod tests {
     #[test]
     fn service_requires_download_memory_for_a_full_page() {
         for max_inflight_bytes in [PAGE_SIZE - 1, PAGE_SIZE] {
-            let result = CacheyService::new(
-                ServiceConfig {
-                    backends: vec![RegisteredBackend::new("archive", TestBackend::default())],
-                    cache: CacheConfig {
-                        memory_size: ByteSize::mib(16),
-                        ..CacheConfig::default()
-                    },
-                    download_limits: DownloadLimits {
-                        max_inflight_bytes,
-                        ..DownloadLimits::default()
-                    },
-                    response_limits: ResponseLimits::default(),
+            let result = CacheyService::from_config(ServiceConfig {
+                backends: vec![RegisteredBackend::new("archive", TestBackend::default())],
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(16),
+                    ..CacheConfig::default()
                 },
-                axum_server::Handle::new(),
-            );
+                download_limits: DownloadLimits {
+                    max_inflight_bytes,
+                    ..DownloadLimits::default()
+                },
+                response_limits: ResponseLimits::default(),
+            });
             if max_inflight_bytes < PAGE_SIZE {
                 assert!(
                     result
@@ -1380,6 +1424,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "s3", feature = "prometheus"))]
     #[tokio::test]
     async fn full_address_space_records_all_pages() {
         crate::metrics::ensure_installed();
@@ -1407,6 +1452,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn pages_must_agree_with_the_first_delivered_object_size() {
         let kind = ObjectKind::new("size-consistency").unwrap();
@@ -1478,6 +1524,7 @@ mod tests {
     /// A size its replica disagrees with fails the read without shortening the cached page.
     /// A range past a known size fails without a download, and one past the actual end is
     /// unsatisfiable whatever size was passed.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn object_size_must_match_the_replica_but_never_shortens_a_page() {
         let kind = ObjectKind::new("object-size").unwrap();
@@ -1538,6 +1585,7 @@ mod tests {
     /// Reads share an entry only for the same range, so an exact read is cached apart from
     /// the page holding it, while an exact read of a whole page shares the page's entry and
     /// is checked against the size its replica reported.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn reads_share_an_entry_only_for_the_same_range() {
         let kind = ObjectKind::new("exact-reads").unwrap();
@@ -1613,6 +1661,7 @@ mod tests {
         server_handle.abort();
     }
 
+    #[cfg(all(feature = "s3", feature = "prometheus"))]
     #[tokio::test]
     async fn concurrent_reads_with_different_replica_orders_share_one_download() {
         crate::metrics::ensure_installed();
@@ -1693,6 +1742,7 @@ mod tests {
         server_handle.abort();
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn rejects_known_object_size_exceeding_max_object_size() {
         let service = service("http://unused.invalid", ByteSize::mib(16));
@@ -1723,6 +1773,7 @@ mod tests {
         ));
     }
 
+    #[cfg(all(feature = "s3", feature = "server"))]
     async fn spawn_http2_service(
         replica: &ReplicaName,
         object: &ObjectKey,
@@ -1749,6 +1800,7 @@ mod tests {
         (addr, server_handle, s3_handle)
     }
 
+    #[cfg(all(feature = "s3", feature = "server"))]
     #[tokio::test]
     async fn http2_single_chunk_omits_trailers_and_multi_page_includes_them() {
         use http_body::Body as _;
@@ -1821,6 +1873,7 @@ mod tests {
         s3_handle.abort();
     }
 
+    #[cfg(all(feature = "s3", feature = "server"))]
     #[tokio::test]
     async fn http2_early_eof_multi_page_range_omits_trailers() {
         use http_body::Body as _;
@@ -1881,6 +1934,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(all(feature = "s3", feature = "prometheus"))]
     #[tokio::test]
     async fn s3_applies_retry_overrides_and_validates_headers_on_hits() {
         use axum::response::IntoResponse as _;
@@ -1957,6 +2011,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(all(feature = "s3", feature = "prometheus"))]
     #[tokio::test]
     async fn named_s3_clients_use_distinct_endpoints_and_share_cache_fills() {
         use http_body_util::BodyExt as _;
@@ -2019,11 +2074,13 @@ mod tests {
         archive_server.abort();
     }
 
+    #[cfg(feature = "prometheus")]
     #[tokio::test]
     async fn metrics_facade_exports_cachey_and_custom_metrics_together() -> eyre::Result<()> {
         crate::metrics::ensure_installed();
         let fetch = RegisteredBackend::new("fetch", TestBackend::default());
-        let service = service_with_backends(ByteSize::mib(16), vec![fetch])?;
+        let service =
+            service_with_backends(ByteSize::mib(16), vec![fetch])?.with_connection_counter(|| 0);
         metrics::fetch_request_bytes(&ObjectKind::new("test").unwrap(), 42);
         ::metrics::counter!("custom_backend_retries_total", "backend" => "fetch").increment(3);
         let snapshot = service.metrics_text();
@@ -2073,6 +2130,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prometheus")]
     #[tokio::test]
     async fn default_backend_shares_replica_metrics_across_kinds_and_supports_isolated_observe() {
         use http_body_util::BodyExt as _;
@@ -2334,6 +2392,7 @@ mod tests {
         assert_eq!(chunks[1].data.as_ref(), &[2]);
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn fetch_single_chunk_egress_counts_only_polled_bodies() {
         use http_body_util::BodyExt as _;
@@ -2592,6 +2651,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prometheus")]
     #[tokio::test]
     async fn per_backend_timeouts_deprioritize_cold_replica_without_affecting_default_backend() {
         use std::collections::HashMap;
@@ -2680,40 +2740,37 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let native_calls = Arc::new(AtomicUsize::new(0));
-        let service = CacheyService::new(
-            ServiceConfig {
-                backends: vec![
-                    RegisteredBackend::new(
-                        "s3",
-                        GatedBackend {
-                            entered: Arc::clone(&entered),
-                            release: Arc::clone(&release),
-                            calls: Arc::new(AtomicUsize::new(0)),
-                        },
-                    ),
-                    RegisteredBackend::new(
-                        "native",
-                        GatedBackend {
-                            entered: Arc::new(tokio::sync::Notify::new()),
-                            release: Arc::new(tokio::sync::Notify::new()),
-                            calls: Arc::clone(&native_calls),
-                        },
-                    )
-                    .with_replica_timeout(Duration::from_millis(40))
-                    .with_download_timeout(Duration::from_millis(40)),
-                ],
-                cache: CacheConfig {
-                    memory_size: ByteSize::mib(16),
-                    ..CacheConfig::default()
-                },
-                download_limits: DownloadLimits {
-                    max_inflight_requests: 1,
-                    ..DownloadLimits::default()
-                },
-                response_limits: ResponseLimits::default(),
+        let service = CacheyService::from_config(ServiceConfig {
+            backends: vec![
+                RegisteredBackend::new(
+                    "s3",
+                    GatedBackend {
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    },
+                ),
+                RegisteredBackend::new(
+                    "native",
+                    GatedBackend {
+                        entered: Arc::new(tokio::sync::Notify::new()),
+                        release: Arc::new(tokio::sync::Notify::new()),
+                        calls: Arc::clone(&native_calls),
+                    },
+                )
+                .with_replica_timeout(Duration::from_millis(40))
+                .with_download_timeout(Duration::from_millis(40)),
+            ],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(16),
+                ..CacheConfig::default()
             },
-            axum_server::Handle::new(),
-        )
+            download_limits: DownloadLimits {
+                max_inflight_requests: 1,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits::default(),
+        })
         .unwrap();
 
         let s3_task = tokio::spawn(
@@ -2755,26 +2812,23 @@ mod tests {
             Duration::from_millis(250),
             Duration::ZERO,
         ]);
-        let service = CacheyService::new(
-            ServiceConfig {
-                backends: vec![
-                    RegisteredBackend::new("s3", no_hedge_backend).with_hedge_budget_percent(0),
-                    RegisteredBackend::new("native", hedged_backend)
-                        .with_replica_timeout(Duration::from_millis(500))
-                        .with_hedge_budget_percent(100),
-                ],
-                cache: CacheConfig {
-                    memory_size: ByteSize::mib(16),
-                    ..CacheConfig::default()
-                },
-                download_limits: DownloadLimits {
-                    hedge_budget_percent: 0,
-                    ..DownloadLimits::default()
-                },
-                response_limits: ResponseLimits::default(),
+        let service = CacheyService::from_config(ServiceConfig {
+            backends: vec![
+                RegisteredBackend::new("s3", no_hedge_backend).with_hedge_budget_percent(0),
+                RegisteredBackend::new("native", hedged_backend)
+                    .with_replica_timeout(Duration::from_millis(500))
+                    .with_hedge_budget_percent(100),
+            ],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(16),
+                ..CacheConfig::default()
             },
-            axum_server::Handle::new(),
-        )
+            download_limits: DownloadLimits {
+                hedge_budget_percent: 0,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits::default(),
+        })
         .unwrap();
 
         for (backend, calls, expected_calls) in
@@ -2840,22 +2894,19 @@ mod tests {
             )
             .with_hedge_budget_percent(0)
         };
-        let service = CacheyService::new(
-            ServiceConfig {
-                backends: vec![
-                    backend("zero_margin").with_replica_locality_margin(Duration::ZERO),
-                    backend("s3"),
-                    backend("native").with_replica_locality_margin(Duration::from_millis(10)),
-                ],
-                cache: CacheConfig {
-                    memory_size: ByteSize::mib(16),
-                    ..CacheConfig::default()
-                },
-                download_limits: DownloadLimits::default(),
-                response_limits: ResponseLimits::default(),
+        let service = CacheyService::from_config(ServiceConfig {
+            backends: vec![
+                backend("zero_margin").with_replica_locality_margin(Duration::ZERO),
+                backend("s3"),
+                backend("native").with_replica_locality_margin(Duration::from_millis(10)),
+            ],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(16),
+                ..CacheConfig::default()
             },
-            axum_server::Handle::new(),
-        )
+            download_limits: DownloadLimits::default(),
+            response_limits: ResponseLimits::default(),
+        })
         .unwrap();
 
         let fetch = |backend: &'static str, key: &str, replicas: &[&str]| {
@@ -2963,18 +3014,15 @@ mod tests {
                 "between 0 and 99",
             ),
         ] {
-            let result = CacheyService::new(
-                ServiceConfig {
-                    backends: vec![RegisteredBackend::new("s3", TestBackend::default())],
-                    cache: CacheConfig {
-                        memory_size: ByteSize::mib(16),
-                        ..CacheConfig::default()
-                    },
-                    download_limits: DownloadLimits::default(),
-                    response_limits,
+            let result = CacheyService::from_config(ServiceConfig {
+                backends: vec![RegisteredBackend::new("s3", TestBackend::default())],
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(16),
+                    ..CacheConfig::default()
                 },
-                axum_server::Handle::new(),
-            );
+                download_limits: DownloadLimits::default(),
+                response_limits,
+            });
             assert!(
                 result.is_err_and(|error| error.to_string().contains(expected)),
                 "{response_limits:?}"
@@ -2985,15 +3033,12 @@ mod tests {
     #[test]
     fn service_validates_high_priority_reserve_only_when_both_priorities_exist() {
         let build = |backends, cache, download_limits, response_limits| {
-            CacheyService::new(
-                ServiceConfig {
-                    cache,
-                    download_limits,
-                    response_limits,
-                    backends,
-                },
-                axum_server::Handle::new(),
-            )
+            CacheyService::from_config(ServiceConfig {
+                cache,
+                download_limits,
+                response_limits,
+                backends,
+            })
         };
         let cache_16 = || CacheConfig {
             memory_size: ByteSize::mib(16),
@@ -3079,32 +3124,29 @@ mod tests {
         #[case] resp_bytes: u64,
         #[case] expected: &str,
     ) {
-        let result = CacheyService::new(
-            ServiceConfig {
-                backends: vec![
-                    RegisteredBackend::new("s3", TestBackend::default()),
-                    RegisteredBackend::new("native", TestBackend::default())
-                        .with_priority(Priority::High)
-                        .with_cache_tier(CacheTier::MemoryOnly),
-                ],
-                cache: CacheConfig {
-                    memory_size: ByteSize::mib(cache_mib),
-                    ..CacheConfig::default()
-                },
-                download_limits: DownloadLimits {
-                    max_inflight_requests: dl_reqs,
-                    max_inflight_bytes: dl_bytes,
-                    high_priority_reserve_percent: 25,
-                    ..DownloadLimits::default()
-                },
-                response_limits: ResponseLimits {
-                    max_inflight_bytes: resp_bytes,
-                    high_priority_reserve_percent: 25,
-                    ..ResponseLimits::default()
-                },
+        let result = CacheyService::from_config(ServiceConfig {
+            backends: vec![
+                RegisteredBackend::new("s3", TestBackend::default()),
+                RegisteredBackend::new("native", TestBackend::default())
+                    .with_priority(Priority::High)
+                    .with_cache_tier(CacheTier::MemoryOnly),
+            ],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(cache_mib),
+                ..CacheConfig::default()
             },
-            axum_server::Handle::new(),
-        );
+            download_limits: DownloadLimits {
+                max_inflight_requests: dl_reqs,
+                max_inflight_bytes: dl_bytes,
+                high_priority_reserve_percent: 25,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits {
+                max_inflight_bytes: resp_bytes,
+                high_priority_reserve_percent: 25,
+                ..ResponseLimits::default()
+            },
+        });
         assert!(
             result.is_err_and(|error| error.to_string().contains(expected)),
             "expected {expected}"
@@ -3119,49 +3161,46 @@ mod tests {
         );
         let blocked_calls = Arc::new(AtomicUsize::new(0));
         let (high_backend, high_calls) = ScriptedDelayBackend::new([Duration::ZERO]);
-        let service = CacheyService::new(
-            ServiceConfig {
-                backends: vec![
-                    RegisteredBackend::new(
-                        "s3",
-                        GatedBackend {
-                            entered: Arc::clone(&entered),
-                            release: Arc::clone(&release),
-                            calls: Arc::new(AtomicUsize::new(0)),
-                        },
-                    ),
-                    RegisteredBackend::new(
-                        "s3_short",
-                        GatedBackend {
-                            entered: Arc::new(tokio::sync::Notify::new()),
-                            release: Arc::new(tokio::sync::Notify::new()),
-                            calls: Arc::clone(&blocked_calls),
-                        },
-                    )
-                    .with_download_timeout(Duration::from_millis(40))
-                    .with_replica_timeout(Duration::from_millis(40)),
-                    RegisteredBackend::new("native", high_backend)
-                        .with_priority(Priority::High)
-                        .with_cache_tier(CacheTier::MemoryOnly),
-                ],
-                cache: CacheConfig {
-                    memory_size: ByteSize::mib(64),
-                    ..CacheConfig::default()
-                },
-                download_limits: DownloadLimits {
-                    max_inflight_requests: 2,
-                    max_inflight_bytes: 2 * PAGE_SIZE,
-                    high_priority_reserve_percent: 50,
-                    ..DownloadLimits::default()
-                },
-                response_limits: ResponseLimits {
-                    max_inflight_bytes: 2 * PAGE_SIZE,
-                    high_priority_reserve_percent: 50,
-                    ..ResponseLimits::default()
-                },
+        let service = CacheyService::from_config(ServiceConfig {
+            backends: vec![
+                RegisteredBackend::new(
+                    "s3",
+                    GatedBackend {
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    },
+                ),
+                RegisteredBackend::new(
+                    "s3_short",
+                    GatedBackend {
+                        entered: Arc::new(tokio::sync::Notify::new()),
+                        release: Arc::new(tokio::sync::Notify::new()),
+                        calls: Arc::clone(&blocked_calls),
+                    },
+                )
+                .with_download_timeout(Duration::from_millis(40))
+                .with_replica_timeout(Duration::from_millis(40)),
+                RegisteredBackend::new("native", high_backend)
+                    .with_priority(Priority::High)
+                    .with_cache_tier(CacheTier::MemoryOnly),
+            ],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(64),
+                ..CacheConfig::default()
             },
-            axum_server::Handle::new(),
-        )
+            download_limits: DownloadLimits {
+                max_inflight_requests: 2,
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                high_priority_reserve_percent: 50,
+                ..DownloadLimits::default()
+            },
+            response_limits: ResponseLimits {
+                max_inflight_bytes: 2 * PAGE_SIZE,
+                high_priority_reserve_percent: 50,
+                ..ResponseLimits::default()
+            },
+        })
         .unwrap();
 
         let mut s3_req = exact_fetch_request(Some("s3"), "dl-isolation", "bulk-page", &["r1"]);
@@ -3208,6 +3247,7 @@ mod tests {
             .expect("normal download completes after release");
     }
 
+    #[cfg(feature = "prometheus")]
     #[tokio::test]
     async fn service_wires_priority_cache_tiers_metrics_and_ephemeral_disk() {
         use crate::cache::{DiskCacheConfig, DiskCapacity};
@@ -3215,27 +3255,24 @@ mod tests {
         crate::metrics::ensure_installed();
         let disk_dir = tempfile::tempdir().unwrap();
         let make_service = |backends| {
-            CacheyService::new(
-                ServiceConfig {
-                    backends,
-                    cache: CacheConfig {
-                        memory_size: ByteSize::mib(64),
-                        high_priority_memory_percent: 25,
-                        disk_cache: Some(DiskCacheConfig {
-                            path: disk_dir.path().to_owned(),
-                            capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
-                            index_memory: None,
-                        }),
-                        ttl: None,
-                    },
-                    download_limits: DownloadLimits {
-                        hedge_budget_percent: 0,
-                        ..DownloadLimits::default()
-                    },
-                    response_limits: ResponseLimits::default(),
+            CacheyService::from_config(ServiceConfig {
+                backends,
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(64),
+                    high_priority_memory_percent: 25,
+                    disk_cache: Some(DiskCacheConfig {
+                        path: disk_dir.path().to_owned(),
+                        capacity: DiskCapacity::Bytes(ByteSize::mib(256)),
+                        index_memory: None,
+                    }),
+                    ttl: None,
                 },
-                axum_server::Handle::new(),
-            )
+                download_limits: DownloadLimits {
+                    hedge_budget_percent: 0,
+                    ..DownloadLimits::default()
+                },
+                response_limits: ResponseLimits::default(),
+            })
             .unwrap()
         };
         let fetch = |svc: &CacheyService, backend, kind, key| {
@@ -3318,36 +3355,33 @@ mod tests {
             );
             let (s3_calls, chunks_calls) =
                 (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-            let service = CacheyService::new(
-                ServiceConfig {
-                    backends: vec![
-                        RegisteredBackend::new(
-                            "s3",
-                            GatedBackend {
-                                entered: Arc::clone(&entered),
-                                release: Arc::clone(&release),
-                                calls: Arc::clone(&s3_calls),
-                            },
-                        ),
-                        RegisteredBackend::new(
-                            "s3_chunks",
-                            GatedBackend {
-                                entered: Arc::clone(&entered),
-                                release: Arc::clone(&release),
-                                calls: Arc::clone(&chunks_calls),
-                            },
-                        )
-                        .with_cache_tier(CacheTier::MemoryOnly),
-                    ],
-                    cache: CacheConfig {
-                        memory_size: ByteSize::mib(16),
-                        ..CacheConfig::default()
-                    },
-                    download_limits: DownloadLimits::default(),
-                    response_limits: ResponseLimits::default(),
+            let service = CacheyService::from_config(ServiceConfig {
+                backends: vec![
+                    RegisteredBackend::new(
+                        "s3",
+                        GatedBackend {
+                            entered: Arc::clone(&entered),
+                            release: Arc::clone(&release),
+                            calls: Arc::clone(&s3_calls),
+                        },
+                    ),
+                    RegisteredBackend::new(
+                        "s3_chunks",
+                        GatedBackend {
+                            entered: Arc::clone(&entered),
+                            release: Arc::clone(&release),
+                            calls: Arc::clone(&chunks_calls),
+                        },
+                    )
+                    .with_cache_tier(CacheTier::MemoryOnly),
+                ],
+                cache: CacheConfig {
+                    memory_size: ByteSize::mib(16),
+                    ..CacheConfig::default()
                 },
-                axum_server::Handle::new(),
-            )
+                download_limits: DownloadLimits::default(),
+                response_limits: ResponseLimits::default(),
+            })
             .unwrap();
 
             let leader_task = tokio::spawn(
@@ -3474,6 +3508,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prometheus")]
     async fn checksum_req(
         router: &Router,
         method: http::Method,
@@ -3512,6 +3547,7 @@ mod tests {
         (status, hit, body)
     }
 
+    #[cfg(feature = "prometheus")]
     #[tokio::test]
     async fn checksum_http_validation_cache_isolation_and_enforcement() {
         crate::metrics::ensure_installed();
@@ -3992,6 +4028,7 @@ mod tests {
         (backend, calls)
     }
 
+    #[cfg(feature = "prometheus")]
     fn observe_isolated_metrics(service: &CacheyService) -> String {
         let recorder = crate::metrics::builder().build_recorder().unwrap();
         let handle = recorder.handle();
@@ -4050,6 +4087,7 @@ mod tests {
         assert_eq!(uncapped_calls.lock().get("z0").copied(), Some(2));
     }
 
+    #[cfg(feature = "prometheus")]
     #[tokio::test(start_paused = true)]
     async fn replica_admission_metrics_export_limits_and_omit_unconfigured_bytes() {
         let (req_only, _) = delayed_backend(&[("z0", 0)]);
@@ -4208,5 +4246,104 @@ mod tests {
             let body = resp.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(body.as_ref(), object.as_bytes(), "uri={uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_service_from_config_serves_fetch_stats_and_connection_counter() {
+        use http_body_util::BodyExt as _;
+
+        #[derive(Debug)]
+        struct CountingBackend(Arc<AtomicUsize>);
+        impl Backend for CountingBackend {
+            type Config = ();
+            type Replica = ();
+            type Request = ();
+            fn resolve_replica(&self, _: &ReplicaName) -> Option<()> {
+                Some(())
+            }
+            fn prepare_request(&self, _: PrepareRequest<'_, Self>) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn read(
+                &self,
+                request: ReadRequest<'_, Self>,
+            ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> + Send {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let data = Bytes::from_static(b"embedded-payload");
+                let end = (request.range.end as usize).min(data.len());
+                ready(Ok(ObjectPiece::new(
+                    1,
+                    data.slice(request.range.start as usize..end),
+                    data.len() as u64,
+                )))
+            }
+        }
+
+        let observed_connections = Arc::new(AtomicUsize::new(0));
+        let backend_calls = Arc::new(AtomicUsize::new(0));
+        let service = CacheyService::from_config(ServiceConfig {
+            backends: vec![RegisteredBackend::new(
+                "custom",
+                CountingBackend(Arc::clone(&backend_calls)),
+            )],
+            cache: CacheConfig {
+                memory_size: ByteSize::mib(16),
+                disk_cache: None,
+                ttl: None,
+                ..CacheConfig::default()
+            },
+            download_limits: DownloadLimits::default(),
+            response_limits: ResponseLimits::default(),
+        })
+        .unwrap()
+        .with_connection_counter({
+            let observed = Arc::clone(&observed_connections);
+            move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                7
+            }
+        });
+        let router = service.clone().into_router();
+
+        // First read fills cache (c0-status ends with `; 0`), second hits memory (`cached_at >=
+        // 1`).
+        let fetch = || {
+            oneshot(
+                &router,
+                http::Request::get("/fetch/chunks/item")
+                    .header("range", "bytes=0-15")
+                    .header("c0-backend", "custom")
+                    .header("c0-replica", "r0"),
+            )
+        };
+        for expected_hit in [false, true] {
+            let resp = fetch().await;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            let is_hit = !resp.headers()["c0-status"]
+                .to_str()
+                .unwrap()
+                .ends_with("; 0");
+            assert_eq!(is_hit, expected_hit);
+            assert_eq!(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                b"embedded-payload"
+            );
+        }
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+
+        let stats_resp = oneshot(&router, http::Request::get(cachey_common::STATS_PATH)).await;
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let stats: cachey_common::Stats =
+            serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(stats.response_memory_utilization.normal >= 0.0);
+
+        service.observe_metrics();
+        assert_eq!(observed_connections.load(Ordering::SeqCst), 1);
     }
 }

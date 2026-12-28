@@ -49,9 +49,39 @@ const TCP_KEEPALIVE_RETRIES: u32 = 3;
 #[cfg(target_os = "linux")]
 const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncIo for T {}
+
+type BoxIoFuture = Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncIo>>> + Send + 'static>>;
+pub(crate) type CustomDialer = Arc<dyn Fn(Endpoint) -> BoxIoFuture + Send + Sync + 'static>;
+
+#[derive(Clone)]
+pub(crate) enum StreamDialer {
+    Tcp,
+    Custom(CustomDialer),
+}
+
+pub(crate) fn erase_connector<F, Fut, S>(connector: F) -> StreamDialer
+where
+    F: Fn(Endpoint) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<S>> + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    StreamDialer::Custom(Arc::new(move |endpoint| {
+        let fut = connector(endpoint);
+        Box::pin(async move {
+            let stream = fut.await?;
+            Ok(Box::new(stream) as Box<dyn AsyncIo>)
+        })
+    }))
+}
+
 pub(crate) enum TransportStream {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tcp(TcpStream),
+    TcpTls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Custom(Box<dyn AsyncIo>),
+    CustomTls(Box<tokio_rustls::client::TlsStream<Box<dyn AsyncIo>>>),
 }
 
 impl AsyncRead for TransportStream {
@@ -61,8 +91,10 @@ impl AsyncRead for TransportStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::TcpTls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Custom(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::CustomTls(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -74,8 +106,10 @@ impl AsyncWrite for TransportStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::TcpTls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Custom(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::CustomTls(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
@@ -85,45 +119,58 @@ impl AsyncWrite for TransportStream {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-            Self::Tls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Tcp(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::TcpTls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Custom(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::CustomTls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
         }
     }
 
     fn is_write_vectored(&self) -> bool {
         match self {
-            Self::Plain(stream) => stream.is_write_vectored(),
-            Self::Tls(stream) => stream.is_write_vectored(),
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            Self::TcpTls(stream) => stream.is_write_vectored(),
+            Self::Custom(stream) => stream.is_write_vectored(),
+            Self::CustomTls(stream) => stream.is_write_vectored(),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            Self::TcpTls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Custom(stream) => Pin::new(stream).poll_flush(cx),
+            Self::CustomTls(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::TcpTls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Custom(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::CustomTls(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
 
 #[derive(Clone)]
-pub(crate) enum Connector {
-    Tls(TlsConnector),
-    Plaintext,
+pub(crate) struct Connector {
+    dialer: StreamDialer,
+    tls: Option<TlsConnector>,
 }
 
 impl Connector {
     pub(crate) fn scheme(&self) -> Scheme {
-        match self {
-            Self::Tls(_) => Scheme::HTTPS,
-            Self::Plaintext => Scheme::HTTP,
+        if self.tls.is_some() {
+            Scheme::HTTPS
+        } else {
+            Scheme::HTTP
         }
+    }
+
+    fn default_port(&self) -> u16 {
+        if self.tls.is_some() { 443 } else { 80 }
     }
 }
 
@@ -384,10 +431,15 @@ fn tls13_aws_lc_provider() -> rustls::crypto::CryptoProvider {
 }
 
 /// Builds a shared connector (TLS 1.3 preferring `TLS13_AES_128_GCM_SHA256` with `h2` ALPN, or
-/// plaintext `h2c`).
-pub(crate) fn build_connector(mode: TlsMode) -> Result<Connector, ConfigError> {
+/// plaintext `h2c`) over `dialer`.
+pub(crate) fn build_connector(
+    mode: TlsMode,
+    dialer: StreamDialer,
+) -> Result<Connector, ConfigError> {
     let config = match mode {
-        TlsMode::Plaintext => return Ok(Connector::Plaintext),
+        TlsMode::Plaintext => {
+            return Ok(Connector { dialer, tls: None });
+        }
         TlsMode::Custom(config) => {
             if !config.alpn_protocols.iter().any(|proto| proto == b"h2") {
                 return Err(ConfigError::MissingH2Alpn);
@@ -426,7 +478,10 @@ pub(crate) fn build_connector(mode: TlsMode) -> Result<Connector, ConfigError> {
             Arc::new(config)
         }
     };
-    Ok(Connector::Tls(TlsConnector::from(config)))
+    Ok(Connector {
+        dialer,
+        tls: Some(TlsConnector::from(config)),
+    })
 }
 
 pub(crate) fn h2_builder(
@@ -464,46 +519,69 @@ fn configure_tcp_socket(tcp: &TcpStream) {
     }
 }
 
+async fn tls_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
+    target: &EndpointTarget,
+    tls: &TlsConnector,
+    io: IO,
+) -> Result<tokio_rustls::client::TlsStream<IO>, TransportError> {
+    let tls_stream = tls
+        .connect(target.server_name.clone(), io)
+        .await
+        .map_err(|err| TransportError::TlsHandshake(target.endpoint.clone(), err))?;
+
+    if tls_stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+        let negotiated = tls_stream
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|proto| String::from_utf8_lossy(proto).into_owned());
+        return Err(TransportError::AlpnMismatch {
+            endpoint: target.endpoint.clone(),
+            negotiated,
+        });
+    }
+    Ok(tls_stream)
+}
+
 pub(crate) async fn dial_h2_connection(
     target: &EndpointTarget,
     connector: &Connector,
     h2_builder: &hyper_h2::Builder<TokioExecutor>,
 ) -> Result<(H2Sender, H2Connection), TransportError> {
-    let default_port = match connector {
-        Connector::Tls(_) => 443,
-        Connector::Plaintext => 80,
-    };
-    let tcp = if let Some(addr) = target.socket_addr {
-        TcpStream::connect(addr).await
-    } else {
-        let host = target.authority.host().trim_matches(['[', ']']);
-        let port = target.authority.port_u16().unwrap_or(default_port);
-        TcpStream::connect((host, port)).await
-    }
-    .map_err(|err| TransportError::Connect(target.endpoint.clone(), err))?;
-
-    configure_tcp_socket(&tcp);
-
-    let stream = match connector {
-        Connector::Plaintext => TransportStream::Plain(tcp),
-        Connector::Tls(tls) => {
-            let tls = tls
-                .connect(target.server_name.clone(), tcp)
-                .await
-                .map_err(|err| TransportError::TlsHandshake(target.endpoint.clone(), err))?;
-
-            if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
-                let negotiated = tls
-                    .get_ref()
-                    .1
-                    .alpn_protocol()
-                    .map(|proto| String::from_utf8_lossy(proto).into_owned());
-                return Err(TransportError::AlpnMismatch {
-                    endpoint: target.endpoint.clone(),
-                    negotiated,
-                });
+    let stream = match &connector.dialer {
+        StreamDialer::Tcp => {
+            let default_port = connector.default_port();
+            let tcp = if let Some(addr) = target.socket_addr {
+                TcpStream::connect(addr).await
+            } else {
+                let host = target.authority.host().trim_matches(['[', ']']);
+                let port = target.authority.port_u16().unwrap_or(default_port);
+                TcpStream::connect((host, port)).await
             }
-            TransportStream::Tls(Box::new(tls))
+            .map_err(|err| TransportError::Connect(target.endpoint.clone(), err))?;
+
+            configure_tcp_socket(&tcp);
+
+            match &connector.tls {
+                None => TransportStream::Tcp(tcp),
+                Some(tls) => {
+                    let tls_stream = tls_handshake(target, tls, tcp).await?;
+                    TransportStream::TcpTls(Box::new(tls_stream))
+                }
+            }
+        }
+        StreamDialer::Custom(dial) => {
+            let io = dial(target.endpoint.clone())
+                .await
+                .map_err(|err| TransportError::Connect(target.endpoint.clone(), err))?;
+
+            match &connector.tls {
+                None => TransportStream::Custom(io),
+                Some(tls) => {
+                    let tls_stream = tls_handshake(target, tls, io).await?;
+                    TransportStream::CustomTls(Box::new(tls_stream))
+                }
+            }
         }
     };
 

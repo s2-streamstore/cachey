@@ -1,3 +1,5 @@
+#![cfg(feature = "s3")]
+
 mod common;
 
 use std::sync::Arc;

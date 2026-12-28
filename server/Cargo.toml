@@ -9,20 +9,25 @@ readme = "../README.md"
 description = "Read-through cache for object storage"
 exclude = ["tests/client_integration_test.rs"]
 
+[[bin]]
+name = "server"
+path = "src/bin/server.rs"
+required-features = ["bin"]
+
 [dependencies]
 aegis = { workspace = true }
 aligned-vec = { workspace = true }
 async-stream = { workspace = true }
-aws-config = { workspace = true }
-aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-smithy-runtime-api = { workspace = true }
+aws-config = { workspace = true, optional = true }
+aws-sdk-s3 = { workspace = true, optional = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-smithy-runtime-api = { workspace = true, optional = true }
 axum = { workspace = true, features = ["macros"] }
-axum-server = { workspace = true, features = ["tls-rustls"] }
-base64ct = { workspace = true }
+axum-server = { workspace = true, optional = true, features = ["tls-rustls"] }
+base64ct = { workspace = true, optional = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 cachey-common = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, optional = true, features = ["derive"] }
 crc-turbo = { workspace = true, features = ["std"] }
 dashmap = { workspace = true }
 eyre = { workspace = true }
@@ -31,25 +36,25 @@ getrandom = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
-http-content-range = { workspace = true }
+http-content-range = { workspace = true, optional = true }
 http-range-header = { workspace = true }
 httpdate = { workspace = true }
 metrics = { workspace = true }
-metrics-exporter-prometheus = { workspace = true }
-metrics-process = { workspace = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
+metrics-process = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 parking_lot = { workspace = true }
-rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+rcgen = { workspace = true, optional = true, features = ["aws_lc_rs", "pem"] }
 rustix = { workspace = true, features = ["fs", "std"] }
-rustls = { workspace = true, features = ["aws-lc-rs"] }
+rustls = { workspace = true, optional = true, features = ["aws-lc-rs"] }
 serde = { workspace = true, optional = true, features = ["derive"] }
 serde_json = { workspace = true, optional = true }
 smallvec = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 zeroize = { workspace = true }
 
@@ -57,6 +62,28 @@ zeroize = { workspace = true }
 mimalloc = { workspace = true, optional = true, features = ["override"] }
 
 [features]
+default = ["bin", "s3", "server", "prometheus"]
+bin = ["s3", "server", "dep:tracing-subscriber"]
+s3 = [
+    "dep:aws-config",
+    "dep:aws-sdk-s3",
+    "dep:aws-smithy-runtime-api",
+    "dep:base64ct",
+    "dep:http-content-range",
+]
+server = [
+    "dep:axum-server",
+    "dep:clap",
+    "dep:rcgen",
+    "dep:rustls",
+    "prometheus",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+]
+prometheus = [
+    "dep:metrics-exporter-prometheus",
+    "dep:metrics-process",
+]
 mimalloc = ["dep:mimalloc", "dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
@@ -70,6 +97,7 @@ rstest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 testcontainers = { workspace = true, features = ["aws-lc-rs", "http_wait"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints]
 workspace = true

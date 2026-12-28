@@ -39,6 +39,16 @@ pub(crate) enum RequestMode {
     Probe,
 }
 
+pub(crate) trait ResponseError {
+    fn transport_error(&self) -> Option<&TransportError>;
+}
+
+impl ResponseError for () {
+    fn transport_error(&self) -> Option<&TransportError> {
+        None
+    }
+}
+
 type SharedDialOutcome = Result<(u64, H2Sender), Arc<TransportError>>;
 
 struct ReadyConn {
@@ -68,6 +78,8 @@ enum SlotState {
     Ready {
         generation: u64,
         opened_at: Instant,
+        last_progress_at: Instant,
+        suspect: bool,
         conn: ReadyConn,
     },
 }
@@ -213,6 +225,8 @@ impl EndpointState {
             slot.state = SlotState::Ready {
                 generation,
                 opened_at: now,
+                last_progress_at: now,
+                suspect: false,
                 conn: ReadyConn::new(sender, metrics),
             };
             self.spill_cooldown_until = None;
@@ -299,6 +313,77 @@ impl EndpointState {
             }
         }
         evicted
+    }
+
+    fn mark_healthy(&mut self, idx: usize, generation: u64) {
+        if let SlotState::Ready {
+            generation: g,
+            last_progress_at,
+            suspect,
+            ..
+        } = &mut self.slots[idx].state
+            && *g == generation
+        {
+            *last_progress_at = Instant::now();
+            *suspect = false;
+        }
+    }
+
+    fn on_fetch_timeout(&mut self, idx: usize, generation: u64) -> Option<ReadyConn> {
+        let should_retire = match &mut self.slots[idx].state {
+            SlotState::Ready {
+                generation: g,
+                suspect,
+                ..
+            } if *g == generation => {
+                if *suspect {
+                    true
+                } else {
+                    *suspect = true;
+                    false
+                }
+            }
+            _ => false,
+        };
+        if should_retire
+            && let SlotState::Ready { conn, .. } =
+                std::mem::replace(&mut self.slots[idx].state, SlotState::Idle)
+        {
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
+    fn on_probe_transport_failure(
+        &mut self,
+        probe_started_at: Instant,
+    ) -> SmallVec<[ReadyConn; 4]> {
+        let mut retired = SmallVec::new();
+        for slot in &mut self.slots {
+            let should_retire = match &mut slot.state {
+                SlotState::Ready {
+                    last_progress_at,
+                    suspect,
+                    ..
+                } if *last_progress_at <= probe_started_at => {
+                    if *suspect {
+                        true
+                    } else {
+                        *suspect = true;
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if should_retire
+                && let SlotState::Ready { conn, .. } =
+                    std::mem::replace(&mut slot.state, SlotState::Idle)
+            {
+                retired.push(conn);
+            }
+        }
+        retired
     }
 }
 
@@ -414,6 +499,15 @@ impl EndpointSlotGroup {
                 );
             }
         }
+    }
+
+    fn mark_slot_healthy(&self, idx: usize, generation: u64) {
+        self.state.lock().mark_healthy(idx, generation);
+    }
+
+    fn on_slot_fetch_timeout(&self, idx: usize, generation: u64) {
+        let retired = self.state.lock().on_fetch_timeout(idx, generation);
+        drop(retired);
     }
 
     fn evict_idle(&self, now: Instant, max_idle: Duration) {
@@ -565,14 +659,15 @@ impl ClientPool {
         }
     }
 
-    fn overflow_rank(&self, slot: &SlotEntry, idx: usize) -> (bool, u128, usize) {
+    fn overflow_rank(&self, slot: &SlotEntry, idx: usize) -> (bool, bool, u128, usize) {
+        let suspect = matches!(slot.state, SlotState::Ready { suspect: true, .. });
         let at_stream_limit = slot.in_flight_streams >= HTTP2_INITIAL_MAX_SEND_STREAMS;
         let spill_streams = self.config.spill_streams as u128;
         let spill_bytes = self.config.spill_bytes as u128;
         let pressure = (slot.in_flight_streams as u128)
             .saturating_mul(spill_bytes)
             .saturating_add(slot.in_flight_bytes.saturating_mul(spill_streams));
-        (at_stream_limit, pressure, idx)
+        (suspect, at_stream_limit, pressure, idx)
     }
 
     fn select_slot(
@@ -582,6 +677,13 @@ impl ClientPool {
         cooldown_active: bool,
     ) -> (usize, Option<usize>) {
         let spill_bytes = self.config.spill_bytes as u128;
+        if let Some(idx) = slots.iter().position(|slot| {
+            matches!(slot.state, SlotState::Ready { suspect: false, .. })
+                && slot.in_flight_streams < self.config.spill_streams
+                && slot.in_flight_bytes < spill_bytes
+        }) {
+            return (idx, None);
+        }
         if let Some(idx) = slots.iter().position(|slot| {
             matches!(slot.state, SlotState::Ready { .. })
                 && slot.in_flight_streams < self.config.spill_streams
@@ -689,13 +791,15 @@ impl ClientPool {
         &self,
         lease: &mut SlotLease,
         initial: CheckoutHandle,
+        used_generation: &mut Option<u64>,
         build_req: impl Fn(&Authority, Scheme) -> http::Request<EmptyBody>,
-    ) -> Result<http::Response<hyper::body::Incoming>, TransportError> {
+    ) -> Result<(u64, http::Response<hyper::body::Incoming>), TransportError> {
         let scheme = self.dial_ctx.connector.scheme();
         let mut req = build_req(&lease.group.target.authority, scheme.clone());
         let mut next_handle = Some(initial);
         let max_retries = self.config.max_conns;
         for attempt in 0..=max_retries {
+            *used_generation = None;
             let handle = match next_handle.take() {
                 Some(handle) => handle,
                 None => self.reselect_for_retry(lease),
@@ -707,8 +811,12 @@ impl ClientPool {
                     (generation, sender, false)
                 }
             };
+            *used_generation = Some(generation);
             match sender.try_send_request(req).await {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    lease.group.mark_slot_healthy(lease.idx, generation);
+                    return Ok((generation, resp));
+                }
                 Err(mut try_err) => {
                     let retryable = try_err.message().is_some()
                         || is_retryable_h2_error(try_err.error(), reused);
@@ -752,18 +860,60 @@ impl ClientPool {
         handle_resp: impl FnOnce(http::Response<hyper::body::Incoming>, Option<Instant>) -> Fut,
     ) -> Result<Result<T, E>, TransportError>
     where
+        E: ResponseError,
         Fut: Future<Output = Result<T, E>>,
     {
         let deadline = Instant::now().checked_add(timeout);
         let (mut lease, initial) =
             self.checkout_slot(endpoint, expected_bytes, mode == RequestMode::Fetch);
-        let resp = match with_deadline(deadline, self.send_on_slot(&mut lease, initial, build_req))
-            .await
+        let mut used_generation = None;
+        let (generation, resp) = if let Ok(res) = with_deadline(
+            deadline,
+            self.send_on_slot(&mut lease, initial, &mut used_generation, build_req),
+        )
+        .await
         {
-            Ok(res) => res?,
-            Err(_) => return Err(TransportError::RequestTimeout(timeout)),
+            res?
+        } else {
+            if let Some(generation) = used_generation {
+                match mode {
+                    RequestMode::Probe => {
+                        lease.group.invalidate_slot(lease.idx, generation, None);
+                    }
+                    RequestMode::Fetch => {
+                        lease.group.on_slot_fetch_timeout(lease.idx, generation);
+                    }
+                }
+            }
+            return Err(TransportError::RequestTimeout(timeout));
         };
-        Ok(handle_resp(resp, deadline).await)
+        let outcome = handle_resp(resp, deadline).await;
+        match &outcome {
+            Ok(_) => {
+                lease.group.mark_slot_healthy(lease.idx, generation);
+            }
+            Err(err) => {
+                if let Some(transport_err) = err.transport_error() {
+                    match transport_err {
+                        TransportError::RequestTimeout(_) => match mode {
+                            RequestMode::Probe => {
+                                lease.group.invalidate_slot(lease.idx, generation, None);
+                            }
+                            RequestMode::Fetch => {
+                                lease.group.on_slot_fetch_timeout(lease.idx, generation);
+                            }
+                        },
+                        TransportError::Hyper(hyper_err) if !is_per_stream_reset(hyper_err) => {
+                            lease
+                                .group
+                                .invalidate_slot(lease.idx, generation, Some(hyper_err));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn retain_endpoints(&self, endpoints: &Endpoints) {
@@ -772,14 +922,40 @@ impl ClientPool {
     }
 
     pub(crate) fn clear(&self) {
+        let mut keys: SmallVec<[Endpoint; 4]> = self
+            .endpoints
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        keys.sort_unstable();
+        for key in keys {
+            self.endpoints.remove(&key);
+        }
         self.endpoints.clear();
     }
 
-    pub(crate) fn evict_idle(&self, max_idle: Duration) {
+    pub(crate) fn evict_idle(&self, endpoints: &Endpoints, max_idle: Duration) {
         let now = Instant::now();
-        for entry in &self.endpoints {
-            entry.value().evict_idle(now, max_idle);
+        for endpoint in endpoints.iter() {
+            if let Some(group) = self.endpoints.get(endpoint) {
+                group.evict_idle(now, max_idle);
+            }
         }
+    }
+
+    pub(crate) fn on_probe_transport_failure(
+        &self,
+        endpoint: &Endpoint,
+        probe_started_at: Instant,
+    ) {
+        let Some(group) = self.endpoints.get(endpoint) else {
+            return;
+        };
+        let retired = group
+            .state
+            .lock()
+            .on_probe_transport_failure(probe_started_at);
+        drop(retired);
     }
 
     #[cfg(test)]
@@ -849,11 +1025,11 @@ mod tests {
         TransportError, build_uri,
         endpoints::{Endpoint, Endpoints},
         test_util::{full_resp, spawn_h2, test_tls_acceptor},
-        transport::{EmptyBody, TlsMode, build_connector},
+        transport::{EmptyBody, StreamDialer, TlsMode, build_connector},
     };
 
     fn test_pool(config: PoolConfig) -> Arc<ClientPool> {
-        let connector = build_connector(TlsMode::InsecureSelfSigned).unwrap();
+        let connector = build_connector(TlsMode::InsecureSelfSigned, StreamDialer::Tcp).unwrap();
         Arc::new(ClientPool::new(
             Priority::High,
             config,
@@ -1224,13 +1400,14 @@ mod tests {
         ping(&pool, &srv.endpoint, RequestMode::Fetch, "/ping").await;
         assert_eq!(pool.ready_slot_count(&srv.endpoint), 1);
 
+        let endpoints = Endpoints::new([srv.endpoint.clone()]);
         tokio::time::pause();
         advance(Duration::from_secs(3)).await;
-        pool.evict_idle(Duration::from_secs(5));
+        pool.evict_idle(&endpoints, Duration::from_secs(5));
         assert_eq!(pool.ready_slot_count(&srv.endpoint), 1);
 
         advance(Duration::from_secs(3)).await;
-        pool.evict_idle(Duration::from_secs(5));
+        pool.evict_idle(&endpoints, Duration::from_secs(5));
         assert_eq!(pool.ready_slot_count(&srv.endpoint), 0);
 
         let group = pool.endpoint_group(&srv.endpoint);

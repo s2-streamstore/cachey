@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use crate::{
     cache::{CacheConfig, DEFAULT_HIGH_PRIORITY_MEMORY_PERCENT, DiskCacheConfig, DiskCapacity},
     object_store::DownloadLimits,
-    service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ResponseLimits, ServiceConfig},
+    service::{CacheyService, RegisteredBackend, ResponseLimits, ServiceConfig},
     types::DEFAULT_HIGH_PRIORITY_RESERVE_PERCENT,
 };
 
@@ -189,39 +189,47 @@ fn ensure_rustls_crypto_provider() {
 ///     server::run([backend]).await
 /// }
 /// ```
+#[cfg(feature = "s3")]
 pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre::Result<()> {
     let args = Args::parse();
     ensure_rustls_crypto_provider();
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-    let s3 = RegisteredBackend::new(DEFAULT_BACKEND, aws_sdk_s3::Client::new(&aws_config));
+    let s3 = RegisteredBackend::new(
+        crate::service::DEFAULT_BACKEND,
+        aws_sdk_s3::Client::new(&aws_config),
+    );
     run_with_args(args, std::iter::once(s3).chain(backends)).await
 }
 
 /// Parse server CLI flags and serve exactly the provided storage backends.
 ///
-/// Unlike [`run`], this does not load AWS configuration or automatically register an `s3` backend,
-/// allowing callers to customize `s3`, share one [`aws_sdk_s3::Client`] across multiple backend
-/// registrations, or omit AWS S3 altogether. Include a backend named `"s3"` if requests omitting
-/// `C0-Backend` should be served.
+/// Unlike `run`, this does not load AWS configuration or automatically register an `s3` backend,
+/// allowing callers to customize `s3`, share one S3 client across multiple backend registrations,
+/// or omit AWS S3 altogether. Include a backend named `"s3"` if requests omitting `C0-Backend`
+/// should be served.
 ///
-/// Like [`run`], this idempotently installs `aws-lc-rs` as the process-wide default
+/// Idempotently installs `aws-lc-rs` as the process-wide default
 /// [`rustls::crypto::CryptoProvider`] if unset; construct any custom TLS/AWS clients after
 /// installing a provider if they depend on the process default before `run_with_backends` runs.
-///
-/// ```no_run
-/// use cachey::{
-///     server,
-///     service::{CacheTier, Priority, RegisteredBackend},
-/// };
-///
-/// async fn serve(s3_client: aws_sdk_s3::Client) -> eyre::Result<()> {
-///     let standard = RegisteredBackend::new("s3", s3_client.clone());
-///     let express = RegisteredBackend::new("s3_express", s3_client)
-///         .with_cache_tier(CacheTier::MemoryOnly)
-///         .with_priority(Priority::High);
-///     server::run_with_backends([standard, express]).await
-/// }
-/// ```
+#[cfg_attr(
+    feature = "s3",
+    doc = r#"
+
+```no_run
+use cachey::{
+    server,
+    service::{CacheTier, Priority, RegisteredBackend},
+};
+
+async fn serve(s3_client: aws_sdk_s3::Client) -> eyre::Result<()> {
+    let standard = RegisteredBackend::new("s3", s3_client.clone());
+    let express = RegisteredBackend::new("s3_express", s3_client)
+        .with_cache_tier(CacheTier::MemoryOnly)
+        .with_priority(Priority::High);
+    server::run_with_backends([standard, express]).await
+}
+```"#
+)]
 pub async fn run_with_backends(
     backends: impl IntoIterator<Item = RegisteredBackend>,
 ) -> eyre::Result<()> {

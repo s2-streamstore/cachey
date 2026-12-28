@@ -578,22 +578,38 @@ pub async fn mimalloc_stats() -> impl IntoResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::{ops::Range, time::Duration};
+    use std::ops::Range;
+    #[cfg(feature = "prometheus")]
+    use std::time::Duration;
 
+    #[cfg(feature = "prometheus")]
+    use axum::http::Method;
     use axum::{
         extract::FromRequestParts,
-        http::{HeaderValue, Method, Request, StatusCode, header},
+        http::{HeaderValue, Request, StatusCode, header},
     };
     use rstest::rstest;
 
+    #[cfg(not(feature = "prometheus"))]
+    use super::{
+        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ChecksumHeader,
+        ObjectSizeHeader, ReadRange,
+    };
+    #[cfg(feature = "prometheus")]
     use super::{
         C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ChecksumHeader,
         ObjectSizeHeader, ReadRange, on_chunk_error,
     };
+    #[cfg(feature = "prometheus")]
     use crate::{
         object_store::DownloadError,
         service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, validate_checksum_request},
         types::{Checksum, ObjectKind, ReplicaName},
+    };
+    #[cfg(not(feature = "prometheus"))]
+    use crate::{
+        service::{MAX_OBJECT_SIZE, PAGE_SIZE, validate_checksum_request},
+        types::Checksum,
     };
 
     #[tokio::test]
@@ -712,6 +728,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prometheus")]
     #[test]
     fn download_timeout_returns_gateway_timeout() {
         let recorder = crate::metrics::builder().build_recorder().unwrap();
@@ -733,6 +750,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "prometheus")]
     #[test]
     fn download_admission_and_backend_overload_return_service_unavailable() {
         let recorder = crate::metrics::builder().build_recorder().unwrap();

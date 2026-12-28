@@ -1,5 +1,8 @@
-use std::{collections::HashMap, future::ready, net::SocketAddr};
+#[cfg(feature = "server")]
+use std::net::SocketAddr;
+use std::{collections::HashMap, future::ready};
 
+#[cfg(feature = "server")]
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use bytes::Bytes;
 use bytesize::ByteSize;
@@ -86,6 +89,7 @@ impl Digest for Xxh3Digest {
     }
 }
 
+#[cfg(feature = "server")]
 fn build_service(
     objects: HashMap<String, Bytes>,
     handle: axum_server::Handle<SocketAddr>,
@@ -107,6 +111,7 @@ fn build_service(
     .into_router()
 }
 
+#[cfg(feature = "server")]
 async fn spawn_tls_cachey_server(
     objects: HashMap<String, Bytes>,
 ) -> (Endpoint, axum_server::Handle<SocketAddr>) {
@@ -142,6 +147,7 @@ async fn spawn_tls_cachey_server(
     (Endpoint::try_from(addr).unwrap(), handle)
 }
 
+#[cfg(feature = "server")]
 fn spawn_plaintext_cachey_server(
     objects: HashMap<String, Bytes>,
 ) -> (Endpoint, axum_server::Handle<SocketAddr>) {
@@ -228,6 +234,7 @@ async fn assert_error_statuses(client: &CacheyClient, profile: &Profile, len: u6
     );
 }
 
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn cachey_client_end_to_end_over_tls_http2() {
     let payload = Bytes::from(vec![b'k'; 300 * 1024]);
@@ -318,6 +325,7 @@ async fn cachey_client_end_to_end_over_tls_http2() {
     handle.shutdown();
 }
 
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn cachey_client_end_to_end_over_plaintext_h2c() {
     let payload = Bytes::from_static(b"hello-plaintext-h2c");
@@ -353,6 +361,7 @@ async fn cachey_client_end_to_end_over_plaintext_h2c() {
     handle.shutdown();
 }
 
+#[cfg(all(feature = "server", feature = "prometheus"))]
 #[tokio::test]
 async fn ready_connections_gauge_tracks_multiple_clients_and_resets_on_drop() {
     let (endpoint, handle) = spawn_tls_cachey_server(HashMap::from([(
@@ -456,6 +465,7 @@ async fn ready_connections_gauge_tracks_multiple_clients_and_resets_on_drop() {
     handle.shutdown();
 }
 
+#[cfg(all(feature = "server", feature = "prometheus"))]
 #[tokio::test]
 async fn service_new_does_not_claim_global_metrics_recorder_before_builder_install() {
     let handle = axum_server::Handle::new();
@@ -500,4 +510,105 @@ async fn service_new_does_not_claim_global_metrics_recorder_before_builder_insta
         ),
         "{rendered}"
     );
+}
+
+#[tokio::test]
+async fn embedded_cachey_service_and_custom_connector_end_to_end_over_duplex() {
+    use std::convert::Infallible;
+
+    use hyper::{server::conn::http2 as server_h2, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    async fn call_router<S>(
+        router: &mut S,
+        req: http::Request<axum::body::Body>,
+    ) -> Result<axum::response::Response, Infallible>
+    where
+        S: axum::ServiceExt<
+                http::Request<axum::body::Body>,
+                Response = axum::response::Response,
+                Error = Infallible,
+            >,
+    {
+        std::future::poll_fn(|cx| router.poll_ready(cx)).await?;
+        router.call(req).await
+    }
+
+    let payload = Bytes::from(vec![b'z'; 128 * 1024]);
+    let crc = Checksum::Crc64Nvme(crc_turbo::checksum(
+        crc_turbo::CrcAlgorithm::Crc64Nvme,
+        &payload,
+    ));
+    let router = CacheyService::from_config(ServiceConfig {
+        backends: vec![RegisteredBackend::new(
+            "mem",
+            MemoryBackend {
+                objects: HashMap::from([("chunk-1".to_owned(), payload.clone())]),
+            },
+        )],
+        cache: CacheConfig {
+            memory_size: ByteSize::mib(32),
+            disk_cache: None,
+            ttl: None,
+            ..CacheConfig::default()
+        },
+        download_limits: DownloadLimits::default(),
+        response_limits: ResponseLimits::default(),
+    })
+    .unwrap()
+    .into_router();
+
+    let ep: Endpoint = "cachey-0:4242".parse().unwrap();
+    let client = CacheyClient::from_static_with_connector(
+        ClientConfig {
+            tls: TlsMode::Plaintext,
+            ..ClientConfig::default()
+        },
+        [ep],
+        move |_endpoint| {
+            let router = router.clone();
+            async move {
+                let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let mut router = router.clone();
+                        async move { call_router(&mut router, req.map(axum::body::Body::new)).await }
+                    });
+                    let _ = server_h2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(server_io), svc)
+                        .await;
+                    Ok::<_, Infallible>(())
+                });
+                Ok(client_io)
+            }
+        },
+    )
+    .unwrap();
+
+    let profile = Profile::new("chunks", ["r0"])
+        .unwrap()
+        .with_backend("mem")
+        .unwrap()
+        .with_priority(Priority::High);
+
+    let len = payload.len() as u64;
+    let digest = xxh3_64(&payload);
+    let hints = FetchHints {
+        object_size: Some(len),
+        checksum: Some(crc),
+        exact: false,
+    };
+    let got = client
+        .fetch_verified::<_, Xxh3Digest>(&profile, "chunk-1", 0..len, &digest, hints)
+        .await
+        .unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(
+        client
+            .fetch(&profile, "chunk-1", 10..42, hints)
+            .await
+            .unwrap(),
+        payload.slice(10..42)
+    );
+    assert_error_statuses(&client, &profile, len, crc).await;
 }

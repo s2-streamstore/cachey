@@ -20,7 +20,7 @@ mod routing;
 mod test_util;
 mod transport;
 
-use std::{borrow::Cow, fmt, ops::Range, pin::Pin, sync::Arc, time::Duration};
+use std::{borrow::Cow, fmt, io, ops::Range, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 pub use cachey_common as common;
@@ -39,10 +39,15 @@ use http::{
     uri::{Authority, Parts as UriParts, PathAndQuery, Scheme},
 };
 use http_body::Body as _;
-use rand::RngExt as _;
+use rand::{RngExt as _, SeedableRng as _, TryRng as _, rngs::SysRng};
 use smallvec::SmallVec;
 use smol_str::SmolStrBuilder;
-use tokio::{sync::watch, task::JoinSet, time::Instant};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::watch,
+    task::JoinSet,
+    time::Instant,
+};
 use tokio_util::task::AbortOnDropHandle;
 
 pub use self::{
@@ -54,9 +59,9 @@ pub use self::{
 };
 use self::{
     metrics::ProfileMetrics,
-    pool::{ClientPool, RequestMode, with_deadline},
+    pool::{ClientPool, RequestMode, ResponseError, with_deadline},
     routing::EndpointRouter,
-    transport::{EmptyBody, build_connector},
+    transport::{EmptyBody, StreamDialer, build_connector, erase_connector, is_per_stream_reset},
 };
 
 const MAX_STATS_BODY_BYTES: usize = 64 * 1024;
@@ -356,7 +361,27 @@ enum StatsError {
     Json(serde_json::Error),
 }
 
+impl StatsError {
+    fn should_retire_timed_out(&self) -> bool {
+        match self {
+            Self::Transport(TransportError::Hyper(err)) => !is_per_stream_reset(err),
+            Self::Transport(_) => true,
+            Self::Status(_) | Self::TooLarge(_) | Self::Json(_) => false,
+        }
+    }
+}
+
+impl ResponseError for StatsError {
+    fn transport_error(&self) -> Option<&TransportError> {
+        match self {
+            Self::Transport(err) => Some(err),
+            Self::Status(_) | Self::TooLarge(_) | Self::Json(_) => None,
+        }
+    }
+}
+
 fn spawn_stats_monitor(
+    handle: &tokio::runtime::Handle,
     router: EndpointRouter,
     normal_clients: Arc<ClientPool>,
     high_priority_clients: Arc<ClientPool>,
@@ -365,8 +390,8 @@ fn spawn_stats_monitor(
     mut endpoints_rx: watch::Receiver<Arc<Endpoints>>,
 ) -> AbortOnDropHandle<()> {
     let cadence = router.poll_interval();
-    AbortOnDropHandle::new(tokio::spawn(async move {
-        let initial_delay = rand::rng().random_range(Duration::ZERO..cadence);
+    AbortOnDropHandle::new(handle.spawn(async move {
+        let initial_delay = random_initial_delay(cadence);
         let Some(mut next_poll) = Instant::now().checked_add(initial_delay) else {
             return;
         };
@@ -379,11 +404,13 @@ fn spawn_stats_monitor(
 
         loop {
             tokio::select! {
+                biased;
                 () = tokio::time::sleep_until(next_poll) => {
                     let round_start = Instant::now();
                     let endpoints = endpoints_rx.borrow_and_update().clone();
                     poll_stats_round(
                         &router,
+                        &normal_clients,
                         &high_priority_clients,
                         &endpoints,
                         &endpoints_rx,
@@ -392,8 +419,8 @@ fn spawn_stats_monitor(
                     .await;
                     let current = endpoints_rx.borrow_and_update().clone();
                     prune(&current);
-                    normal_clients.evict_idle(idle_conn_timeout);
-                    high_priority_clients.evict_idle(idle_conn_timeout);
+                    normal_clients.evict_idle(&current, idle_conn_timeout);
+                    high_priority_clients.evict_idle(&current, idle_conn_timeout);
                     let Some(next) = round_start.checked_add(cadence) else {
                         break;
                     };
@@ -412,8 +439,46 @@ fn spawn_stats_monitor(
     }))
 }
 
+fn random_initial_delay(cadence: Duration) -> Duration {
+    let mut seed = [0u8; 32];
+    if SysRng.try_fill_bytes(&mut seed).is_err() {
+        return Duration::ZERO;
+    }
+    let mut rng = rand::rngs::StdRng::from_seed(seed);
+    rng.random_range(Duration::ZERO..cadence)
+}
+
+async fn poll_endpoint_stats(
+    router: &EndpointRouter,
+    normal_clients: &ClientPool,
+    high_priority_clients: &ClientPool,
+    endpoints_rx: &watch::Receiver<Arc<Endpoints>>,
+    endpoint: &Endpoint,
+    stats_timeout: Duration,
+) -> Result<Stats, StatsError> {
+    let checked_at = Instant::now();
+    let result = fetch_stats_inner(high_priority_clients, endpoint, stats_timeout).await;
+    if let Err(err) = &result {
+        if err.should_retire_timed_out() {
+            high_priority_clients.on_probe_transport_failure(endpoint, checked_at);
+            normal_clients.on_probe_transport_failure(endpoint, checked_at);
+        }
+        tracing::warn!(%endpoint, %err, "failed to get Cachey /stats");
+    }
+    if endpoints_rx.borrow().contains(endpoint) {
+        router.record_poll(
+            endpoint.clone(),
+            checked_at,
+            Instant::now(),
+            result.as_ref().ok().copied(),
+        );
+    }
+    result
+}
+
 async fn poll_stats_round(
     router: &EndpointRouter,
+    normal_clients: &Arc<ClientPool>,
     high_priority_clients: &Arc<ClientPool>,
     endpoints: &Endpoints,
     endpoints_rx: &watch::Receiver<Arc<Endpoints>>,
@@ -429,22 +494,21 @@ async fn poll_stats_round(
         if !endpoints_rx.borrow().contains(endpoint) {
             continue;
         }
-        let clients = Arc::clone(high_priority_clients);
+        let normal_clients = Arc::clone(normal_clients);
+        let high_clients = Arc::clone(high_priority_clients);
         let router = router.clone();
         let endpoints_rx = endpoints_rx.clone();
         let endpoint = endpoint.clone();
         tasks.spawn(async move {
-            let checked_at = Instant::now();
-            let stats = match fetch_stats_inner(&clients, &endpoint, stats_timeout).await {
-                Ok(stats) => Some(stats),
-                Err(err) => {
-                    tracing::warn!(%endpoint, %err, "failed to get Cachey /stats");
-                    None
-                }
-            };
-            if endpoints_rx.borrow().contains(&endpoint) {
-                router.record_poll(endpoint, checked_at, Instant::now(), stats);
-            }
+            let _ = poll_endpoint_stats(
+                &router,
+                &normal_clients,
+                &high_clients,
+                &endpoints_rx,
+                &endpoint,
+                stats_timeout,
+            )
+            .await;
         });
     }
     while tasks.join_next().await.is_some() {}
@@ -480,21 +544,47 @@ impl CacheyClient {
     /// constructing `CacheyClient` or [`Profile`] (both bind metric handles and register
     /// descriptions automatically via [`describe`]).
     ///
-    /// # Panics
-    ///
-    /// Panics if called outside a Tokio runtime.
+    /// Returns [`ConfigError::Invalid`] if called outside a Tokio runtime.
     pub fn new(
         config: ClientConfig,
         endpoints: watch::Receiver<Arc<Endpoints>>,
     ) -> Result<Self, ConfigError> {
-        Self::new_inner(config, endpoints, true)
+        Self::new_inner(config, endpoints, StreamDialer::Tcp, true)
+    }
+
+    /// Creates a client backed by a dynamic [`Endpoints`] watch channel and a custom async stream
+    /// connector instead of direct `tokio::net::TcpStream` dials.
+    ///
+    /// Each dial receives the target [`Endpoint`] verbatim and returns a connected byte stream.
+    /// TCP socket tuning (`TCP_NODELAY`, TCP keepalive, `TCP_USER_TIMEOUT`) is skipped for custom
+    /// streams, while HTTP/2 pooling, `/stats` polling, rendezvous hashing, load-aware routing,
+    /// [`Timeouts::connect`] enforcement, and endpoint demotion/failover work identically.
+    ///
+    /// [`ClientConfig::tls`] controls both TLS 1.3 + `h2` ALPN wrapping on top of the stream
+    /// returned by `connector` and the HTTP/2 `:scheme` pseudo-header: use
+    /// [`TlsMode::Plaintext`] for plaintext HTTP/2 prior-knowledge (`h2c`, `:scheme: http`, e.g.
+    /// simulated networks or L3/L4 tunnels), and [`TlsMode::Standard`],
+    /// [`TlsMode::InsecureSelfSigned`], or [`TlsMode::Custom`] to layer TLS over the custom stream
+    /// (`:scheme: https`). Do not wrap the stream in TLS inside `connector` when configuring
+    /// [`TlsMode::Plaintext`], as requests will still carry `:scheme: http`.
+    ///
+    /// Returns [`ConfigError::Invalid`] if called outside a Tokio runtime.
+    pub fn new_with_connector<F, Fut, S>(
+        config: ClientConfig,
+        endpoints: watch::Receiver<Arc<Endpoints>>,
+        connector: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(Endpoint) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<S>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::new_inner(config, endpoints, erase_connector(connector), true)
     }
 
     /// Creates a client targeting a static list of Cachey endpoints.
     ///
-    /// # Panics
-    ///
-    /// Panics if called outside a Tokio runtime.
+    /// Returns [`ConfigError::Invalid`] if called outside a Tokio runtime.
     pub fn from_static(
         config: ClientConfig,
         endpoints: impl IntoIterator<Item = Endpoint>,
@@ -503,18 +593,52 @@ impl CacheyClient {
         Self::new(config, rx)
     }
 
+    /// Creates a client targeting a static list of Cachey endpoints using a custom async stream
+    /// connector. See [`Self::new_with_connector`] for connector and [`TlsMode`] semantics.
+    ///
+    /// Returns [`ConfigError::Invalid`] if called outside a Tokio runtime.
+    pub fn from_static_with_connector<F, Fut, S>(
+        config: ClientConfig,
+        endpoints: impl IntoIterator<Item = Endpoint>,
+        connector: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(Endpoint) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<S>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (_tx, rx) = watch::channel(Arc::new(Endpoints::new(endpoints)));
+        Self::new_with_connector(config, rx, connector)
+    }
+
     #[cfg(test)]
     pub(crate) fn from_static_without_monitor(
         config: ClientConfig,
         endpoints: impl IntoIterator<Item = Endpoint>,
     ) -> Result<Self, ConfigError> {
         let (_tx, rx) = watch::channel(Arc::new(Endpoints::new(endpoints)));
-        Self::new_inner(config, rx, false)
+        Self::new_inner(config, rx, StreamDialer::Tcp, false)
+    }
+
+    #[cfg(test)]
+    fn from_static_with_connector_without_monitor<F, Fut, S>(
+        config: ClientConfig,
+        endpoints: impl IntoIterator<Item = Endpoint>,
+        connector: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(Endpoint) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<S>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (_tx, rx) = watch::channel(Arc::new(Endpoints::new(endpoints)));
+        Self::new_inner(config, rx, erase_connector(connector), false)
     }
 
     fn new_inner(
         config: ClientConfig,
         endpoints: watch::Receiver<Arc<Endpoints>>,
+        dialer: StreamDialer,
         spawn_monitor: bool,
     ) -> Result<Self, ConfigError> {
         config.timeouts.validate().map_err(ConfigError::Invalid)?;
@@ -533,8 +657,15 @@ impl CacheyClient {
         if config.idle_conn_timeout.is_zero() {
             return Err(ConfigError::Invalid("idle_conn_timeout must be positive"));
         }
+        let runtime = spawn_monitor
+            .then(|| {
+                tokio::runtime::Handle::try_current().map_err(|_| {
+                    ConfigError::Invalid("CacheyClient must be constructed inside a Tokio runtime")
+                })
+            })
+            .transpose()?;
 
-        let connector = build_connector(config.tls)?;
+        let connector = build_connector(config.tls, dialer)?;
         describe();
         let normal_clients = Arc::new(ClientPool::new(
             Priority::Normal,
@@ -550,8 +681,9 @@ impl CacheyClient {
         ));
         let router = EndpointRouter::new(config.load_bounds);
 
-        let monitor = spawn_monitor.then(|| {
+        let monitor = runtime.map(|handle| {
             spawn_stats_monitor(
+                &handle,
                 router.clone(),
                 Arc::clone(&normal_clients),
                 Arc::clone(&high_priority_clients),
@@ -641,17 +773,15 @@ impl CacheyClient {
         endpoint: &Endpoint,
         timeout: Duration,
     ) -> Result<Stats, StatsError> {
-        let checked_at = Instant::now();
-        let result = self.fetch_stats(endpoint, timeout).await;
-        if self.current_endpoints().contains(endpoint) {
-            self.router.record_poll(
-                endpoint.clone(),
-                checked_at,
-                Instant::now(),
-                result.as_ref().ok().copied(),
-            );
-        }
-        result
+        poll_endpoint_stats(
+            &self.router,
+            &self.normal_clients,
+            &self.high_priority_clients,
+            &self.endpoints,
+            endpoint,
+            timeout,
+        )
+        .await
     }
 
     async fn fetch_attempt<D: Digest>(
@@ -987,6 +1117,15 @@ async fn next_data_frame(body: &mut hyper::body::Incoming) -> Result<Option<Byte
 enum FetchAttemptError {
     Transport(TransportError),
     Client(ClientError),
+}
+
+impl ResponseError for FetchAttemptError {
+    fn transport_error(&self) -> Option<&TransportError> {
+        match self {
+            Self::Transport(err) => Some(err),
+            Self::Client(_) => None,
+        }
+    }
 }
 
 async fn handle_fetch_response<D: Digest>(
@@ -2414,6 +2553,7 @@ mod tests {
             let round_start = Instant::now();
             poll_stats_round(
                 &client.router,
+                &client.normal_clients,
                 &client.high_priority_clients,
                 &current,
                 &client.endpoints,
@@ -2484,6 +2624,7 @@ mod tests {
         for _ in 0..2 {
             poll_stats_round(
                 &client.router,
+                &client.normal_clients,
                 &client.high_priority_clients,
                 &current,
                 &client.endpoints,
@@ -2588,5 +2729,463 @@ mod tests {
             "{err:?}"
         );
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    fn spawn_duplex_h2c_server(
+        tag: &'static str,
+        hits: Arc<AtomicUsize>,
+    ) -> tokio::io::DuplexStream {
+        use hyper::{server::conn::http2 as server_h2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                let hits = Arc::clone(&hits);
+                async move {
+                    if req.uri().path() == cachey_common::STATS_PATH {
+                        let body = serde_json::to_vec(&Stats {
+                            egress_throughput_10s_bps: 128.0,
+                            ingress_throughput_10s_bps: 64.0,
+                            response_memory_utilization: ResponseMemoryUtilization {
+                                normal: 0.25,
+                                high: 0.10,
+                            },
+                        })
+                        .unwrap();
+                        return Ok::<_, Infallible>(full_resp(StatusCode::OK, body));
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, Infallible>(partial_resp(tag))
+                }
+            });
+            let _ = server_h2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await;
+        });
+        client_io
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_connector_supports_fetch_stats_and_connect_demotion() {
+        use std::sync::atomic::AtomicU8;
+
+        const MODE_OK: u8 = 0;
+        const MODE_REFUSE: u8 = 1;
+        const MODE_HANG: u8 = 2;
+
+        let ep_a: Endpoint = "cachey-0:4242".parse().unwrap();
+        let ep_b: Endpoint = "cachey-1:4242".parse().unwrap();
+        let mode_a = Arc::new(AtomicU8::new(MODE_OK));
+        let dials_a = Arc::new(AtomicUsize::new(0));
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_secs(1),
+                    stats: Duration::from_secs(1),
+                },
+                ..ClientConfig::default()
+            },
+            [ep_a.clone(), ep_b.clone()],
+            {
+                let ep_a = ep_a.clone();
+                let mode_a = Arc::clone(&mode_a);
+                let dials_a = Arc::clone(&dials_a);
+                let hits_a = Arc::clone(&hits_a);
+                let hits_b = Arc::clone(&hits_b);
+                move |endpoint: Endpoint| {
+                    let is_a = endpoint == ep_a;
+                    let mode = mode_a.load(Ordering::SeqCst);
+                    let dials_a = Arc::clone(&dials_a);
+                    let hits = Arc::clone(if is_a { &hits_a } else { &hits_b });
+                    async move {
+                        if is_a {
+                            dials_a.fetch_add(1, Ordering::SeqCst);
+                            if mode == MODE_REFUSE {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionRefused,
+                                    "simulated partition",
+                                ));
+                            }
+                            if mode == MODE_HANG {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        Ok(spawn_duplex_h2c_server(
+                            if is_a { "from-a" } else { "from-b" },
+                            hits,
+                        ))
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        let key_a = find_primary_key(&client, "sim", &ep_a, Priority::Normal);
+        let fetch = || client.fetch(&profile, &key_a, 0..6, FetchHints::default());
+
+        let digest_a = xxh3_64(b"from-a");
+        let got = client
+            .fetch_verified::<_, Xxh3Digest>(
+                &profile,
+                &key_a,
+                0..6,
+                &digest_a,
+                FetchHints::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), b"from-a");
+        let stats = client
+            .poll_stats(&ep_a, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!((stats.egress_throughput_10s_bps - 128.0).abs() < f64::EPSILON);
+
+        let routing = || client.router.routing(&ep_a, Priority::Normal);
+        client.normal_clients.clear();
+        mode_a.store(MODE_REFUSE, Ordering::SeqCst);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
+        assert_eq!(routing(), EndpointRouting::Failed);
+        let dials_after_refuse = dials_a.load(Ordering::SeqCst);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
+        assert_eq!(dials_a.load(Ordering::SeqCst), dials_after_refuse);
+
+        mode_a.store(MODE_OK, Ordering::SeqCst);
+        client
+            .poll_stats(&ep_a, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(routing(), EndpointRouting::Reachable(1.0));
+
+        client.normal_clients.clear();
+        mode_a.store(MODE_HANG, Ordering::SeqCst);
+        let start = Instant::now();
+        assert_eq!(fetch().await.unwrap().as_ref(), b"from-b");
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+        assert_eq!(routing(), EndpointRouting::Failed);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn custom_connector_layers_tls_when_configured() {
+        use hyper::{server::conn::http2 as server_h2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        use crate::test_util::test_tls_acceptor;
+
+        let (acceptor, _cert_der) = test_tls_acceptor();
+        let tls_ep: Endpoint = "localhost:8443".parse().unwrap();
+        let client = CacheyClient::from_static_with_connector(
+            ClientConfig {
+                tls: TlsMode::InsecureSelfSigned,
+                ..ClientConfig::default()
+            },
+            [tls_ep],
+            move |_endpoint| {
+                let acceptor = acceptor.clone();
+                async move {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(server_io).await else {
+                            return;
+                        };
+                        let svc = service_fn(|_req| async {
+                            Ok::<_, Infallible>(partial_resp("tls-duplex"))
+                        });
+                        let _ = server_h2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                    Ok(client_io)
+                }
+            },
+        )
+        .unwrap();
+        let profile = Profile::new("tls-sim", ["r0"]).unwrap();
+        let got = client
+            .fetch(&profile, "k-tls", 0..10, FetchHints::default())
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), b"tls-duplex");
+    }
+
+    fn spawn_blackhole_duplex_server(
+        conn_gen: usize,
+        blackholed_stats_gen: Arc<AtomicUsize>,
+        blackholed_all_gen: Arc<AtomicUsize>,
+    ) -> tokio::io::DuplexStream {
+        use hyper::{server::conn::http2 as server_h2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                let blackholed_stats_gen = Arc::clone(&blackholed_stats_gen);
+                let blackholed_all_gen = Arc::clone(&blackholed_all_gen);
+                async move {
+                    let is_stats = req.uri().path() == super::STATS_PATH;
+                    if conn_gen <= blackholed_all_gen.load(Ordering::SeqCst)
+                        || (is_stats && conn_gen <= blackholed_stats_gen.load(Ordering::SeqCst))
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                    if is_stats {
+                        Ok::<_, Infallible>(full_resp(
+                            StatusCode::OK,
+                            serde_json::to_string(&Stats::default()).unwrap(),
+                        ))
+                    } else {
+                        Ok(partial_resp("fresh!"))
+                    }
+                }
+            });
+            let _ = server_h2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await;
+        });
+        client_io
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_probe_timeout_retires_blackholed_connections_for_immediate_recovery() {
+        let ep: Endpoint = "cachey-blackhole:4242".parse().unwrap();
+        let blackholed_stats_gen = Arc::new(AtomicUsize::new(0));
+        let blackholed_all_gen = Arc::new(AtomicUsize::new(0));
+        let dial_gen = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_millis(100),
+                    stats: Duration::from_millis(50),
+                },
+                ..ClientConfig::default()
+            },
+            [ep.clone()],
+            {
+                let blackholed_stats_gen = Arc::clone(&blackholed_stats_gen);
+                let blackholed_all_gen = Arc::clone(&blackholed_all_gen);
+                let dial_gen = Arc::clone(&dial_gen);
+                move |_endpoint: Endpoint| {
+                    let conn_gen = dial_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stats_gen = Arc::clone(&blackholed_stats_gen);
+                    let all_gen = Arc::clone(&blackholed_all_gen);
+                    async move { Ok(spawn_blackhole_duplex_server(conn_gen, stats_gen, all_gen)) }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        let fetch = || client.fetch(&profile, "k", 0..6, FetchHints::default());
+        let poll = || client.poll_stats(&ep, Duration::from_millis(50));
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+        poll().await.unwrap();
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
+        assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 1);
+
+        // Probe-only timeout retires the probe's connection without evicting healthy normal slots.
+        blackholed_stats_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        assert!(matches!(
+            poll().await,
+            Err(StatsError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 0);
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
+        let dials_before_fetch = dial_gen.load(Ordering::SeqCst);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+        assert_eq!(dial_gen.load(Ordering::SeqCst), dials_before_fetch);
+
+        // Fetch timeout first, then /stats timeout -> retires both blackholed sockets.
+        poll().await.unwrap();
+        blackholed_all_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        assert!(matches!(
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
+        assert!(matches!(
+            poll().await,
+            Err(StatsError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 0);
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 0);
+        poll().await.unwrap();
+        assert_eq!(
+            client.router.routing(&ep, Priority::Normal),
+            EndpointRouting::Reachable(1.0)
+        );
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+
+        // Reverse ordering: /stats times out and recovers on a fresh socket while an in-flight
+        // normal fetch is still waiting on its blackholed socket; once that fetch times out, its
+        // slot retires immediately.
+        blackholed_all_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        let (fetch_res, _) = tokio::join!(fetch(), async {
+            assert!(matches!(
+                poll().await,
+                Err(StatsError::Transport(TransportError::RequestTimeout(_)))
+            ));
+            poll().await.unwrap()
+        });
+        assert!(matches!(
+            fetch_res,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 0);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+    }
+
+    #[test]
+    fn constructors_return_config_error_outside_tokio_runtime() {
+        let ep: Endpoint = "127.0.0.1:4242".parse().unwrap();
+        let cfg = ClientConfig {
+            tls: TlsMode::Plaintext,
+            ..ClientConfig::default()
+        };
+        let err = CacheyClient::from_static(cfg.clone(), [ep.clone()]).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+
+        let err = CacheyClient::from_static_with_connector(cfg, [ep], |_| async {
+            let (a, _b) = tokio::io::duplex(64);
+            Ok(a)
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_fetch_timeouts_retire_stalled_normal_socket_while_stats_stays_healthy() {
+        let ep: Endpoint = "cachey-stalled-normal:4242".parse().unwrap();
+        let blackholed_all_gen = Arc::new(AtomicUsize::new(0));
+        let blackholed_stats_gen = Arc::new(AtomicUsize::new(0));
+        let dial_gen = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_millis(100),
+                    stats: Duration::from_millis(50),
+                },
+                ..ClientConfig::default()
+            },
+            [ep.clone()],
+            {
+                let blackholed_all_gen = Arc::clone(&blackholed_all_gen);
+                let blackholed_stats_gen = Arc::clone(&blackholed_stats_gen);
+                let dial_gen = Arc::clone(&dial_gen);
+                move |_endpoint: Endpoint| {
+                    let conn_gen = dial_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stats_gen = Arc::clone(&blackholed_stats_gen);
+                    let all_gen = Arc::clone(&blackholed_all_gen);
+                    async move { Ok(spawn_blackhole_duplex_server(conn_gen, stats_gen, all_gen)) }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        let fetch = || client.fetch(&profile, "k", 0..6, FetchHints::default());
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+        let normal_gen = dial_gen.load(Ordering::SeqCst);
+        client
+            .poll_stats(&ep, Duration::from_millis(50))
+            .await
+            .unwrap();
+
+        // Blackhole ONLY the normal connection (gen 1) while /stats (gen 2) stays healthy.
+        blackholed_all_gen.store(normal_gen, Ordering::SeqCst);
+        assert!(matches!(
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
+
+        // /stats stays healthy, yet a 2nd consecutive fetch timeout with no progress retires gen 1.
+        client
+            .poll_stats(&ep, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(matches!(
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 0);
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_failure_does_not_taint_connection_with_newer_progress() {
+        let ep: Endpoint = "cachey-progress:4242".parse().unwrap();
+        let blackholed_stats_gen = Arc::new(AtomicUsize::new(0));
+        let blackholed_all_gen = Arc::new(AtomicUsize::new(0));
+        let dial_gen = Arc::new(AtomicUsize::new(0));
+
+        let client = CacheyClient::from_static_with_connector_without_monitor(
+            ClientConfig {
+                tls: TlsMode::Plaintext,
+                timeouts: Timeouts {
+                    connect: Duration::from_millis(50),
+                    fetch: Duration::from_millis(100),
+                    stats: Duration::from_millis(80),
+                },
+                ..ClientConfig::default()
+            },
+            [ep.clone()],
+            {
+                let blackholed_stats_gen = Arc::clone(&blackholed_stats_gen);
+                let blackholed_all_gen = Arc::clone(&blackholed_all_gen);
+                let dial_gen = Arc::clone(&dial_gen);
+                move |_endpoint: Endpoint| {
+                    let conn_gen = dial_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stats_gen = Arc::clone(&blackholed_stats_gen);
+                    let all_gen = Arc::clone(&blackholed_all_gen);
+                    async move { Ok(spawn_blackhole_duplex_server(conn_gen, stats_gen, all_gen)) }
+                }
+            },
+        )
+        .unwrap();
+
+        let profile = Profile::new("sim", ["r0"]).unwrap();
+        let fetch = || client.fetch(&profile, "k", 0..6, FetchHints::default());
+        client
+            .poll_stats(&ep, Duration::from_millis(80))
+            .await
+            .unwrap();
+        blackholed_stats_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+
+        // Start a slow failing /stats probe, and while it is waiting open & use a fresh normal
+        // connection so its `last_progress_at > probe_started_at`.
+        let (probe_res, fetch_res) =
+            tokio::join!(client.poll_stats(&ep, Duration::from_millis(80)), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                fetch().await
+            });
+        assert!(matches!(
+            probe_res,
+            Err(StatsError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(fetch_res.unwrap().as_ref(), b"fresh!");
+
+        // Because the normal connection made progress after the probe started, a single fetch
+        // timeout afterward must NOT retire it (it was not tainted by the older probe failure).
+        blackholed_all_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        assert!(matches!(
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
     }
 }

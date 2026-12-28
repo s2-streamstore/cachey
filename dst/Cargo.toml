@@ -1,0 +1,36 @@
+[package]
+name = "cachey-dst"
+version = "0.0.0"
+edition = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = false
+description = "Deterministic simulation tests for Cachey and cachey-client using mad-turmoil"
+
+[[test]]
+name = "cluster_dst"
+path = "tests/cluster_dst/main.rs"
+
+[dev-dependencies]
+axum = { workspace = true }
+bytes = { workspace = true }
+bytesize = { workspace = true }
+cachey = { path = "../server", default-features = false }
+cachey-client = { path = "../client" }
+crc-turbo = { workspace = true, features = ["std"] }
+getrandom = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http2", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+mad-turmoil = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+turmoil = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[lints]
+workspace = true

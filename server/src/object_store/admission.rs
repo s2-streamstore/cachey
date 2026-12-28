@@ -1305,12 +1305,12 @@ impl<'a> WaitGuard<'a> {
         let grant = match timeout_at(latest_start, rx).await {
             Ok(Ok(WaitGrant::Expired) | Err(_)) => {
                 self.active = false;
-                #[cfg(test)]
+                #[cfg(all(test, feature = "s3"))]
                 super::simulation::record_queued_admission_timeout();
                 return Err(DownloadError::AdmissionTimeout);
             }
             Err(_) => {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "s3"))]
                 super::simulation::record_queued_admission_timeout();
                 return Err(DownloadError::AdmissionTimeout);
             }
@@ -1321,7 +1321,7 @@ impl<'a> WaitGuard<'a> {
         // elapsed. Dropping `grant` releases any unstarted standby permit outside locks.
         if Instant::now() >= latest_start {
             drop(grant);
-            #[cfg(test)]
+            #[cfg(all(test, feature = "s3"))]
             super::simulation::record_queued_admission_timeout();
             return Err(DownloadError::AdmissionTimeout);
         }
@@ -2352,7 +2352,7 @@ fn step_acquire_copy(
 }
 
 fn finish_acquire_error(err: AcquireError, queued_replica: bool, queued_any: bool) -> AcquireError {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     if queued_any
         && matches!(
             err,
@@ -2362,7 +2362,7 @@ fn finish_acquire_error(err: AcquireError, queued_replica: bool, queued_any: boo
     {
         super::simulation::record_queued_admission_timeout();
     }
-    #[cfg(not(test))]
+    #[cfg(not(all(test, feature = "s3")))]
     let _ = queued_any;
     match err {
         AcquireError::ReplicaTimeout { .. } => AcquireError::ReplicaTimeout {

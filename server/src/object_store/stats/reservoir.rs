@@ -1,12 +1,15 @@
-use std::{
-    collections::BTreeMap,
-    hash::{BuildHasher, RandomState},
-};
+use std::collections::BTreeMap;
 
 use super::LATENCY_DECAY;
 
 /// Samples older than this weigh under 0.4% of a new one.
 const PRUNE_HALF_LIVES: f64 = 8.0;
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Timestamped<T> {
@@ -23,7 +26,7 @@ pub(super) struct Reservoir<T> {
     capacity: usize,
     count: u64,
     pruned: u64,
-    random: RandomState,
+    seed: u64,
     discarded_priority: Option<u64>,
 }
 
@@ -34,7 +37,7 @@ impl<T: Copy> Reservoir<T> {
             capacity,
             count: 0,
             pruned: 0,
-            random: RandomState::new(),
+            seed: getrandom::u64().unwrap_or(0),
             discarded_priority: None,
         }
     }
@@ -61,7 +64,11 @@ impl<T: Copy> Reservoir<T> {
     }
 
     pub fn update(&mut self, at: f64, value: T) {
-        let uniform = ((self.random.hash_one(self.count) >> 11) + 1) as f64 / (1_u64 << 53) as f64;
+        let hashed = splitmix64(
+            self.seed
+                .wrapping_add(self.count.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        );
+        let uniform = ((hashed >> 11) + 1) as f64 / (1_u64 << 53) as f64;
         self.insert(at, value, uniform);
     }
 

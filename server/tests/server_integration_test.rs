@@ -1,3 +1,5 @@
+#![cfg(all(feature = "s3", feature = "server"))]
+
 mod common;
 
 use std::time::Duration;
