@@ -677,9 +677,9 @@ mod tests {
             EndpointRouting::Reachable(weight) => weight,
             EndpointRouting::Failed => panic!("expected reachable for {priority:?}"),
         };
-        let prev_normal = reachable_weight(Priority::Normal);
-        let prev_high = reachable_weight(Priority::High);
-        assert!(prev_normal < 0.25 && prev_high < 0.25);
+        let previous_normal_weight = reachable_weight(Priority::Normal);
+        let previous_high_weight = reachable_weight(Priority::High);
+        assert!(previous_normal_weight < 0.25 && previous_high_weight < 0.25);
 
         // Transient failure must reject older outstanding polls and preserve load history so an
         // overloaded recovery does not snap back toward 1.0.
@@ -704,18 +704,21 @@ mod tests {
         advance(Duration::from_secs(2)).await;
         let recovered_at = Instant::now();
         router.record_poll(ep.clone(), recovered_at, recovered_at, Some(saturated));
-        for (priority, prev) in [(Priority::Normal, prev_normal), (Priority::High, prev_high)] {
+        for (priority, previous_weight) in [
+            (Priority::Normal, previous_normal_weight),
+            (Priority::High, previous_high_weight),
+        ] {
             let weight = reachable_weight(priority);
             assert!(
-                weight <= prev + 1e-9,
-                "{priority:?}: weight jumped from {prev} to {weight} after transient failure"
+                weight <= previous_weight + 1e-9,
+                "{priority:?}: weight jumped from {previous_weight} to {weight} after transient failure"
             );
         }
 
         // A missed large-pool round (t=0 good -> t=20 failed -> t=32 overloaded recovery) spans
         // more than one stats_freshness window since the last success, yet the endpoint stayed
         // continuously monitored; retain the baseline so recovery does not jump back toward 1.0.
-        let before_missed_round = reachable_weight(Priority::Normal);
+        let weight_before_missed_round = reachable_weight(Priority::Normal);
         advance(Duration::from_secs(20)).await;
         let failed_at = Instant::now();
         router.record_poll(ep.clone(), failed_at, failed_at, None);
@@ -731,10 +734,10 @@ mod tests {
             recovered_after_missed,
             Some(saturated),
         );
-        let after_missed_round = reachable_weight(Priority::Normal);
+        let weight_after_missed_round = reachable_weight(Priority::Normal);
         assert!(
-            after_missed_round <= before_missed_round + 1e-9,
-            "weight jumped from {before_missed_round} to {after_missed_round} after missed round"
+            weight_after_missed_round <= weight_before_missed_round + 1e-9,
+            "weight jumped from {weight_before_missed_round} to {weight_after_missed_round} after missed round"
         );
 
         // An extended failure streak past 2 * stats_freshness still expires genuinely old history.
