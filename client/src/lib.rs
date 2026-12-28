@@ -477,8 +477,8 @@ async fn poll_stats_round(
                 Ok(stats) => Some(stats),
                 Err(err) => {
                     if err.should_retire_timed_out() {
-                        high_clients.retire_timed_out(&endpoint);
-                        normal_clients.retire_timed_out(&endpoint);
+                        high_clients.on_probe_transport_failure(&endpoint);
+                        normal_clients.on_probe_transport_failure(&endpoint);
                     }
                     tracing::warn!(%endpoint, %err, "failed to get Cachey /stats");
                     None
@@ -756,8 +756,9 @@ impl CacheyClient {
         if let Err(err) = &result
             && err.should_retire_timed_out()
         {
-            self.high_priority_clients.retire_timed_out(endpoint);
-            self.normal_clients.retire_timed_out(endpoint);
+            self.high_priority_clients
+                .on_probe_transport_failure(endpoint);
+            self.normal_clients.on_probe_transport_failure(endpoint);
         }
         if self.current_endpoints().contains(endpoint) {
             self.router.record_poll(
@@ -2974,23 +2975,17 @@ mod tests {
 
         let profile = Profile::new("sim", ["r0"]).unwrap();
         let fetch = || client.fetch(&profile, "k", 0..6, FetchHints::default());
+        let poll = || client.poll_stats(&ep, Duration::from_millis(50));
         assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
-        client
-            .poll_stats(&ep, Duration::from_millis(50))
-            .await
-            .unwrap();
+        poll().await.unwrap();
         assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
         assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 1);
 
         // Probe-only timeout retires the probe's connection without evicting healthy normal slots.
         blackholed_stats_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
-        let err = client
-            .poll_stats(&ep, Duration::from_millis(50))
-            .await
-            .unwrap_err();
         assert!(matches!(
-            err,
-            StatsError::Transport(TransportError::RequestTimeout(_))
+            poll().await,
+            Err(StatsError::Transport(TransportError::RequestTimeout(_)))
         ));
         assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 0);
         assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
@@ -2998,37 +2993,43 @@ mod tests {
         assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
         assert_eq!(dial_gen.load(Ordering::SeqCst), dials_before_fetch);
 
-        // Once the normal slot also independently times out, /stats failure retires both.
-        client
-            .poll_stats(&ep, Duration::from_millis(50))
-            .await
-            .unwrap();
+        // Fetch timeout first, then /stats timeout -> retires both blackholed sockets.
+        poll().await.unwrap();
         blackholed_all_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
-        let fetch_err = fetch().await.unwrap_err();
         assert!(matches!(
-            fetch_err,
-            ClientError::Transport(TransportError::RequestTimeout(_))
+            fetch().await,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
         ));
         assert_eq!(client.normal_clients.ready_slot_count(&ep), 1);
-        let err = client
-            .poll_stats(&ep, Duration::from_millis(50))
-            .await
-            .unwrap_err();
         assert!(matches!(
-            err,
-            StatsError::Transport(TransportError::RequestTimeout(_))
+            poll().await,
+            Err(StatsError::Transport(TransportError::RequestTimeout(_)))
         ));
         assert_eq!(client.high_priority_clients.ready_slot_count(&ep), 0);
         assert_eq!(client.normal_clients.ready_slot_count(&ep), 0);
-
-        client
-            .poll_stats(&ep, Duration::from_millis(50))
-            .await
-            .unwrap();
+        poll().await.unwrap();
         assert_eq!(
             client.router.routing(&ep, Priority::Normal),
             EndpointRouting::Reachable(1.0)
         );
+        assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
+
+        // Reverse ordering: /stats times out and recovers on a fresh socket while an in-flight
+        // normal fetch is still waiting on its blackholed socket; once that fetch times out, its
+        // slot retires immediately.
+        blackholed_all_gen.store(dial_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        let (fetch_res, _) = tokio::join!(fetch(), async {
+            assert!(matches!(
+                poll().await,
+                Err(StatsError::Transport(TransportError::RequestTimeout(_)))
+            ));
+            poll().await.unwrap()
+        });
+        assert!(matches!(
+            fetch_res,
+            Err(ClientError::Transport(TransportError::RequestTimeout(_)))
+        ));
+        assert_eq!(client.normal_clients.ready_slot_count(&ep), 0);
         assert_eq!(fetch().await.unwrap().as_ref(), b"fresh!");
     }
 

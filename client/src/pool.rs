@@ -69,6 +69,13 @@ impl Drop for ReadyConn {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotHealth {
+    Healthy,
+    FetchTimedOut,
+    ProbeFailed,
+}
+
 enum SlotState {
     Idle,
     Connecting {
@@ -78,7 +85,7 @@ enum SlotState {
     Ready {
         generation: u64,
         opened_at: Instant,
-        timed_out: bool,
+        health: SlotHealth,
         conn: ReadyConn,
     },
 }
@@ -224,7 +231,7 @@ impl EndpointState {
             slot.state = SlotState::Ready {
                 generation,
                 opened_at: now,
-                timed_out: false,
+                health: SlotHealth::Healthy,
                 conn: ReadyConn::new(sender, metrics),
             };
             self.spill_cooldown_until = None;
@@ -313,29 +320,59 @@ impl EndpointState {
         evicted
     }
 
-    fn set_timed_out(&mut self, idx: usize, generation: u64, value: bool) {
+    fn mark_healthy(&mut self, idx: usize, generation: u64) {
         if let SlotState::Ready {
             generation: g,
-            timed_out,
+            health,
             ..
         } = &mut self.slots[idx].state
             && *g == generation
         {
-            *timed_out = value;
+            *health = SlotHealth::Healthy;
         }
     }
 
-    fn retire_timed_out(&mut self) -> SmallVec<[ReadyConn; 4]> {
+    fn on_fetch_timeout(&mut self, idx: usize, generation: u64) -> Option<ReadyConn> {
+        let should_retire = match &mut self.slots[idx].state {
+            SlotState::Ready {
+                generation: g,
+                health,
+                ..
+            } if *g == generation => match *health {
+                SlotHealth::ProbeFailed => true,
+                SlotHealth::Healthy | SlotHealth::FetchTimedOut => {
+                    *health = SlotHealth::FetchTimedOut;
+                    false
+                }
+            },
+            _ => false,
+        };
+        if should_retire
+            && let SlotState::Ready { conn, .. } =
+                std::mem::replace(&mut self.slots[idx].state, SlotState::Idle)
+        {
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
+    fn on_probe_transport_failure(&mut self) -> SmallVec<[ReadyConn; 4]> {
         let mut retired = SmallVec::new();
         for slot in &mut self.slots {
-            if matches!(
-                slot.state,
-                SlotState::Ready {
-                    timed_out: true,
-                    ..
-                }
-            ) && let SlotState::Ready { conn, .. } =
-                std::mem::replace(&mut slot.state, SlotState::Idle)
+            let should_retire = match &mut slot.state {
+                SlotState::Ready { health, .. } => match *health {
+                    SlotHealth::FetchTimedOut => true,
+                    SlotHealth::Healthy | SlotHealth::ProbeFailed => {
+                        *health = SlotHealth::ProbeFailed;
+                        false
+                    }
+                },
+                _ => false,
+            };
+            if should_retire
+                && let SlotState::Ready { conn, .. } =
+                    std::mem::replace(&mut slot.state, SlotState::Idle)
             {
                 retired.push(conn);
             }
@@ -458,8 +495,13 @@ impl EndpointSlotGroup {
         }
     }
 
-    fn set_slot_timed_out(&self, idx: usize, generation: u64, value: bool) {
-        self.state.lock().set_timed_out(idx, generation, value);
+    fn mark_slot_healthy(&self, idx: usize, generation: u64) {
+        self.state.lock().mark_healthy(idx, generation);
+    }
+
+    fn on_slot_fetch_timeout(&self, idx: usize, generation: u64) {
+        let retired = self.state.lock().on_fetch_timeout(idx, generation);
+        drop(retired);
     }
 
     fn evict_idle(&self, now: Instant, max_idle: Duration) {
@@ -758,7 +800,7 @@ impl ClientPool {
             *used_generation = Some(generation);
             match sender.try_send_request(req).await {
                 Ok(resp) => {
-                    lease.group.set_slot_timed_out(lease.idx, generation, false);
+                    lease.group.mark_slot_healthy(lease.idx, generation);
                     return Ok((generation, resp));
                 }
                 Err(mut try_err) => {
@@ -825,7 +867,7 @@ impl ClientPool {
                         lease.group.invalidate_slot(lease.idx, generation, None);
                     }
                     RequestMode::Fetch => {
-                        lease.group.set_slot_timed_out(lease.idx, generation, true);
+                        lease.group.on_slot_fetch_timeout(lease.idx, generation);
                     }
                 }
             }
@@ -841,7 +883,7 @@ impl ClientPool {
                         lease.group.invalidate_slot(lease.idx, generation, None);
                     }
                     RequestMode::Fetch => {
-                        lease.group.set_slot_timed_out(lease.idx, generation, true);
+                        lease.group.on_slot_fetch_timeout(lease.idx, generation);
                     }
                 },
                 TransportError::Hyper(hyper_err) if !is_per_stream_reset(hyper_err) => {
@@ -882,11 +924,11 @@ impl ClientPool {
         }
     }
 
-    pub(crate) fn retire_timed_out(&self, endpoint: &Endpoint) {
+    pub(crate) fn on_probe_transport_failure(&self, endpoint: &Endpoint) {
         let Some(group) = self.endpoints.get(endpoint) else {
             return;
         };
-        let retired = group.state.lock().retire_timed_out();
+        let retired = group.state.lock().on_probe_transport_failure();
         drop(retired);
     }
 
