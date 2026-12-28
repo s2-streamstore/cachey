@@ -102,21 +102,15 @@ jobs:
           for log_file in "$RUNNER_TEMP/dst-scripted.log" "$RUNNER_TEMP/dst-chaos.log"; do
             if [ -f "$log_file" ]; then
               printf '=== %s ===\n' "$(basename "$log_file")" >> "$CLEAN_LOG"
-              perl -pe 's/\e(?:\[[0-9;?]*[ -\/]*[@-~]|\][^\a\e]*(?:\a|\e\\))//g; s/\r//g' "$log_file" >> "$CLEAN_LOG"
+              perl -pe 's/\e(?:\[[0-9;?]*[ -\/]*[@-~]|\][^\a\e]*(?:\a|\e\\))//g; s/[\r\0]//g' "$log_file" >> "$CLEAN_LOG"
               printf '\n' >> "$CLEAN_LOG"
             fi
           done
 
-          REPRO_CMDS=$(
-            grep -oE 'CACHEY_DST_SEED=[0-9]+( CACHEY_DST_CHAOS_ROUNDS=[0-9]+)? cargo test [^)"'\''[:cntrl:]]{1,240}' "$CLEAN_LOG" \
-              | awk '!seen[$0]++' || true
-          )
-          REPRO_TOTAL=0
-          REPRO_SHOWN=""
-          if [ -n "$REPRO_CMDS" ]; then
-            REPRO_TOTAL=$(printf '%s\n' "$REPRO_CMDS" | wc -l | tr -d ' ')
-            REPRO_SHOWN=$(printf '%s\n' "$REPRO_CMDS" | head -n 25)
-          fi
+          REPRO_FILE="$RUNNER_TEMP/dst-repro.log"
+          (grep -aoE 'CACHEY_DST_SEED=[0-9]+( CACHEY_DST_CHAOS_ROUNDS=[0-9]+)? cargo test [^)"'\''[:cntrl:]]{1,240}' "$CLEAN_LOG" || true) \
+            | awk '!seen[$0]++' > "$REPRO_FILE"
+          REPRO_TOTAL=$(wc -l < "$REPRO_FILE" | tr -d ' ')
 
           EXCERPT_FILE="$RUNNER_TEMP/dst-excerpt.log"
           if [ -s "$CLEAN_LOG" ]; then
@@ -144,11 +138,11 @@ jobs:
             echo "- **Run:** ${RUN_URL}"
             echo "- **Commit:** \`${COMMIT_SHA}\`"
             echo "- **Trigger:** \`${TRIGGER_EVENT}\`"
-            if [ -n "$REPRO_SHOWN" ]; then
+            if [ "$REPRO_TOTAL" -gt 0 ]; then
               echo ""
               echo "### Reproduce"
               echo '```sh'
-              printf '%s\n' "$REPRO_SHOWN"
+              awk 'NR <= 25' "$REPRO_FILE"
               if [ "$REPRO_TOTAL" -gt 25 ]; then
                 echo "# ... and $((REPRO_TOTAL - 25)) more failing seed(s); see full run log"
               fi
@@ -161,9 +155,9 @@ jobs:
             echo "<details>"
             echo "<summary>Last 80 lines of log output</summary>"
             echo ""
-            echo '~~~~text'
+            echo '~~~~~~text'
             cat "$EXCERPT_FILE"
-            echo '~~~~'
+            echo '~~~~~~'
             echo ""
             echo "</details>"
           } > "$REPORT_FILE"
