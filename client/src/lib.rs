@@ -3326,30 +3326,33 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stats_poll_round_runs_concurrently_so_hung_endpoints_stay_demoted() {
-        let healthy = spawn_h2(|_| async {
-            full_resp(
-                StatusCode::OK,
-                serde_json::to_vec(&Stats::default()).unwrap(),
-            )
-        })
-        .await;
         let mut listeners = Vec::new();
         let mut hung = Vec::new();
         for _ in 0..97 {
-            // Bound TCP listeners that never accept/handshake hang until stats timeout.
+            // Bound TCP listeners that never accept/handshake hang until connect/stats timeout.
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             hung.push(Endpoint::try_from(listener.local_addr().unwrap()).unwrap());
             listeners.push(listener);
         }
-        let mut endpoints = vec![healthy.endpoint.clone()];
-        endpoints.extend(hung.iter().cloned());
-        let client = test_client(endpoints);
-        let current = client.current_endpoints();
         let stats_timeout = Duration::from_secs(4);
+        let client = CacheyClient::from_static_without_monitor(
+            ClientConfig {
+                tls: TlsMode::InsecureSelfSigned,
+                timeouts: Timeouts {
+                    connect: stats_timeout,
+                    stats: stats_timeout,
+                    ..Timeouts::default()
+                },
+                ..ClientConfig::default()
+            },
+            hung.clone(),
+        )
+        .unwrap();
+        let current = client.current_endpoints();
         let freshness = LoadBounds::default().stats_freshness;
 
-        // 97 hung endpoints + 1 responsive peer at 32-way concurrency take 4 waves (~16s < 20s
-        // default freshness), so hung endpoints remain Failed across consecutive rounds.
+        // 97 hung endpoints at 32-way concurrency take 4 full 4s waves (~16s < 20s default
+        // freshness), so Wave 1 stays Failed until its next round completes without expiring.
         for _ in 0..2 {
             let round_start = Instant::now();
             poll_stats_round(
@@ -3360,17 +3363,93 @@ mod tests {
                 stats_timeout,
             )
             .await;
+            let elapsed = round_start.elapsed();
             assert!(
-                round_start.elapsed() < freshness,
-                "round took {:?} >= freshness {freshness:?}",
-                round_start.elapsed()
+                elapsed >= Duration::from_secs(15) && elapsed < freshness,
+                "round took {elapsed:?} (expected 4 waves of {stats_timeout:?} under {freshness:?})"
             );
-            assert_eq!(
-                client
-                    .endpoint_loads
-                    .endpoint_routing(&healthy.endpoint, Priority::Normal),
-                EndpointRouting::Reachable(1.0)
+            let max_age = client
+                .endpoint_loads
+                .entries
+                .iter()
+                .map(|entry| entry.recorded_at.elapsed())
+                .max()
+                .unwrap();
+            assert!(
+                max_age + stats_timeout < freshness,
+                "oldest failed entry ({max_age:?}) would expire before next wave ({stats_timeout:?} vs {freshness:?})"
             );
+            for ep in &hung {
+                assert_eq!(
+                    client.endpoint_loads.endpoint_routing(ep, Priority::Normal),
+                    EndpointRouting::Failed
+                );
+            }
+        }
+        drop(listeners);
+    }
+
+    #[tokio::test]
+    async fn stats_poll_round_keeps_responsive_peer_fresh_alongside_hung_endpoints() {
+        let overloaded = Stats {
+            response_memory_utilization: ResponseMemoryUtilization {
+                normal: 0.90,
+                high: 0.50,
+            },
+            ..Stats::default()
+        };
+        let (healthy, _) = spawn_stats_endpoint(overloaded, Bytes::new()).await;
+        let mut listeners = Vec::new();
+        let mut hung = Vec::new();
+        for _ in 0..35 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            hung.push(Endpoint::try_from(listener.local_addr().unwrap()).unwrap());
+            listeners.push(listener);
+        }
+        let mut endpoints = vec![healthy.endpoint.clone()];
+        endpoints.extend(hung.iter().cloned());
+        let stats_timeout = Duration::from_millis(500);
+        let client = CacheyClient::from_static_without_monitor(
+            ClientConfig {
+                tls: TlsMode::InsecureSelfSigned,
+                timeouts: Timeouts {
+                    connect: stats_timeout,
+                    stats: stats_timeout,
+                    ..Timeouts::default()
+                },
+                load_bounds: LoadBounds {
+                    stats_poll_interval: Duration::from_secs(1),
+                    stats_freshness: Duration::from_secs(10),
+                    ..LoadBounds::default()
+                },
+                ..ClientConfig::default()
+            },
+            endpoints,
+        )
+        .unwrap();
+        let current = client.current_endpoints();
+
+        let mut prev_weight = 1.0;
+        for _ in 0..2 {
+            poll_stats_round(
+                &client.endpoint_loads,
+                &client.high_priority_clients,
+                &current,
+                &client.endpoints,
+                stats_timeout,
+            )
+            .await;
+            let EndpointRouting::Reachable(weight) = client
+                .endpoint_loads
+                .endpoint_routing(&healthy.endpoint, Priority::Normal)
+            else {
+                panic!("responsive peer unexpectedly marked Failed");
+            };
+            assert!(
+                weight < prev_weight && weight > MIN_WEIGHT,
+                "expected fresh damped weight < {prev_weight}, got {weight}"
+            );
+            prev_weight = weight;
             for ep in &hung {
                 assert_eq!(
                     client.endpoint_loads.endpoint_routing(ep, Priority::Normal),
