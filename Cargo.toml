@@ -1,6 +1,6 @@
 [workspace]
-members = ["common", "server", "client"]
-default-members = ["common", "server", "client"]
+members = ["common", "server", "client", "dst"]
+default-members = ["common", "server", "client", "dst"]
 resolver = "3"
 
 [workspace.package]
@@ -39,6 +39,7 @@ http-range-header = "1.1"
 httpdate = "1.0"
 hyper = { version = "1.13", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
+mad-turmoil = "0.2.2"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 metrics-process = "2.4"
@@ -66,6 +67,7 @@ tokio-rustls = { version = "0.26", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+turmoil = "0.7.2"
 xxhash-rust = "0.8"
 zeroize = "1.9"
 

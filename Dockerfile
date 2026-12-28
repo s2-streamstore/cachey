@@ -9,6 +9,7 @@ WORKDIR /build
 RUN --mount=type=bind,source=common,target=/build/common \
     --mount=type=bind,source=server,target=/build/server \
     --mount=type=bind,source=client,target=/build/client \
+    --mount=type=bind,source=dst,target=/build/dst \
     --mount=type=bind,source=README.md,target=/build/README.md \
     --mount=type=bind,source=Cargo.toml,target=/build/Cargo.toml \
     --mount=type=bind,source=Cargo.lock,target=/build/Cargo.lock \
