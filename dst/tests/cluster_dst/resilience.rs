@@ -1,5 +1,7 @@
 use std::{
     collections::BTreeSet,
+    future::Future,
+    pin::pin,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -26,11 +28,11 @@ use tokio::{
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cluster::{
-    CLIENT_NAMES, CatalogEntry, ChaosClientSummary, ClusterState, HOLD_PAGE_OBJECT, POD_NAMES,
-    POD_PORT, PodKeySets, REPLICAS, ReplicaFault, Xxh3Digest, all_endpoints, build_client,
-    build_client_with_config, default_sim_load_bounds, deterministic_bytes, diff_single_pod,
-    pod_endpoint, raw_h2_request, spill_pool_config, try_hold_normal_response, wait_for_boot,
-    wait_for_stats_polls, wait_until_response_memory_clear,
+    CLIENT_NAMES, CatalogEntry, ChaosClientSummary, ClusterState, HOLD_PAGE_OBJECT, NemesisStatus,
+    POD_NAMES, POD_PORT, PodKeySets, REPLICAS, ReplicaFault, Xxh3Digest, all_endpoints,
+    build_client, build_client_with_config, default_sim_load_bounds, deterministic_bytes,
+    diff_single_pod, pod_endpoint, raw_h2_request, spill_pool_config, try_hold_normal_response,
+    wait_for_boot, wait_for_stats_polls, wait_until_response_memory_clear,
 };
 
 pub const DEFAULT_CHAOS_ROUNDS: usize = 16;
@@ -973,7 +975,7 @@ async fn verify_endpoint_churn_and_bounce(
     );
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ChaosFaultCounts {
     pub partitions: u32,
     pub oneway_partitions: u32,
@@ -985,6 +987,53 @@ pub struct ChaosFaultCounts {
     pub memory_holds: u32,
 }
 
+pub struct NemesisDoneGuard {
+    state: Arc<ClusterState>,
+    completed: bool,
+}
+
+impl NemesisDoneGuard {
+    pub fn new(state: Arc<ClusterState>) -> Self {
+        Self {
+            state,
+            completed: false,
+        }
+    }
+
+    pub fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for NemesisDoneGuard {
+    fn drop(&mut self) {
+        let status = if self.completed {
+            NemesisStatus::Completed
+        } else {
+            NemesisStatus::Failed
+        };
+        self.state.set_nemesis_status(status);
+    }
+}
+
+pub async fn drive_nemesis_and_workload<T>(
+    mut nemesis_task: tokio::task::JoinHandle<T>,
+    workload: impl Future<Output = ()>,
+) -> T {
+    let mut workload = pin!(workload);
+    tokio::select! {
+        biased;
+        nemesis_res = &mut nemesis_task => {
+            let output = nemesis_res.expect("nemesis task");
+            workload.await;
+            output
+        }
+        () = &mut workload => {
+            nemesis_task.await.expect("nemesis task")
+        }
+    }
+}
+
 pub async fn run_nemesis(
     seed: u64,
     rounds: usize,
@@ -992,6 +1041,7 @@ pub async fn run_nemesis(
     state: Arc<ClusterState>,
     endpoints_txs: [watch::Sender<Arc<Endpoints>>; 2],
 ) -> ChaosFaultCounts {
+    let done_guard = NemesisDoneGuard::new(Arc::clone(&state));
     let mut rng = StdRng::seed_from_u64(seed ^ 0xdead_beef_baad_f00d);
     let mut counts = ChaosFaultCounts::default();
 
@@ -1001,7 +1051,7 @@ pub async fn run_nemesis(
     }
 
     heal_all_faults(&state, &endpoints_txs, poll_interval).await;
-    state.nemesis_done.store(true, Ordering::Release);
+    done_guard.complete();
     counts
 }
 
@@ -1126,7 +1176,7 @@ pub async fn run_chaos_workload(
             let mut rng = StdRng::seed_from_u64(seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut summary = ChaosClientSummary::default();
 
-            while !state.nemesis_done.load(Ordering::Acquire) {
+            while !state.is_nemesis_done() {
                 let entry = &state.catalog[rng.random_range(0..state.catalog.len())];
                 let profile = if rng.random_bool(0.5) { &bulk } else { &fast };
                 let len = entry.data.len() as u64;
@@ -1156,11 +1206,13 @@ pub async fn run_chaos_workload(
         total.ok += part.ok;
         total.transient_err += part.transient_err;
     }
-    assert!(
-        total.ok > 0,
-        "client {} completed zero successful chaos fetches",
-        CLIENT_NAMES[client_idx]
-    );
+    if state.nemesis_status() == NemesisStatus::Completed {
+        assert!(
+            total.ok > 0,
+            "client {} completed zero successful chaos fetches",
+            CLIENT_NAMES[client_idx]
+        );
+    }
     state.client_chaos.lock()[client_idx] = total;
 }
 
@@ -1368,5 +1420,304 @@ async fn check_strict_catalog_ownership(
     match first_issue {
         Some(issue) => Err(issue),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, SystemTime},
+    };
+
+    use cachey_client::{Endpoints, Priority};
+    use tokio::sync::{Notify, watch};
+
+    use crate::{
+        cluster::{
+            CLIENT_NAMES, ClusterState, NemesisStatus, POD_NAMES, PodLimits, all_endpoints,
+            build_client, default_sim_load_bounds, make_profiles, run_cachey_pod, wait_for_pods,
+        },
+        resilience::{
+            ChaosFaultCounts, NemesisDoneGuard, drive_nemesis_and_workload, run_chaos_workload,
+            run_nemesis,
+        },
+    };
+
+    fn build_test_sim<'a>(
+        seed: u64,
+        simulation_duration: Duration,
+        state: &Arc<ClusterState>,
+    ) -> turmoil::Sim<'a> {
+        let mut sim = turmoil::Builder::new()
+            .rng_seed(seed)
+            .tick_duration(Duration::from_millis(5))
+            .simulation_duration(simulation_duration)
+            .min_message_latency(Duration::from_millis(5))
+            .max_message_latency(Duration::from_millis(15))
+            .epoch(SystemTime::UNIX_EPOCH)
+            .build();
+
+        for (pod_idx, pod_name) in POD_NAMES.into_iter().enumerate() {
+            let state = Arc::clone(state);
+            sim.host(pod_name, move || {
+                run_cachey_pod(pod_idx, Arc::clone(&state), PodLimits::default())
+            });
+        }
+        sim
+    }
+
+    fn register_chaos_client0<T, F>(
+        sim: &mut turmoil::Sim<'_>,
+        seed: u64,
+        state: &Arc<ClusterState>,
+        ep0_rx: watch::Receiver<Arc<Endpoints>>,
+        spawn_nemesis: F,
+    ) where
+        T: Send + 'static,
+        F: FnOnce(Arc<ClusterState>) -> tokio::task::JoinHandle<T> + 'static,
+    {
+        let state_c0 = Arc::clone(state);
+        sim.client(CLIENT_NAMES[0], async move {
+            wait_for_pods(&state_c0).await;
+            let client = Arc::new(build_client(ep0_rx, default_sim_load_bounds()));
+            let (bulk, fast) = make_profiles();
+
+            state_c0.chaos_started.store(true, Ordering::Release);
+            state_c0.chaos_start.notify_waiters();
+
+            let nemesis_task = spawn_nemesis(Arc::clone(&state_c0));
+            let _ = drive_nemesis_and_workload(
+                nemesis_task,
+                run_chaos_workload(
+                    seed,
+                    0,
+                    Arc::clone(&state_c0),
+                    Arc::clone(&client),
+                    bulk,
+                    fast,
+                ),
+            )
+            .await;
+            Ok(())
+        });
+    }
+
+    fn register_chaos_client1(
+        sim: &mut turmoil::Sim<'_>,
+        seed: u64,
+        state: &Arc<ClusterState>,
+        ep1_rx: watch::Receiver<Arc<Endpoints>>,
+    ) {
+        let state_c1 = Arc::clone(state);
+        sim.client(CLIENT_NAMES[1], async move {
+            wait_for_pods(&state_c1).await;
+            if !state_c1.chaos_started.load(Ordering::Acquire) {
+                state_c1.chaos_start.notified().await;
+            }
+            let client = Arc::new(build_client(ep1_rx, default_sim_load_bounds()));
+            let (bulk, fast) = make_profiles();
+
+            run_chaos_workload(
+                seed,
+                1,
+                Arc::clone(&state_c1),
+                Arc::clone(&client),
+                bulk,
+                fast,
+            )
+            .await;
+
+            if !state_c1.chaos_finished.load(Ordering::Acquire) {
+                state_c1.chaos_done.notified().await;
+            }
+            Ok(())
+        });
+    }
+
+    fn run_early_panic_sim(panic_delay: Duration) {
+        let seed = 7;
+        let state = Arc::new(ClusterState::new(seed));
+        let (_ep0_tx, ep0_rx) = watch::channel(all_endpoints());
+        let (_ep1_tx, ep1_rx) = watch::channel(all_endpoints());
+        let mut sim = build_test_sim(seed, Duration::from_secs(60), &state);
+
+        register_chaos_client0(&mut sim, seed, &state, ep0_rx, move |nemesis_state| {
+            tokio::spawn(async move {
+                let _done_guard = NemesisDoneGuard::new(nemesis_state);
+                if !panic_delay.is_zero() {
+                    tokio::time::sleep(panic_delay).await;
+                }
+                panic!("simulated early nemesis panic");
+            })
+        });
+        register_chaos_client1(&mut sim, seed, &state, ep1_rx);
+
+        let err = sim
+            .run()
+            .expect_err("early nemesis panic must fail simulation");
+        let msg = format!("{err:?}");
+        assert!(
+            sim.elapsed() < Duration::from_secs(5),
+            "early nemesis panic should fail immediately, elapsed={:?}, err={msg}",
+            sim.elapsed()
+        );
+        assert_eq!(state.nemesis_status(), NemesisStatus::Failed);
+        assert!(
+            msg.contains("nemesis task") && msg.contains("simulated early nemesis panic"),
+            "expected nemesis panic in simulation error, got: {msg}"
+        );
+        assert!(
+            !msg.contains("without completing"),
+            "nemesis panic must not be masked by sim-budget timeout: {msg}"
+        );
+        assert!(
+            !msg.contains("completed zero successful chaos fetches"),
+            "early nemesis panic must not be masked by zero-fetch assertion: {msg}"
+        );
+    }
+
+    #[test]
+    fn nemesis_early_panic_surfaces_immediately() {
+        run_early_panic_sim(Duration::ZERO);
+        run_early_panic_sim(Duration::from_millis(5));
+    }
+
+    #[test]
+    fn nemesis_mid_run_panic_surfaces_immediately() {
+        let seed = 11;
+        let state = Arc::new(ClusterState::new(seed));
+        let (ep0_tx, ep0_rx) = watch::channel(all_endpoints());
+        let (ep1_tx, ep1_rx) = watch::channel(all_endpoints());
+        let mut sim = build_test_sim(seed, Duration::from_secs(60), &state);
+
+        register_chaos_client0(&mut sim, seed, &state, ep0_rx, move |nemesis_state| {
+            tokio::spawn(run_nemesis(
+                seed,
+                24,
+                Duration::from_secs(2),
+                nemesis_state,
+                [ep0_tx, ep1_tx],
+            ))
+        });
+        register_chaos_client1(&mut sim, seed, &state, ep1_rx);
+
+        let err = sim
+            .run()
+            .expect_err("mid-run bounce timeout in run_nemesis must fail simulation");
+        let msg = format!("{err:?}");
+        let total_fetches: u64 = state.fetch_hits(Priority::Normal).into_iter().sum::<u64>()
+            + state.fetch_hits(Priority::High).into_iter().sum::<u64>();
+        assert!(
+            total_fetches > 0,
+            "expected chaos workers to execute fetches before mid-run nemesis panic"
+        );
+        assert!(
+            sim.elapsed() < Duration::from_secs(30),
+            "mid-run nemesis panic should fail promptly instead of hitting 60s budget, elapsed={:?}, err={msg}",
+            sim.elapsed()
+        );
+        assert_eq!(state.nemesis_status(), NemesisStatus::Failed);
+        assert!(
+            msg.contains("nemesis task") && msg.contains("timed out waiting for cachey-"),
+            "expected run_nemesis wait_for_boot panic, got: {msg}"
+        );
+        assert!(
+            !msg.contains("without completing"),
+            "mid-run nemesis panic must not be masked by sim-budget timeout: {msg}"
+        );
+    }
+
+    #[test]
+    fn zero_fetch_assertion_depends_on_nemesis_status() {
+        let seed = 13;
+
+        let run_with_status = |client_idx: usize, status: NemesisStatus| {
+            let state = Arc::new(ClusterState::new(seed));
+            state.set_nemesis_status(status);
+            let (_ep_tx, ep_rx) = watch::channel(all_endpoints());
+            let mut sim = turmoil::Builder::new()
+                .rng_seed(seed)
+                .simulation_duration(Duration::from_secs(5))
+                .build();
+            let client_state = Arc::clone(&state);
+            sim.client(CLIENT_NAMES[client_idx], async move {
+                let client = Arc::new(build_client(ep_rx, default_sim_load_bounds()));
+                let (bulk, fast) = make_profiles();
+                run_chaos_workload(seed, client_idx, client_state, client, bulk, fast).await;
+                Ok(())
+            });
+            (sim.run(), state)
+        };
+
+        let (res, _) = run_with_status(0, NemesisStatus::Completed);
+        let err = res.expect_err("normal nemesis completion with zero fetches must fail assertion");
+        assert!(
+            format!("{err:?}").contains("completed zero successful chaos fetches"),
+            "expected zero-fetch assertion on normal nemesis completion, got: {err:?}"
+        );
+
+        let (res, state) = run_with_status(1, NemesisStatus::Failed);
+        res.expect("failed nemesis status must let workload exit without zero-fetch panic");
+        assert_eq!(state.client_chaos.lock()[1].ok, 0);
+    }
+
+    #[tokio::test]
+    async fn drive_nemesis_and_workload_handles_completion_and_cancellation() {
+        let state = Arc::new(ClusterState::new(17));
+        let workload_finished = Arc::new(AtomicBool::new(false));
+
+        let nemesis_state = Arc::clone(&state);
+        let nemesis_task = tokio::spawn(async move {
+            let done_guard = NemesisDoneGuard::new(nemesis_state);
+            tokio::task::yield_now().await;
+            done_guard.complete();
+            ChaosFaultCounts {
+                partitions: 3,
+                ..ChaosFaultCounts::default()
+            }
+        });
+
+        let workload_state = Arc::clone(&state);
+        let finished_flag = Arc::clone(&workload_finished);
+        let faults = drive_nemesis_and_workload(nemesis_task, async move {
+            while !workload_state.is_nemesis_done() {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+            finished_flag.store(true, Ordering::Release);
+        })
+        .await;
+
+        assert_eq!(faults.partitions, 3);
+        assert!(workload_finished.load(Ordering::Acquire));
+        assert_eq!(state.nemesis_status(), NemesisStatus::Completed);
+
+        let cancel_state = Arc::new(ClusterState::new(19));
+        let entered = Arc::new(Notify::new());
+        let nemesis_state = Arc::clone(&cancel_state);
+        let entered_task = Arc::clone(&entered);
+        let cancelled_nemesis = tokio::spawn(async move {
+            let _done_guard = NemesisDoneGuard::new(nemesis_state);
+            entered_task.notify_one();
+            std::future::pending::<ChaosFaultCounts>().await
+        });
+        entered.notified().await;
+        cancelled_nemesis.abort();
+
+        let err = tokio::spawn(drive_nemesis_and_workload(
+            cancelled_nemesis,
+            std::future::pending::<()>(),
+        ))
+        .await
+        .expect_err("cancelled nemesis must fail drive_nemesis_and_workload");
+        assert_eq!(cancel_state.nemesis_status(), NemesisStatus::Failed);
+        assert!(
+            format!("{err:?}").contains("nemesis task"),
+            "unexpected error for cancelled nemesis: {err:?}"
+        );
     }
 }

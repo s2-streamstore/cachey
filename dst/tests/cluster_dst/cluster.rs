@@ -6,7 +6,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -248,6 +248,14 @@ pub struct ChaosClientSummary {
     pub transient_err: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NemesisStatus {
+    Running = 0,
+    Completed = 1,
+    Failed = 2,
+}
+
 #[derive(Debug)]
 pub struct ClusterState {
     pub catalog: Vec<CatalogEntry>,
@@ -278,7 +286,7 @@ pub struct ClusterState {
     pub bounces: BounceQueue,
     pub chaos_start: Notify,
     pub chaos_started: AtomicBool,
-    pub nemesis_done: AtomicBool,
+    nemesis_status: AtomicU8,
     pub chaos_done: Notify,
     pub chaos_finished: AtomicBool,
     pub client0_converged_notify: Notify,
@@ -370,7 +378,7 @@ impl ClusterState {
             bounces: BounceQueue::default(),
             chaos_start: Notify::new(),
             chaos_started: AtomicBool::new(false),
-            nemesis_done: AtomicBool::new(false),
+            nemesis_status: AtomicU8::new(NemesisStatus::Running as u8),
             chaos_done: Notify::new(),
             chaos_finished: AtomicBool::new(false),
             client0_converged_notify: Notify::new(),
@@ -508,6 +516,23 @@ impl ClusterState {
 
     pub fn trigger_graceful_drain(&self, pod_idx: usize) {
         self.drain_notifies[pod_idx].notify_waiters();
+    }
+
+    pub fn nemesis_status(&self) -> NemesisStatus {
+        match self.nemesis_status.load(Ordering::Acquire) {
+            0 => NemesisStatus::Running,
+            1 => NemesisStatus::Completed,
+            2 => NemesisStatus::Failed,
+            other => unreachable!("invalid NemesisStatus discriminant: {other}"),
+        }
+    }
+
+    pub fn set_nemesis_status(&self, status: NemesisStatus) {
+        self.nemesis_status.store(status as u8, Ordering::Release);
+    }
+
+    pub fn is_nemesis_done(&self) -> bool {
+        self.nemesis_status() != NemesisStatus::Running
     }
 
     pub fn multi_page_expected_straddle(&self, half_window: usize) -> Bytes {

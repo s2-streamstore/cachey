@@ -25,9 +25,9 @@ use self::{
         discover_primary_key_sets, make_profiles, run_cachey_pod, wait_for_pods,
     },
     resilience::{
-        ChaosFaultCounts, DEFAULT_CHAOS_ROUNDS, phase3_coalescing_hedging_and_pool,
-        phase4_partitions_holds_drain_and_bounce, run_chaos_workload, run_nemesis,
-        verify_strict_convergence,
+        ChaosFaultCounts, DEFAULT_CHAOS_ROUNDS, drive_nemesis_and_workload,
+        phase3_coalescing_hedging_and_pool, phase4_partitions_holds_drain_and_bounce,
+        run_chaos_workload, run_nemesis, verify_strict_convergence,
     },
     routing_and_streaming::{
         phase1_steady_state_and_streaming_ingress, phase2a_damped_weighted_routing,
@@ -481,16 +481,18 @@ fn register_chaos_clients(
             Arc::clone(&state_c0),
             [ep0_tx, ep1_tx],
         ));
-        run_chaos_workload(
-            seed,
-            0,
-            Arc::clone(&state_c0),
-            Arc::clone(&client),
-            bulk.clone(),
-            fast.clone(),
+        let faults = drive_nemesis_and_workload(
+            nemesis_task,
+            run_chaos_workload(
+                seed,
+                0,
+                Arc::clone(&state_c0),
+                Arc::clone(&client),
+                bulk.clone(),
+                fast.clone(),
+            ),
         )
         .await;
-        let faults = nemesis_task.await.expect("nemesis task");
         *faults_out.lock() = faults;
 
         state_c0.chaos_finished.store(true, Ordering::Release);
