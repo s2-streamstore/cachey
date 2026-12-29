@@ -49,7 +49,7 @@ impl ResponseError for () {
     }
 }
 
-type SharedDialOutcome = Result<(u64, H2Sender), Arc<TransportError>>;
+type SharedDialOutcome = Result<H2Sender, Arc<TransportError>>;
 
 struct ReadyConn {
     sender: H2Sender,
@@ -69,15 +69,37 @@ impl Drop for ReadyConn {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct SlotLoad {
+    in_flight_streams: usize,
+    in_flight_bytes: u128,
+}
+
+impl SlotLoad {
+    fn add(&mut self, bytes: usize) {
+        self.in_flight_streams += 1;
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(bytes as u128);
+    }
+
+    fn release(&mut self, bytes: usize) {
+        debug_assert!(self.in_flight_streams > 0);
+        self.in_flight_streams = self.in_flight_streams.saturating_sub(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes as u128);
+    }
+}
+
 enum SlotState {
     Idle,
     Connecting {
         generation: u64,
+        load: SlotLoad,
         rx: watch::Receiver<Option<SharedDialOutcome>>,
     },
     Ready {
         generation: u64,
+        load: SlotLoad,
         opened_at: Instant,
+        last_used: Instant,
         last_progress_at: Instant,
         suspect: bool,
         conn: ReadyConn,
@@ -86,9 +108,6 @@ enum SlotState {
 
 struct SlotEntry {
     next_generation: u64,
-    in_flight_streams: usize,
-    in_flight_bytes: u128,
-    last_used: Instant,
     state: SlotState,
 }
 
@@ -96,22 +115,39 @@ impl SlotEntry {
     fn new() -> Self {
         Self {
             next_generation: 0,
-            in_flight_streams: 0,
-            in_flight_bytes: 0,
-            last_used: Instant::now(),
             state: SlotState::Idle,
         }
     }
 
-    fn add_lease(&mut self, bytes: usize) {
-        self.in_flight_streams += 1;
-        self.in_flight_bytes = self.in_flight_bytes.saturating_add(bytes as u128);
+    fn load(&self) -> SlotLoad {
+        match &self.state {
+            SlotState::Idle => SlotLoad::default(),
+            SlotState::Connecting { load, .. } | SlotState::Ready { load, .. } => *load,
+        }
     }
 
-    fn release_lease(&mut self, bytes: usize) {
-        self.in_flight_streams -= 1;
-        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes as u128);
-        self.last_used = Instant::now();
+    fn release_lease(&mut self, generation: u64, bytes: usize) {
+        match &mut self.state {
+            SlotState::Connecting {
+                generation: g,
+                load,
+                ..
+            } if *g == generation => {
+                load.release(bytes);
+            }
+            SlotState::Ready {
+                generation: g,
+                load,
+                last_used,
+                ..
+            } if *g == generation => {
+                load.release(bytes);
+                if load.in_flight_streams == 0 {
+                    *last_used = Instant::now();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -144,7 +180,7 @@ impl Drop for ConnectingGuard {
 
 async fn await_shared_dial(
     mut rx: watch::Receiver<Option<SharedDialOutcome>>,
-) -> Result<(u64, H2Sender), TransportError> {
+) -> Result<H2Sender, TransportError> {
     match rx.wait_for(Option::is_some).await {
         Ok(guard) => guard
             .as_ref()
@@ -156,21 +192,22 @@ async fn await_shared_dial(
 }
 
 enum CheckoutHandle {
-    Ready { generation: u64, sender: H2Sender },
+    Ready(H2Sender),
     Dialing(watch::Receiver<Option<SharedDialOutcome>>),
 }
 
-/// Holds a checked-out `(Endpoint, slot)` and releases its in-flight stream and byte counts
-/// on drop so cancelled or aborted requests never leak load accounting.
+/// Holds a checked-out `(Endpoint, slot, generation)` and releases its in-flight stream and byte
+/// counts on drop while that connection generation remains active in the slot.
 struct SlotLease {
     group: Arc<EndpointSlotGroup>,
     idx: usize,
+    generation: u64,
     bytes: usize,
 }
 
 impl Drop for SlotLease {
     fn drop(&mut self) {
-        self.group.state.lock().slots[self.idx].release_lease(self.bytes);
+        self.group.state.lock().slots[self.idx].release_lease(self.generation, self.bytes);
     }
 }
 
@@ -190,7 +227,8 @@ impl EndpointState {
         group: &Arc<EndpointSlotGroup>,
         idx: usize,
         dial_ctx: &Arc<DialContext>,
-    ) -> watch::Receiver<Option<SharedDialOutcome>> {
+        initial_load: SlotLoad,
+    ) -> (u64, watch::Receiver<Option<SharedDialOutcome>>) {
         dial_ctx.metrics.inc_dial();
         let slot = &mut self.slots[idx];
         slot.next_generation += 1;
@@ -198,6 +236,7 @@ impl EndpointState {
         let (tx, rx) = watch::channel(None);
         slot.state = SlotState::Connecting {
             generation,
+            load: initial_load,
             rx: rx.clone(),
         };
         EndpointSlotGroup::spawn_dial(
@@ -208,7 +247,7 @@ impl EndpointState {
             Arc::clone(dial_ctx),
             tx,
         );
-        rx
+        (generation, rx)
     }
 
     fn install_ready(
@@ -219,12 +258,20 @@ impl EndpointState {
         metrics: PoolMetrics,
     ) -> bool {
         let slot = &mut self.slots[idx];
-        if matches!(slot.state, SlotState::Connecting { generation: g, .. } if g == generation) {
+        if let SlotState::Connecting {
+            generation: g,
+            load,
+            ..
+        } = &slot.state
+            && *g == generation
+        {
+            let load = *load;
             let now = Instant::now();
-            slot.last_used = now;
             slot.state = SlotState::Ready {
                 generation,
+                load,
                 opened_at: now,
+                last_used: now,
                 last_progress_at: now,
                 suspect: false,
                 conn: ReadyConn::new(sender, metrics),
@@ -301,13 +348,18 @@ impl EndpointState {
     fn evict_idle(&mut self, now: Instant, max_idle: Duration) -> SmallVec<[ReadyConn; 4]> {
         let mut evicted = SmallVec::new();
         for slot in &mut self.slots {
-            if !matches!(slot.state, SlotState::Ready { .. }) {
-                continue;
-            }
-            if slot.in_flight_streams == 0
-                && now.saturating_duration_since(slot.last_used) >= max_idle
-                && let SlotState::Ready { conn, .. } =
-                    std::mem::replace(&mut slot.state, SlotState::Idle)
+            if matches!(
+                slot.state,
+                SlotState::Ready {
+                    load: SlotLoad {
+                        in_flight_streams: 0,
+                        ..
+                    },
+                    last_used,
+                    ..
+                } if now.saturating_duration_since(last_used) >= max_idle
+            ) && let SlotState::Ready { conn, .. } =
+                std::mem::replace(&mut slot.state, SlotState::Idle)
             {
                 evicted.push(conn);
             }
@@ -459,7 +511,7 @@ impl EndpointSlotGroup {
                                     group.invalidate_slot(idx, generation, close_err.as_ref());
                                 }
                             });
-                            let _ = tx.send(Some(Ok((generation, sender))));
+                            let _ = tx.send(Some(Ok(sender)));
                         } else {
                             let _ = tx.send(Some(Err(Arc::new(TransportError::DialAborted))));
                         }
@@ -661,12 +713,13 @@ impl ClientPool {
 
     fn overflow_rank(&self, slot: &SlotEntry, idx: usize) -> (bool, bool, u128, usize) {
         let suspect = matches!(slot.state, SlotState::Ready { suspect: true, .. });
-        let at_stream_limit = slot.in_flight_streams >= HTTP2_INITIAL_MAX_SEND_STREAMS;
+        let load = slot.load();
+        let at_stream_limit = load.in_flight_streams >= HTTP2_INITIAL_MAX_SEND_STREAMS;
         let spill_streams = self.config.spill_streams as u128;
         let spill_bytes = self.config.spill_bytes as u128;
-        let pressure = (slot.in_flight_streams as u128)
+        let pressure = (load.in_flight_streams as u128)
             .saturating_mul(spill_bytes)
-            .saturating_add(slot.in_flight_bytes.saturating_mul(spill_streams));
+            .saturating_add(load.in_flight_bytes.saturating_mul(spill_streams));
         (suspect, at_stream_limit, pressure, idx)
     }
 
@@ -677,18 +730,24 @@ impl ClientPool {
         cooldown_active: bool,
     ) -> (usize, Option<usize>) {
         let spill_bytes = self.config.spill_bytes as u128;
+        let has_headroom = |load: SlotLoad| {
+            load.in_flight_streams < self.config.spill_streams && load.in_flight_bytes < spill_bytes
+        };
         if let Some(idx) = slots.iter().position(|slot| {
-            matches!(slot.state, SlotState::Ready { suspect: false, .. })
-                && slot.in_flight_streams < self.config.spill_streams
-                && slot.in_flight_bytes < spill_bytes
+            matches!(
+                slot.state,
+                SlotState::Ready {
+                    suspect: false,
+                    load,
+                    ..
+                } if has_headroom(load)
+            )
         }) {
             return (idx, None);
         }
-        if let Some(idx) = slots.iter().position(|slot| {
-            matches!(slot.state, SlotState::Ready { .. })
-                && slot.in_flight_streams < self.config.spill_streams
-                && slot.in_flight_bytes < spill_bytes
-        }) {
+        if let Some(idx) = slots.iter().position(
+            |slot| matches!(slot.state, SlotState::Ready { load, .. } if has_headroom(load)),
+        ) {
             return (idx, None);
         }
 
@@ -728,8 +787,9 @@ impl ClientPool {
         &self,
         group: &Arc<EndpointSlotGroup>,
         state: &mut EndpointState,
+        bytes: usize,
         allow_spill_dial: bool,
-    ) -> (usize, CheckoutHandle, SmallVec<[ReadyConn; 4]>) {
+    ) -> (usize, u64, CheckoutHandle, SmallVec<[ReadyConn; 4]>) {
         let reaped = state.reap_closed();
         let (idx, bg_dial_idx) = self.select_slot(
             &state.slots,
@@ -738,21 +798,40 @@ impl ClientPool {
         );
 
         if let Some(dial_idx) = bg_dial_idx {
-            let _ = state.start_dial(group, dial_idx, &self.dial_ctx);
+            let _ = state.start_dial(group, dial_idx, &self.dial_ctx, SlotLoad::default());
         }
-        let handle = match &state.slots[idx].state {
+        let (generation, handle) = match &mut state.slots[idx].state {
             SlotState::Ready {
-                generation, conn, ..
-            } => CheckoutHandle::Ready {
-                generation: *generation,
-                sender: conn.sender.clone(),
-            },
-            SlotState::Connecting { rx, .. } => CheckoutHandle::Dialing(rx.clone()),
+                generation,
+                load,
+                conn,
+                ..
+            } => {
+                load.add(bytes);
+                (*generation, CheckoutHandle::Ready(conn.sender.clone()))
+            }
+            SlotState::Connecting {
+                generation,
+                load,
+                rx,
+            } => {
+                load.add(bytes);
+                (*generation, CheckoutHandle::Dialing(rx.clone()))
+            }
             SlotState::Idle => {
-                CheckoutHandle::Dialing(state.start_dial(group, idx, &self.dial_ctx))
+                let (generation, rx) = state.start_dial(
+                    group,
+                    idx,
+                    &self.dial_ctx,
+                    SlotLoad {
+                        in_flight_streams: 1,
+                        in_flight_bytes: bytes as u128,
+                    },
+                );
+                (generation, CheckoutHandle::Dialing(rx))
             }
         };
-        (idx, handle, reaped)
+        (idx, generation, handle, reaped)
     }
 
     fn checkout_slot(
@@ -762,25 +841,30 @@ impl ClientPool {
         allow_spill_dial: bool,
     ) -> (SlotLease, CheckoutHandle) {
         let group = self.endpoint_group(endpoint);
-        let (idx, handle, reaped) = {
+        let (idx, generation, handle, reaped) = {
             let mut state = group.state.lock();
-            let (idx, handle, reaped) =
-                self.acquire_slot_locked(&group, &mut state, allow_spill_dial);
-            state.slots[idx].add_lease(bytes);
-            (idx, handle, reaped)
+            self.acquire_slot_locked(&group, &mut state, bytes, allow_spill_dial)
         };
         drop(reaped);
-        (SlotLease { group, idx, bytes }, handle)
+        (
+            SlotLease {
+                group,
+                idx,
+                generation,
+                bytes,
+            },
+            handle,
+        )
     }
 
     fn reselect_for_retry(&self, lease: &mut SlotLease) -> CheckoutHandle {
         let (handle, reaped) = {
             let mut state = lease.group.state.lock();
-            state.slots[lease.idx].release_lease(lease.bytes);
-            let (new_idx, handle, reaped) =
-                self.acquire_slot_locked(&lease.group, &mut state, false);
-            state.slots[new_idx].add_lease(lease.bytes);
+            state.slots[lease.idx].release_lease(lease.generation, lease.bytes);
+            let (new_idx, new_generation, handle, reaped) =
+                self.acquire_slot_locked(&lease.group, &mut state, lease.bytes, false);
             lease.idx = new_idx;
+            lease.generation = new_generation;
             (handle, reaped)
         };
         drop(reaped);
@@ -791,39 +875,38 @@ impl ClientPool {
         &self,
         lease: &mut SlotLease,
         initial: CheckoutHandle,
-        used_generation: &mut Option<u64>,
+        sent_on_conn: &mut bool,
         build_req: impl Fn(&Authority, Scheme) -> http::Request<EmptyBody>,
-    ) -> Result<(u64, http::Response<hyper::body::Incoming>), TransportError> {
+    ) -> Result<http::Response<hyper::body::Incoming>, TransportError> {
         let scheme = self.dial_ctx.connector.scheme();
         let mut req = build_req(&lease.group.target.authority, scheme.clone());
         let mut next_handle = Some(initial);
         let max_retries = self.config.max_conns;
         for attempt in 0..=max_retries {
-            *used_generation = None;
+            *sent_on_conn = false;
             let handle = match next_handle.take() {
                 Some(handle) => handle,
                 None => self.reselect_for_retry(lease),
             };
-            let (generation, mut sender, reused) = match handle {
-                CheckoutHandle::Ready { generation, sender } => (generation, sender, true),
-                CheckoutHandle::Dialing(rx) => {
-                    let (generation, sender) = await_shared_dial(rx).await?;
-                    (generation, sender, false)
-                }
+            let (mut sender, reused) = match handle {
+                CheckoutHandle::Ready(sender) => (sender, true),
+                CheckoutHandle::Dialing(rx) => (await_shared_dial(rx).await?, false),
             };
-            *used_generation = Some(generation);
+            *sent_on_conn = true;
             match sender.try_send_request(req).await {
                 Ok(resp) => {
-                    lease.group.mark_slot_healthy(lease.idx, generation);
-                    return Ok((generation, resp));
+                    lease.group.mark_slot_healthy(lease.idx, lease.generation);
+                    return Ok(resp);
                 }
                 Err(mut try_err) => {
                     let retryable = try_err.message().is_some()
                         || is_retryable_h2_error(try_err.error(), reused);
                     if retryable || sender.is_closed() || !is_per_stream_reset(try_err.error()) {
-                        lease
-                            .group
-                            .invalidate_slot(lease.idx, generation, Some(try_err.error()));
+                        lease.group.invalidate_slot(
+                            lease.idx,
+                            lease.generation,
+                            Some(try_err.error()),
+                        );
                     }
                     if retryable && attempt < max_retries && (reused || attempt == 0) {
                         self.metrics.inc_same_endpoint_retry();
@@ -866,22 +949,26 @@ impl ClientPool {
         let deadline = Instant::now().checked_add(timeout);
         let (mut lease, initial) =
             self.checkout_slot(endpoint, expected_bytes, mode == RequestMode::Fetch);
-        let mut used_generation = None;
-        let (generation, resp) = if let Ok(res) = with_deadline(
+        let mut sent_on_conn = false;
+        let resp = if let Ok(res) = with_deadline(
             deadline,
-            self.send_on_slot(&mut lease, initial, &mut used_generation, build_req),
+            self.send_on_slot(&mut lease, initial, &mut sent_on_conn, build_req),
         )
         .await
         {
             res?
         } else {
-            if let Some(generation) = used_generation {
+            if sent_on_conn {
                 match mode {
                     RequestMode::Probe => {
-                        lease.group.invalidate_slot(lease.idx, generation, None);
+                        lease
+                            .group
+                            .invalidate_slot(lease.idx, lease.generation, None);
                     }
                     RequestMode::Fetch => {
-                        lease.group.on_slot_fetch_timeout(lease.idx, generation);
+                        lease
+                            .group
+                            .on_slot_fetch_timeout(lease.idx, lease.generation);
                     }
                 }
             }
@@ -890,23 +977,29 @@ impl ClientPool {
         let outcome = handle_resp(resp, deadline).await;
         match &outcome {
             Ok(_) => {
-                lease.group.mark_slot_healthy(lease.idx, generation);
+                lease.group.mark_slot_healthy(lease.idx, lease.generation);
             }
             Err(err) => {
                 if let Some(transport_err) = err.transport_error() {
                     match transport_err {
                         TransportError::RequestTimeout(_) => match mode {
                             RequestMode::Probe => {
-                                lease.group.invalidate_slot(lease.idx, generation, None);
+                                lease
+                                    .group
+                                    .invalidate_slot(lease.idx, lease.generation, None);
                             }
                             RequestMode::Fetch => {
-                                lease.group.on_slot_fetch_timeout(lease.idx, generation);
+                                lease
+                                    .group
+                                    .on_slot_fetch_timeout(lease.idx, lease.generation);
                             }
                         },
                         TransportError::Hyper(hyper_err) if !is_per_stream_reset(hyper_err) => {
-                            lease
-                                .group
-                                .invalidate_slot(lease.idx, generation, Some(hyper_err));
+                            lease.group.invalidate_slot(
+                                lease.idx,
+                                lease.generation,
+                                Some(hyper_err),
+                            );
                         }
                         _ => {}
                     }
@@ -979,7 +1072,7 @@ impl ClientPool {
                 .lock()
                 .slots
                 .iter()
-                .map(|s| s.in_flight_streams)
+                .map(|s| s.load().in_flight_streams)
                 .sum()
         })
     }
@@ -1018,9 +1111,16 @@ mod tests {
     };
     use hyper::{server::conn::http2 as server_h2, service::service_fn};
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use tokio::{net::TcpListener, sync::Notify, time::advance};
+    use tokio::{
+        net::TcpListener,
+        sync::{Notify, watch},
+        time::advance,
+    };
 
-    use super::{ClientPool, PoolConfig, RequestMode, SPILL_DIAL_COOLDOWN};
+    use super::{
+        CheckoutHandle, ClientPool, EndpointSlotGroup, PoolConfig, RequestMode,
+        SPILL_DIAL_COOLDOWN, SlotLease, SlotLoad, SlotState, await_shared_dial,
+    };
     use crate::{
         TransportError, build_uri,
         endpoints::{Endpoint, Endpoints},
@@ -1249,7 +1349,12 @@ mod tests {
             }
         }));
 
-        let pool = test_pool(PoolConfig::high_priority());
+        let pool = test_pool(PoolConfig {
+            max_conns: 2,
+            spill_streams: 1,
+            spill_bytes: 1024,
+            ..PoolConfig::high_priority()
+        });
         let held = tokio::spawn({
             let (pool, ep) = (Arc::clone(&pool), endpoint.clone());
             async move { ping(&pool, &ep, RequestMode::Fetch, "/hold").await }
@@ -1262,15 +1367,26 @@ mod tests {
         trigger_goaway.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
             while accepted.load(Ordering::SeqCst) < 2 {
-                ping(&pool, &endpoint, RequestMode::Fetch, "/after-goaway").await;
+                ping(&pool, &endpoint, RequestMode::Probe, "/probe-goaway").await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("graceful GOAWAY should route subsequent requests to a fresh connection");
-        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(pool.in_flight_streams(&endpoint), 0);
+
+        // Replacement slot must not inherit /hold's retired lease or trigger a premature spill.
+        ping(&pool, &endpoint, RequestMode::Fetch, "/after-goaway").await;
+        assert_eq!(
+            (
+                accepted.load(Ordering::SeqCst),
+                pool.ready_slot_count(&endpoint)
+            ),
+            (2, 1)
+        );
         release.notify_one();
         held.await.unwrap();
+        assert_eq!(pool.in_flight_streams(&endpoint), 0);
     }
 
     #[tokio::test]
@@ -1418,5 +1534,168 @@ mod tests {
 
         pool.retain_endpoints(&Endpoints::default());
         assert!(!pool.endpoints.contains_key(&srv.endpoint));
+    }
+
+    fn slot_load(group: &EndpointSlotGroup, idx: usize) -> (usize, u128) {
+        let load = group.state.lock().slots[idx].load();
+        (load.in_flight_streams, load.in_flight_bytes)
+    }
+
+    #[tokio::test]
+    async fn retiring_ready_slot_isolates_replacement_load_and_last_used() {
+        let srv = spawn_h2(|_| async { full_resp(StatusCode::OK, "ok") }).await;
+        let pool = test_pool(PoolConfig {
+            max_conns: 2,
+            spill_streams: 2,
+            spill_bytes: 1024,
+            ..PoolConfig::high_priority()
+        });
+        let group = pool.endpoint_group(&srv.endpoint);
+        ping(&pool, &srv.endpoint, RequestMode::Fetch, "/warm").await;
+
+        let (stale_a, h_a) = pool.checkout_slot(&srv.endpoint, 2048, false);
+        let (stale_b, h_b) = pool.checkout_slot(&srv.endpoint, 2048, false);
+        let (mut retried, h_r) = pool.checkout_slot(&srv.endpoint, 64, false);
+        drop((h_a, h_b, h_r));
+        assert_eq!(
+            (stale_a.generation, stale_b.generation, retried.generation),
+            (1, 1, 1)
+        );
+
+        let retired = group.state.lock().invalidate_ready(0, 1);
+        assert!(retired.is_some());
+        drop(retired);
+        assert_eq!(slot_load(&group, 0), (0, 0));
+
+        let CheckoutHandle::Dialing(rx) = pool.reselect_for_retry(&mut retried) else {
+            panic!("expected reselect_for_retry to dial generation 2");
+        };
+        assert_eq!((retried.idx, retried.generation), (0, 2));
+        assert_eq!(slot_load(&group, 0), (1, 64));
+        let _sender = await_shared_dial(rx).await.unwrap();
+        assert_eq!(slot_load(&group, 0), (1, 64));
+        assert!(!group.state.lock().spill_cooldown_active());
+
+        let (fresh, h_fresh) = pool.checkout_slot(&srv.endpoint, 64, true);
+        drop(h_fresh);
+        assert_eq!((fresh.idx, fresh.generation), (0, 2));
+        assert_eq!(slot_load(&group, 0), (2, 128));
+        assert!(matches!(group.state.lock().slots[1].state, SlotState::Idle));
+        assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
+
+        drop(stale_a);
+        assert_eq!(slot_load(&group, 0), (2, 128));
+
+        drop((retried, fresh));
+        let SlotState::Ready {
+            generation: 2,
+            load:
+                SlotLoad {
+                    in_flight_streams: 0,
+                    in_flight_bytes: 0,
+                },
+            last_used: last_used_before,
+            ..
+        } = group.state.lock().slots[0].state
+        else {
+            panic!("expected slot 0 to be idle Ready at generation 2");
+        };
+
+        tokio::time::pause();
+        advance(Duration::from_secs(4)).await;
+        drop(stale_b);
+        assert!(matches!(
+            group.state.lock().slots[0].state,
+            SlotState::Ready {
+                generation: 2,
+                load: SlotLoad {
+                    in_flight_streams: 0,
+                    in_flight_bytes: 0,
+                },
+                last_used,
+                ..
+            } if last_used == last_used_before
+        ));
+
+        advance(Duration::from_secs(1)).await;
+        pool.evict_idle(
+            &Endpoints::new([srv.endpoint.clone()]),
+            Duration::from_secs(5),
+        );
+        assert_eq!(pool.ready_slot_count(&srv.endpoint), 0);
+    }
+
+    #[tokio::test]
+    async fn connecting_slot_failure_and_reap_reset_load_for_next_generation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::try_from(listener.local_addr().unwrap()).unwrap();
+        let _stall = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                held.push(tcp);
+            }
+        }));
+
+        let pool = test_pool(PoolConfig {
+            max_conns: 2,
+            spill_streams: 2,
+            spill_bytes: 1024,
+            ..PoolConfig::high_priority()
+        });
+        let group = pool.endpoint_group(&endpoint);
+
+        let (stale_1, _h1) = pool.checkout_slot(&endpoint, 2048, true);
+        let (stale_2, _h2) = pool.checkout_slot(&endpoint, 1024, true);
+        let (cancelled, _h3) = pool.checkout_slot(&endpoint, 512, true);
+        assert_eq!((stale_1.generation, stale_2.generation), (1, 1));
+        assert_eq!(slot_load(&group, 0), (3, 3584));
+
+        drop(cancelled);
+        assert_eq!(slot_load(&group, 0), (2, 3072));
+
+        group.state.lock().fail_dial(0, 1);
+        assert_eq!(slot_load(&group, 0), (0, 0));
+
+        let (gen2, _h4) = pool.checkout_slot(&endpoint, 64, true);
+        assert_eq!(gen2.generation, 2);
+        drop((stale_1, stale_2));
+        assert_eq!(slot_load(&group, 0), (1, 64));
+
+        group.state.lock().clear_connecting(0, 2);
+        drop(gen2);
+        assert_eq!(slot_load(&group, 0), (0, 0));
+
+        // Abandoned Connecting (dial sender dropped) resets load on reap_closed.
+        let stale_abandoned = {
+            let mut state = group.state.lock();
+            let slot = &mut state.slots[0];
+            slot.next_generation += 1;
+            let generation = slot.next_generation;
+            let (tx, rx) = watch::channel(None);
+            drop(tx);
+            slot.state = SlotState::Connecting {
+                generation,
+                load: SlotLoad {
+                    in_flight_streams: 1,
+                    in_flight_bytes: 4096,
+                },
+                rx,
+            };
+            SlotLease {
+                group: Arc::clone(&group),
+                idx: 0,
+                generation,
+                bytes: 4096,
+            }
+        };
+        assert!(group.state.lock().reap_closed().is_empty());
+        assert_eq!(slot_load(&group, 0), (0, 0));
+
+        let (gen4, _h5) = pool.checkout_slot(&endpoint, 128, true);
+        assert_eq!(gen4.generation, 4);
+        drop(stale_abandoned);
+        assert_eq!(slot_load(&group, 0), (1, 128));
+        drop(gen4);
+        assert_eq!(slot_load(&group, 0), (0, 0));
     }
 }
