@@ -145,7 +145,7 @@ impl Backend for aws_sdk_s3::Client {
             }
             if !config.is_noop() {
                 let client_config = self.config();
-                let mut config_override = client_config.to_builder();
+                let mut config_override = aws_sdk_s3::Config::builder();
                 if let Some(timeout_config) =
                     config.merged_timeout_config(client_config.timeout_config())
                 {

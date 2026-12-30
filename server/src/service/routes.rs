@@ -5,6 +5,7 @@
 
 use std::{
     convert::Infallible,
+    io::Write as _,
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
     pin::Pin,
@@ -20,7 +21,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use cachey_common::headers::{
     C0_BACKEND as C0_BACKEND_HEADER, C0_BUCKET as C0_BUCKET_HEADER,
     C0_CHECKSUM as C0_CHECKSUM_HEADER, C0_CONFIG as C0_CONFIG_HEADER, C0_EXACT as C0_EXACT_HEADER,
@@ -339,7 +340,7 @@ where
     }
 }
 
-#[instrument(skip(service, config))]
+#[instrument(level = "debug", skip(service, config))]
 #[allow(clippy::too_many_lines)]
 pub async fn fetch(
     State(service): State<CacheyService>,
@@ -501,8 +502,68 @@ fn error_response(
     (status, headers, error.to_string()).into_response()
 }
 
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+    }
+
+    fn push_u64(&mut self, mut value: u64) {
+        let mut digits = [0u8; 20];
+        let mut index = digits.len();
+        loop {
+            index -= 1;
+            digits[index] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.push_bytes(&digits[index..]);
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+fn content_range_header(first_byte: u64, last_byte: u64, object_size: u64) -> HeaderValue {
+    const MAX_LEN: usize = "bytes ".len() + 20 + 1 + 20 + 1 + 20;
+    let mut buf = StackBuf::<MAX_LEN>::new();
+    buf.push_bytes(b"bytes ");
+    buf.push_u64(first_byte);
+    buf.push_bytes(b"-");
+    buf.push_u64(last_byte);
+    buf.push_bytes(b"/");
+    buf.push_u64(object_size);
+    HeaderValue::from_bytes(buf.as_slice()).expect("valid ASCII content-range header")
+}
+
+fn last_modified_header(mtime: u32) -> HeaderValue {
+    let mut buf = [0u8; 29];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let date =
+        httpdate::HttpDate::from(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(mtime)));
+    write!(cursor, "{date}").expect("IMF-fixdate is 29 ASCII bytes");
+    let len = cursor.position() as usize;
+    HeaderValue::from_bytes(&buf[..len]).expect("valid ASCII last-modified header")
+}
+
 fn chunk_response_headers(chunk: &Chunk, byterange: &Range<u64>) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(5);
     let object_size = chunk.object_size;
     let first_byte = chunk.range.start;
     let last_byte = byterange.end.min(object_size) - 1;
@@ -513,34 +574,24 @@ fn chunk_response_headers(chunk: &Chunk, byterange: &Range<u64>) -> HeaderMap {
     );
     headers.insert(
         header::CONTENT_RANGE,
-        HeaderValue::try_from(format!("bytes {first_byte}-{last_byte}/{object_size}")).unwrap(),
+        content_range_header(first_byte, last_byte, object_size),
     );
-    headers.insert(
-        header::LAST_MODIFIED,
-        HeaderValue::try_from(httpdate::fmt_http_date(
-            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(chunk.mtime)),
-        ))
-        .unwrap(),
-    );
+    headers.insert(header::LAST_MODIFIED, last_modified_header(chunk.mtime));
     headers.insert(C0_STATUS_HEADER, c0_status(chunk));
     headers
 }
 
 fn c0_status(chunk: &Chunk) -> HeaderValue {
-    use std::fmt::Write;
-
-    let mut buf = BytesMut::new();
-    write!(
-        &mut buf,
-        "{}-{}; {}; {}",
-        chunk.range.start,
-        chunk.range.end - 1,
-        chunk.replica,
-        chunk.cached_at.map_or(0, NonZeroU32::get)
-    )
-    .unwrap();
-
-    HeaderValue::from_maybe_shared(buf.freeze()).expect("valid header value")
+    const MAX_LEN: usize = 20 + 1 + 20 + 2 + ReplicaName::MAX_LEN + 2 + 10;
+    let mut buf = StackBuf::<MAX_LEN>::new();
+    buf.push_u64(chunk.range.start);
+    buf.push_bytes(b"-");
+    buf.push_u64(chunk.range.end - 1);
+    buf.push_bytes(b"; ");
+    buf.push_bytes(chunk.replica.as_bytes());
+    buf.push_bytes(b"; ");
+    buf.push_u64(u64::from(chunk.cached_at.map_or(0, NonZeroU32::get)));
+    HeaderValue::from_bytes(buf.as_slice()).expect("valid header value")
 }
 
 pub async fn metrics(State(service): State<CacheyService>) -> impl IntoResponse {
@@ -578,9 +629,11 @@ pub async fn mimalloc_stats() -> impl IntoResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
-    #[cfg(feature = "prometheus")]
-    use std::time::Duration;
+    use std::{
+        num::NonZeroU32,
+        ops::Range,
+        time::{Duration, SystemTime},
+    };
 
     #[cfg(feature = "prometheus")]
     use axum::http::Method;
@@ -588,28 +641,29 @@ mod tests {
         extract::FromRequestParts,
         http::{HeaderValue, Request, StatusCode, header},
     };
+    use bytes::Bytes;
     use rstest::rstest;
 
     #[cfg(not(feature = "prometheus"))]
     use super::{
-        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ChecksumHeader,
-        ObjectSizeHeader, ReadRange,
+        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, C0_STATUS_HEADER,
+        ChecksumHeader, ObjectSizeHeader, ReadRange, chunk_response_headers,
     };
     #[cfg(feature = "prometheus")]
     use super::{
-        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, ChecksumHeader,
-        ObjectSizeHeader, ReadRange, on_chunk_error,
+        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, C0_STATUS_HEADER,
+        ChecksumHeader, ObjectSizeHeader, ReadRange, chunk_response_headers, on_chunk_error,
     };
     #[cfg(feature = "prometheus")]
     use crate::{
         object_store::DownloadError,
-        service::{MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, validate_checksum_request},
+        service::{Chunk, MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, validate_checksum_request},
         types::{Checksum, ObjectKind, ReplicaName},
     };
     #[cfg(not(feature = "prometheus"))]
     use crate::{
-        service::{MAX_OBJECT_SIZE, PAGE_SIZE, validate_checksum_request},
-        types::Checksum,
+        service::{Chunk, MAX_OBJECT_SIZE, PAGE_SIZE, validate_checksum_request},
+        types::{Checksum, ReplicaName},
     };
 
     #[tokio::test]
@@ -862,5 +916,52 @@ mod tests {
             validate_checksum_request(&range, object_size, exact).is_ok(),
             valid
         );
+    }
+
+    #[test]
+    fn chunk_response_headers_format_standard_and_boundary_values() {
+        let max_replica = "r".repeat(ReplicaName::MAX_LEN);
+        for (replica, range, byterange, object_size, mtime, cached_at) in [
+            ("bucket-a", 0..100, 0..100, 100, 0, None),
+            (
+                max_replica.as_str(),
+                (u64::MAX - 10)..u64::MAX,
+                (u64::MAX - 10)..u64::MAX,
+                u64::MAX,
+                u32::MAX,
+                Some(NonZeroU32::MAX),
+            ),
+        ] {
+            let chunk = Chunk {
+                replica: ReplicaName::new(replica).unwrap(),
+                mtime,
+                data: Bytes::new(),
+                range: range.clone(),
+                object_size,
+                cached_at,
+            };
+            let headers = chunk_response_headers(&chunk, &byterange);
+            let last_byte = byterange.end.min(object_size) - 1;
+            let expected_date = httpdate::fmt_http_date(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(mtime)),
+            );
+            let expected_status = format!(
+                "{}-{}; {replica}; {}",
+                range.start,
+                range.end - 1,
+                cached_at.map_or(0, NonZeroU32::get)
+            );
+            assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+            assert_eq!(
+                headers[header::CONTENT_LENGTH],
+                (last_byte - range.start + 1).to_string().as_str()
+            );
+            assert_eq!(
+                headers[header::CONTENT_RANGE],
+                format!("bytes {}-{last_byte}/{object_size}", range.start).as_str()
+            );
+            assert_eq!(headers[header::LAST_MODIFIED], expected_date.as_str());
+            assert_eq!(headers[&C0_STATUS_HEADER], expected_status.as_str());
+        }
     }
 }
