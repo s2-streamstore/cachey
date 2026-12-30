@@ -1,8 +1,6 @@
-use std::{
-    io::Write as _,
-    ops::{Range, RangeInclusive},
-};
+use std::ops::{Range, RangeInclusive};
 
+use arrayvec::ArrayString;
 use http::{HeaderName, HeaderValue};
 
 use crate::PAGE_SIZE;
@@ -23,16 +21,17 @@ pub const C0_EXACT_TRUE: HeaderValue = HeaderValue::from_static("true");
 #[must_use]
 #[expect(
     clippy::missing_panics_doc,
-    reason = "ASCII formatting of two u64 values into a 48-byte buffer is infallible"
+    reason = "ASCII formatting of two u64 values into a 47-byte buffer is infallible"
 )]
 pub fn range_header_value(range: RangeInclusive<u64>) -> HeaderValue {
-    let (start, end) = (*range.start(), *range.end());
-    // Max length: "bytes=" (6) + u64::MAX (20) + "-" (1) + u64::MAX (20) = 47 bytes.
-    let mut buf = [0u8; 48];
-    let mut cursor = std::io::Cursor::new(&mut buf[..]);
-    write!(cursor, "bytes={start}-{end}").expect("fits in stack buffer");
-    let len = cursor.position() as usize;
-    HeaderValue::from_bytes(&buf[..len]).expect("valid ASCII Range header")
+    const MAX_LEN: usize = "bytes=".len() + 20 + 1 + 20;
+    let mut buf = ArrayString::<MAX_LEN>::new();
+    let mut int = itoa::Buffer::new();
+    buf.push_str("bytes=");
+    buf.push_str(int.format(*range.start()));
+    buf.push('-');
+    buf.push_str(int.format(*range.end()));
+    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII Range header")
 }
 
 /// Validates request parameters when `C0-Checksum` is present.

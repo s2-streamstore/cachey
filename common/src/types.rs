@@ -1,5 +1,6 @@
-use std::{convert::Infallible, io::Write as _, ops::Deref};
+use std::{convert::Infallible, fmt::Write as _, ops::Deref};
 
+use arrayvec::ArrayString;
 use http::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use smallvec::{SmallVec, smallvec};
@@ -271,12 +272,10 @@ impl Checksum {
     pub fn to_header_value(self) -> HeaderValue {
         match self {
             Self::Crc64Nvme(value) => {
-                // Exact length: "crc64nvme:" (10) + 16 lowercase hex digits = 26 bytes.
-                let mut buf = [0u8; 26];
-                let mut cursor = std::io::Cursor::new(&mut buf[..]);
-                write!(cursor, "crc64nvme:{value:016x}").expect("fits in stack buffer");
-                let len = cursor.position() as usize;
-                HeaderValue::from_bytes(&buf[..len]).expect("valid ASCII C0-Checksum header")
+                const LEN: usize = "crc64nvme:".len() + 16;
+                let mut buf = ArrayString::<LEN>::new();
+                write!(buf, "crc64nvme:{value:016x}").expect("fits in stack buffer");
+                HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII C0-Checksum header")
             }
         }
     }

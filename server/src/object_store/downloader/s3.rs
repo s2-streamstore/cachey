@@ -1,5 +1,6 @@
 use std::{ops::Range, sync::Arc, time::Duration};
 
+use arrayvec::ArrayString;
 use aws_sdk_s3::{
     config::{ConfigBag, Intercept, interceptors::BeforeSerializationInterceptorContextRef},
     error::{BoxError, ProvideErrorMetadata, SdkError},
@@ -126,11 +127,17 @@ impl Backend for aws_sdk_s3::Client {
         } = request;
         let hedge_config = request.is_hedge.then(|| config.single_attempt());
         let config = hedge_config.as_ref().unwrap_or(config);
+        let mut range_buf = ArrayString::<47>::new();
+        let mut int = itoa::Buffer::new();
+        range_buf.push_str("bytes=");
+        range_buf.push_str(int.format(range.start));
+        range_buf.push('-');
+        range_buf.push_str(int.format(range.end - 1));
         let get_object = self
             .get_object()
             .bucket(&**bucket)
             .key(&**object)
-            .range(format!("bytes={}-{}", range.start, range.end - 1))
+            .range(range_buf.as_str())
             .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled);
 
         let checksum_observer =

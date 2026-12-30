@@ -5,7 +5,7 @@
 
 use std::{
     convert::Infallible,
-    io::Write as _,
+    fmt::Write as _,
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
     pin::Pin,
@@ -15,6 +15,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use arrayvec::ArrayString;
 use axum::{
     Json,
     extract::{FromRequestParts, Path, State},
@@ -104,8 +105,7 @@ fn on_chunk_error(
             if let Some(object_size) = object_size {
                 headers.insert(
                     header::CONTENT_RANGE,
-                    HeaderValue::try_from(format!("bytes */{object_size}"))
-                        .expect("valid content-range"),
+                    unsatisfied_content_range_header(*object_size),
                 );
             }
             (StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable")
@@ -502,64 +502,34 @@ fn error_response(
     (status, headers, error.to_string()).into_response()
 }
 
-struct StackBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        let end = self.len + bytes.len();
-        self.buf[self.len..end].copy_from_slice(bytes);
-        self.len = end;
-    }
-
-    fn push_u64(&mut self, mut value: u64) {
-        let mut digits = [0u8; 20];
-        let mut index = digits.len();
-        loop {
-            index -= 1;
-            digits[index] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        self.push_bytes(&digits[index..]);
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
 fn content_range_header(first_byte: u64, last_byte: u64, object_size: u64) -> HeaderValue {
     const MAX_LEN: usize = "bytes ".len() + 20 + 1 + 20 + 1 + 20;
-    let mut buf = StackBuf::<MAX_LEN>::new();
-    buf.push_bytes(b"bytes ");
-    buf.push_u64(first_byte);
-    buf.push_bytes(b"-");
-    buf.push_u64(last_byte);
-    buf.push_bytes(b"/");
-    buf.push_u64(object_size);
-    HeaderValue::from_bytes(buf.as_slice()).expect("valid ASCII content-range header")
+    let mut buf = ArrayString::<MAX_LEN>::new();
+    let mut int = itoa::Buffer::new();
+    buf.push_str("bytes ");
+    buf.push_str(int.format(first_byte));
+    buf.push('-');
+    buf.push_str(int.format(last_byte));
+    buf.push('/');
+    buf.push_str(int.format(object_size));
+    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII content-range header")
+}
+
+fn unsatisfied_content_range_header(object_size: u64) -> HeaderValue {
+    const MAX_LEN: usize = "bytes */".len() + 20;
+    let mut buf = ArrayString::<MAX_LEN>::new();
+    let mut int = itoa::Buffer::new();
+    buf.push_str("bytes */");
+    buf.push_str(int.format(object_size));
+    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII content-range header")
 }
 
 fn last_modified_header(mtime: u32) -> HeaderValue {
-    let mut buf = [0u8; 29];
-    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let mut buf = ArrayString::<29>::new();
     let date =
         httpdate::HttpDate::from(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(mtime)));
-    write!(cursor, "{date}").expect("IMF-fixdate is 29 ASCII bytes");
-    let len = cursor.position() as usize;
-    HeaderValue::from_bytes(&buf[..len]).expect("valid ASCII last-modified header")
+    write!(buf, "{date}").expect("IMF-fixdate is 29 ASCII bytes");
+    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII last-modified header")
 }
 
 fn chunk_response_headers(chunk: &Chunk, byterange: &Range<u64>) -> HeaderMap {
@@ -583,15 +553,16 @@ fn chunk_response_headers(chunk: &Chunk, byterange: &Range<u64>) -> HeaderMap {
 
 fn c0_status(chunk: &Chunk) -> HeaderValue {
     const MAX_LEN: usize = 20 + 1 + 20 + 2 + ReplicaName::MAX_LEN + 2 + 10;
-    let mut buf = StackBuf::<MAX_LEN>::new();
-    buf.push_u64(chunk.range.start);
-    buf.push_bytes(b"-");
-    buf.push_u64(chunk.range.end - 1);
-    buf.push_bytes(b"; ");
-    buf.push_bytes(chunk.replica.as_bytes());
-    buf.push_bytes(b"; ");
-    buf.push_u64(u64::from(chunk.cached_at.map_or(0, NonZeroU32::get)));
-    HeaderValue::from_bytes(buf.as_slice()).expect("valid header value")
+    let mut buf = ArrayString::<MAX_LEN>::new();
+    let mut int = itoa::Buffer::new();
+    buf.push_str(int.format(chunk.range.start));
+    buf.push('-');
+    buf.push_str(int.format(chunk.range.end - 1));
+    buf.push_str("; ");
+    buf.push_str(&chunk.replica);
+    buf.push_str("; ");
+    buf.push_str(int.format(chunk.cached_at.map_or(0, NonZeroU32::get)));
+    HeaderValue::from_bytes(buf.as_bytes()).expect("valid header value")
 }
 
 pub async fn metrics(State(service): State<CacheyService>) -> impl IntoResponse {
@@ -644,15 +615,17 @@ mod tests {
     use bytes::Bytes;
     use rstest::rstest;
 
-    #[cfg(not(feature = "prometheus"))]
-    use super::{
-        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, C0_STATUS_HEADER,
-        ChecksumHeader, ObjectSizeHeader, ReadRange, chunk_response_headers,
-    };
     #[cfg(feature = "prometheus")]
     use super::{
         C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, C0_STATUS_HEADER,
         ChecksumHeader, ObjectSizeHeader, ReadRange, chunk_response_headers, on_chunk_error,
+        unsatisfied_content_range_header,
+    };
+    #[cfg(not(feature = "prometheus"))]
+    use super::{
+        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, C0_STATUS_HEADER,
+        ChecksumHeader, ObjectSizeHeader, ReadRange, chunk_response_headers,
+        unsatisfied_content_range_header,
     };
     #[cfg(feature = "prometheus")]
     use crate::{
@@ -962,6 +935,10 @@ mod tests {
             );
             assert_eq!(headers[header::LAST_MODIFIED], expected_date.as_str());
             assert_eq!(headers[&C0_STATUS_HEADER], expected_status.as_str());
+            assert_eq!(
+                unsatisfied_content_range_header(object_size),
+                format!("bytes */{object_size}").as_str()
+            );
         }
     }
 }
