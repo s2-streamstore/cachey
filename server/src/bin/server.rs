@@ -49,6 +49,16 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mimalloc_disables_thp_by_default_on_linux() {
+        let env_override =
+            std::env::vars_os().any(|(key, _)| key.eq_ignore_ascii_case("MIMALLOC_ALLOW_THP"));
+        if !env_override {
+            assert_eq!(mimalloc::option_get(mimalloc::sys::mi_option_allow_thp), 0);
+        }
+    }
+
     #[test]
     fn global_allocator_reports_live_stats() {
         let small = std::hint::black_box(vec![1u8; 64]);

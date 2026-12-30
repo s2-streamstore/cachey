@@ -42,7 +42,7 @@ httpdate = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 metrics-process = { workspace = true, optional = true }
-mimalloc = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true, features = ["no_thp"] }
 parking_lot = { workspace = true }
 rcgen = { workspace = true, optional = true, features = ["aws_lc_rs", "pem"] }
 rustix = { workspace = true, features = ["fs", "std"] }
