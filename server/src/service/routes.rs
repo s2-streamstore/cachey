@@ -32,6 +32,7 @@ use cachey_common::headers::{
 use futures::StreamExt;
 use http_body::{Frame, SizeHint};
 use http_body_util::StreamBody;
+use itoa::Integer as _;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, instrument, warn};
@@ -118,9 +119,11 @@ fn on_chunk_error(
             limit_bytes,
         }) => {
             warn!(
+                %kind,
+                %method,
                 requested_bytes,
                 limit_bytes,
-                ?chunk_idx,
+                chunk_idx,
                 "request exceeded admission byte limit"
             );
             (StatusCode::UNPROCESSABLE_ENTITY, "admission_exhausted")
@@ -139,7 +142,7 @@ fn on_chunk_error(
             (StatusCode::CONFLICT, "object_size_inconsistency")
         }
         err => {
-            warn!(?err, ?chunk_idx, "chunk failed");
+            warn!(%kind, %method, ?err, chunk_idx, "chunk failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal")
         }
     };
@@ -395,16 +398,14 @@ pub async fn fetch(
             let headers = chunk_response_headers(&chunk, &byterange);
             kind_metrics.fetch_request_success(&kind, &method);
             if method == axum::http::Method::HEAD {
-                return (StatusCode::PARTIAL_CONTENT, headers).into_response();
+                return partial_content_response(headers, axum::body::Body::empty());
             }
             // A single-chunk body lets hyper set END_STREAM on the final DATA frame instead of
             // sending a trailing empty HEADERS frame over HTTP/2.
-            return (
-                StatusCode::PARTIAL_CONTENT,
+            return partial_content_response(
                 headers,
                 axum::body::Body::new(SingleChunkBody::new(chunk.data, egress_throughput)),
-            )
-                .into_response();
+            );
         }
         Ok(FetchPlan::Multi(multi)) => multi,
     };
@@ -438,19 +439,17 @@ pub async fn fetch(
 
     if method == axum::http::Method::HEAD {
         kind_metrics.fetch_request_success(&kind, &method);
-        return (StatusCode::PARTIAL_CONTENT, headers).into_response();
+        return partial_content_response(headers, axum::body::Body::empty());
     }
 
     if first_chunk.range.end == byterange.end.min(first_chunk.object_size) {
         // Stop waiting for pages beyond EOF; shared cache fills can continue.
         drop(chunks);
         kind_metrics.fetch_request_success(&kind, &method);
-        return (
-            StatusCode::PARTIAL_CONTENT,
+        return partial_content_response(
             headers,
             axum::body::Body::new(SingleChunkBody::new(first_chunk.data, egress_throughput)),
-        )
-            .into_response();
+        );
     }
 
     let body = StreamBody::new(async_stream::stream! {
@@ -484,12 +483,14 @@ pub async fn fetch(
         }
     });
 
-    (
-        StatusCode::PARTIAL_CONTENT,
-        headers,
-        axum::body::Body::new(body),
-    )
-        .into_response()
+    partial_content_response(headers, axum::body::Body::new(body))
+}
+
+fn partial_content_response(headers: HeaderMap, body: axum::body::Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    *response.headers_mut() = headers;
+    response
 }
 
 fn error_response(
@@ -503,7 +504,8 @@ fn error_response(
 }
 
 fn content_range_header(first_byte: u64, last_byte: u64, object_size: u64) -> HeaderValue {
-    const MAX_LEN: usize = "bytes ".len() + 20 + 1 + 20 + 1 + 20;
+    const MAX_LEN: usize =
+        "bytes ".len() + u64::MAX_STR_LEN + 1 + u64::MAX_STR_LEN + 1 + u64::MAX_STR_LEN;
     let mut buf = ArrayString::<MAX_LEN>::new();
     let mut int = itoa::Buffer::new();
     buf.push_str("bytes ");
@@ -516,7 +518,7 @@ fn content_range_header(first_byte: u64, last_byte: u64, object_size: u64) -> He
 }
 
 fn unsatisfied_content_range_header(object_size: u64) -> HeaderValue {
-    const MAX_LEN: usize = "bytes */".len() + 20;
+    const MAX_LEN: usize = "bytes */".len() + u64::MAX_STR_LEN;
     let mut buf = ArrayString::<MAX_LEN>::new();
     let mut int = itoa::Buffer::new();
     buf.push_str("bytes */");
@@ -525,7 +527,8 @@ fn unsatisfied_content_range_header(object_size: u64) -> HeaderValue {
 }
 
 fn last_modified_header(mtime: u32) -> HeaderValue {
-    let mut buf = ArrayString::<29>::new();
+    const IMF_FIXDATE_LEN: usize = "Thu, 01 Jan 1970 00:00:00 GMT".len();
+    let mut buf = ArrayString::<IMF_FIXDATE_LEN>::new();
     let date =
         httpdate::HttpDate::from(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(mtime)));
     write!(buf, "{date}").expect("IMF-fixdate is 29 ASCII bytes");
@@ -552,7 +555,8 @@ fn chunk_response_headers(chunk: &Chunk, byterange: &Range<u64>) -> HeaderMap {
 }
 
 fn c0_status(chunk: &Chunk) -> HeaderValue {
-    const MAX_LEN: usize = 20 + 1 + 20 + 2 + ReplicaName::MAX_LEN + 2 + 10;
+    const MAX_LEN: usize =
+        u64::MAX_STR_LEN + 1 + u64::MAX_STR_LEN + 2 + ReplicaName::MAX_LEN + 2 + u32::MAX_STR_LEN;
     let mut buf = ArrayString::<MAX_LEN>::new();
     let mut int = itoa::Buffer::new();
     buf.push_str(int.format(chunk.range.start));
@@ -616,24 +620,14 @@ mod tests {
     use rstest::rstest;
 
     #[cfg(feature = "prometheus")]
-    use super::{
-        C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, C0_STATUS_HEADER,
-        ChecksumHeader, ObjectSizeHeader, ReadRange, chunk_response_headers, on_chunk_error,
-        unsatisfied_content_range_header,
-    };
-    #[cfg(not(feature = "prometheus"))]
+    use super::on_chunk_error;
     use super::{
         C0_CHECKSUM_HEADER, C0_EXACT_HEADER, C0_OBJECT_SIZE_HEADER, C0_STATUS_HEADER,
         ChecksumHeader, ObjectSizeHeader, ReadRange, chunk_response_headers,
         unsatisfied_content_range_header,
     };
     #[cfg(feature = "prometheus")]
-    use crate::{
-        object_store::DownloadError,
-        service::{Chunk, MAX_OBJECT_SIZE, PAGE_SIZE, ServiceError, validate_checksum_request},
-        types::{Checksum, ObjectKind, ReplicaName},
-    };
-    #[cfg(not(feature = "prometheus"))]
+    use crate::{object_store::DownloadError, service::ServiceError, types::ObjectKind};
     use crate::{
         service::{Chunk, MAX_OBJECT_SIZE, PAGE_SIZE, validate_checksum_request},
         types::{Checksum, ReplicaName},

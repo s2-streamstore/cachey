@@ -2,6 +2,7 @@ use std::ops::{Range, RangeInclusive};
 
 use arrayvec::ArrayString;
 use http::{HeaderName, HeaderValue};
+use itoa::Integer as _;
 
 use crate::PAGE_SIZE;
 
@@ -16,7 +17,7 @@ pub const C0_STATUS: HeaderName = HeaderName::from_static("c0-status");
 
 pub const C0_EXACT_TRUE: HeaderValue = HeaderValue::from_static("true");
 
-const RANGE_HEADER_MAX_LEN: usize = "bytes=".len() + 20 + 1 + 20;
+const RANGE_HEADER_MAX_LEN: usize = "bytes=".len() + u64::MAX_STR_LEN + 1 + u64::MAX_STR_LEN;
 
 fn format_range_header(range: RangeInclusive<u64>) -> ArrayString<RANGE_HEADER_MAX_LEN> {
     let mut buf = ArrayString::new();
@@ -39,7 +40,7 @@ pub fn range_header(range: RangeInclusive<u64>) -> String {
 #[must_use]
 #[expect(
     clippy::missing_panics_doc,
-    reason = "ASCII formatting of two u64 values into a 47-byte buffer is infallible"
+    reason = "formatted Range header is always valid ASCII"
 )]
 pub fn range_header_value(range: RangeInclusive<u64>) -> HeaderValue {
     let buf = format_range_header(range);
