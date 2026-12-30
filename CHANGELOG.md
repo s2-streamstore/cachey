@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1](https://github.com/s2-streamstore/cachey/compare/0.24.0...0.24.1) - 2026-12-30
+
+### Other
+
+- *(server)* cut per-request tracing, S3 config override, and header formatting overhead ([#307](https://github.com/s2-streamstore/cachey/pull/307))
+- enable mimalloc no_thp feature by default ([#305](https://github.com/s2-streamstore/cachey/pull/305))
+
 ## [0.24.0](https://github.com/s2-streamstore/cachey/compare/0.23.0...0.24.0) - 2026-12-28
 
 ### Added
