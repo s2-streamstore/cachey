@@ -8,7 +8,9 @@ repository = { workspace = true }
 description = "Wire protocol types, headers, and constants for Cachey"
 
 [dependencies]
+arrayvec = { workspace = true }
 http = { workspace = true }
+itoa = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 smallvec = { workspace = true }
 smol_str = { workspace = true, features = ["serde"] }

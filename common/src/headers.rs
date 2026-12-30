@@ -1,9 +1,8 @@
-use std::{
-    io::Write as _,
-    ops::{Range, RangeInclusive},
-};
+use std::ops::{Range, RangeInclusive};
 
+use arrayvec::ArrayString;
 use http::{HeaderName, HeaderValue};
+use itoa::Integer as _;
 
 use crate::PAGE_SIZE;
 
@@ -18,21 +17,34 @@ pub const C0_STATUS: HeaderName = HeaderName::from_static("c0-status");
 
 pub const C0_EXACT_TRUE: HeaderValue = HeaderValue::from_static("true");
 
+const RANGE_HEADER_MAX_LEN: usize = "bytes=".len() + u64::MAX_STR_LEN + 1 + u64::MAX_STR_LEN;
+
+fn format_range_header(range: RangeInclusive<u64>) -> ArrayString<RANGE_HEADER_MAX_LEN> {
+    let mut buf = ArrayString::new();
+    let mut int = itoa::Buffer::new();
+    buf.push_str("bytes=");
+    buf.push_str(int.format(*range.start()));
+    buf.push('-');
+    buf.push_str(int.format(*range.end()));
+    buf
+}
+
+/// Formats an HTTP `Range: bytes=<start>-<end>` header string without `core::fmt` overhead.
+#[must_use]
+pub fn range_header(range: RangeInclusive<u64>) -> String {
+    format_range_header(range).as_str().to_owned()
+}
+
 /// Formats an HTTP `Range: bytes=<start>-<end>` header value without an intermediate `String`
 /// allocation.
 #[must_use]
 #[expect(
     clippy::missing_panics_doc,
-    reason = "ASCII formatting of two u64 values into a 48-byte buffer is infallible"
+    reason = "formatted Range header is always valid ASCII"
 )]
 pub fn range_header_value(range: RangeInclusive<u64>) -> HeaderValue {
-    let (start, end) = (*range.start(), *range.end());
-    // Max length: "bytes=" (6) + u64::MAX (20) + "-" (1) + u64::MAX (20) = 47 bytes.
-    let mut buf = [0u8; 48];
-    let mut cursor = std::io::Cursor::new(&mut buf[..]);
-    write!(cursor, "bytes={start}-{end}").expect("fits in stack buffer");
-    let len = cursor.position() as usize;
-    HeaderValue::from_bytes(&buf[..len]).expect("valid ASCII Range header")
+    let buf = format_range_header(range);
+    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII Range header")
 }
 
 /// Validates request parameters when `C0-Checksum` is present.
@@ -68,16 +80,17 @@ pub fn validate_checksum_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{range_header_value, validate_checksum_request};
+    use super::{range_header, range_header_value, validate_checksum_request};
     use crate::PAGE_SIZE;
 
     #[test]
     fn range_header_formatting() {
+        assert_eq!(range_header(0..=0), "bytes=0-0");
         assert_eq!(range_header_value(0..=0), "bytes=0-0");
-        assert_eq!(
-            range_header_value((u64::MAX - 1)..=u64::MAX),
-            format!("bytes={}-{}", u64::MAX - 1, u64::MAX).as_str()
-        );
+        let max_range = (u64::MAX - 1)..=u64::MAX;
+        let expected = format!("bytes={}-{}", u64::MAX - 1, u64::MAX);
+        assert_eq!(range_header(max_range.clone()), expected);
+        assert_eq!(range_header_value(max_range), expected.as_str());
     }
 
     #[test]

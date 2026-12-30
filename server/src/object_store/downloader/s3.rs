@@ -10,6 +10,7 @@ use aws_smithy_runtime_api::client::unit_of_work::checksums::{
 };
 use base64ct::{Base64, Encoding};
 use bytes::BytesMut;
+use cachey_common::headers::range_header;
 use http_content_range::ContentRange;
 use parking_lot::Mutex;
 use tokio::time::Instant;
@@ -130,7 +131,7 @@ impl Backend for aws_sdk_s3::Client {
             .get_object()
             .bucket(&**bucket)
             .key(&**object)
-            .range(format!("bytes={}-{}", range.start, range.end - 1))
+            .range(range_header(range.start..=(range.end - 1)))
             .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled);
 
         let checksum_observer =
@@ -145,7 +146,7 @@ impl Backend for aws_sdk_s3::Client {
             }
             if !config.is_noop() {
                 let client_config = self.config();
-                let mut config_override = client_config.to_builder();
+                let mut config_override = aws_sdk_s3::Config::builder();
                 if let Some(timeout_config) =
                     config.merged_timeout_config(client_config.timeout_config())
                 {

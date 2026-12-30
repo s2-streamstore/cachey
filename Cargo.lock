@@ -111,6 +111,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1000,6 +1006,7 @@ version = "0.24.0"
 dependencies = [
  "aegis",
  "aligned-vec",
+ "arrayvec",
  "async-stream",
  "aws-config",
  "aws-sdk-s3",
@@ -1026,6 +1033,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "itoa",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-process",
@@ -1088,7 +1096,9 @@ dependencies = [
 name = "cachey-common"
 version = "0.2.1"
 dependencies = [
+ "arrayvec",
  "http",
+ "itoa",
  "proptest",
  "serde",
  "serde_json",

@@ -17,6 +17,7 @@ required-features = ["bin"]
 [dependencies]
 aegis = { workspace = true }
 aligned-vec = { workspace = true }
+arrayvec = { workspace = true }
 async-stream = { workspace = true }
 aws-config = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
@@ -39,6 +40,7 @@ http-body-util = { workspace = true }
 http-content-range = { workspace = true, optional = true }
 http-range-header = { workspace = true }
 httpdate = { workspace = true }
+itoa = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 metrics-process = { workspace = true, optional = true }
