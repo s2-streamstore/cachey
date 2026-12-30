@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/s2-streamstore/cachey/compare/cachey-client-v0.4.1...cachey-client-v0.4.2) - 2026-12-30
+
+### Other
+
+- updated the following local packages: cachey-common
+
 ## [0.4.1](https://github.com/s2-streamstore/cachey/compare/cachey-client-v0.4.0...cachey-client-v0.4.1) - 2026-12-29
 
 ### Fixed
