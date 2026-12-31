@@ -95,7 +95,7 @@ C0-Config: ct=1000 oat=1500 ma=5 ib=10 mb=100
 
 #### Response
 
-The service maps requests to 16 MiB page-aligned ranges, or with `C0-Exact` to the exact range, and the response has standard HTTP semantics (`206 Partial Content`, `404 Not Found` etc.)
+The service maps requests to 16 MiB page-aligned ranges, or with `C0-Exact` to the exact range, and the response has standard HTTP semantics (`206 Partial Content`, `404 Not Found` etc.) except that HTTP/2 responses omit the automatic `Date` header.
 
 | Header | Description |
 |--------|-------------|
