@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/s2-streamstore/cachey/compare/cachey-client-v0.4.2...cachey-client-v0.4.3) - 2026-12-31
+
+### Other
+
+- avoid HPACK dynamic-table churn on per-fetch headers ([#309](https://github.com/s2-streamstore/cachey/pull/309))
+
 ## [0.4.2](https://github.com/s2-streamstore/cachey/compare/cachey-client-v0.4.1...cachey-client-v0.4.2) - 2026-12-30
 
 ### Other
