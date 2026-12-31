@@ -356,9 +356,15 @@ fn http_server(addr: SocketAddr) -> axum_server::Server<SocketAddr> {
     // Clients share a connection per pod. Cancelled prefetches still in the accept queue
     // count separately from active streams. Allow one full batch so cancelling a read
     // doesn't close the connection for unrelated requests.
+    //
+    // Omit hyper's automatic HTTP/2 `Date` header: it changes every second and `h2` indexes it,
+    // which fills the 4 KiB HPACK dynamic table with stale timestamps within a minute on
+    // long-lived connections (evicting `Content-Type` and forcing a linear chain scan per
+    // response).
     server
         .http_builder()
         .http2()
+        .auto_date_header(false)
         .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
         .max_pending_accept_reset_streams(MAX_CONCURRENT_STREAMS as usize);
     server
@@ -595,7 +601,11 @@ mod tests {
             .http_builder()
             .serve_connection(TokioIo::new(server_io), service);
         tokio::select! {
-            response = survivor => assert!(response.unwrap().status().is_success()),
+            response = survivor => {
+                let response = response.unwrap();
+                assert!(response.status().is_success());
+                assert!(!response.headers().contains_key(hyper::header::DATE));
+            }
             result = connection => panic!("connection closed: {result:?}"),
             () = sleep(Duration::from_secs(1)) => panic!("GET timed out"),
         }

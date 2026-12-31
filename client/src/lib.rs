@@ -1005,7 +1005,10 @@ fn validate_partial_content_range(
         ));
     }
     let (start, end, total) = parse_content_range(header).ok_or_else(|| {
-        ClientError::InvalidResponse(format!("malformed Content-Range header: {header:?}"))
+        ClientError::InvalidResponse(format!(
+            "malformed Content-Range header: \"{}\"",
+            header.as_bytes().escape_ascii()
+        ))
     })?;
     if let Some(expected_total) = expected_object_size
         && total != expected_total
@@ -1043,6 +1046,13 @@ pub(crate) fn build_uri(scheme: Scheme, authority: &Authority, path: PathAndQuer
     http::Uri::from_parts(parts).expect("scheme, authority, and path_and_query are set")
 }
 
+/// Marks a high-cardinality per-fetch header sensitive so `h2` encodes it as literal-never-indexed
+/// instead of churning its 4 KiB HPACK dynamic table and evicting reusable profile headers.
+fn unindexed(mut value: HeaderValue) -> HeaderValue {
+    value.set_sensitive(true);
+    value
+}
+
 fn build_fetch_request(
     scheme: Scheme,
     authority: &Authority,
@@ -1067,7 +1077,7 @@ fn build_fetch_request(
     );
     headers.insert(
         RANGE,
-        range_header_value(data_range.start..=(data_range.end - 1)),
+        unindexed(range_header_value(data_range.start..=(data_range.end - 1))),
     );
     for replica in &profile.replicas {
         headers.append(C0_REPLICA, replica.clone());
@@ -1079,10 +1089,10 @@ fn build_fetch_request(
         headers.insert(C0_BACKEND, backend.clone());
     }
     if let Some(object_size) = hints.object_size {
-        headers.insert(C0_OBJECT_SIZE, HeaderValue::from(object_size));
+        headers.insert(C0_OBJECT_SIZE, unindexed(HeaderValue::from(object_size)));
     }
     if let Some(checksum) = hints.checksum {
-        headers.insert(C0_CHECKSUM, checksum.to_header_value());
+        headers.insert(C0_CHECKSUM, unindexed(checksum.to_header_value()));
     }
     if hints.exact {
         headers.insert(C0_EXACT, C0_EXACT_TRUE);
@@ -1397,8 +1407,9 @@ mod tests {
     use bytes::Bytes;
     use cachey_common::{
         Checksum, MAX_RANGE_END, ObjectKey, PAGE_SIZE, Priority, ResponseMemoryUtilization, Stats,
+        headers::{C0_CHECKSUM, C0_OBJECT_SIZE, C0_REPLICA},
     };
-    use http::{Response, StatusCode, uri::Scheme};
+    use http::{Response, StatusCode, header::RANGE, uri::Scheme};
     use http_body::{Body, Frame};
     use rstest::rstest;
     use rustls::RootCertStore;
@@ -1498,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_request_forwards_checksum_including_unsized_reads() {
+    fn fetch_request_headers_and_hpack_sensitivity() {
         let profile = Profile::new("chunks", ["r0", "r1"])
             .unwrap()
             .with_backend("native")
@@ -1524,6 +1535,13 @@ mod tests {
         assert_eq!(ok_req.uri().scheme(), Some(&Scheme::HTTPS));
         assert_eq!(ok_req.uri().path(), "/fetch/chunks/k1");
         assert_eq!(ok_req.headers()["range"], "bytes=0-9");
+        let replicas: Vec<_> = ok_req
+            .headers()
+            .get_all(&C0_REPLICA)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(replicas, ["r0", "r1"]);
         assert_eq!(ok_req.headers()["c0-backend"], "native");
         assert_eq!(ok_req.headers()["c0-config"], "ma=2");
         assert_eq!(ok_req.headers()["c0-object-size"], "10");
@@ -1532,6 +1550,15 @@ mod tests {
             "crc64nvme:deadbeefcafebabe"
         );
         assert_eq!(ok_req.headers()["c0-exact"], "true");
+
+        for (name, value) in ok_req.headers() {
+            let expected_sensitive = name == RANGE || name == C0_OBJECT_SIZE || name == C0_CHECKSUM;
+            assert_eq!(
+                value.is_sensitive(),
+                expected_sensitive,
+                "unexpected HPACK sensitivity for {name}"
+            );
+        }
 
         let unsized_req = build_fetch_request(
             Scheme::HTTP,
