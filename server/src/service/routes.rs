@@ -503,6 +503,15 @@ fn error_response(
     (status, headers, error.to_string()).into_response()
 }
 
+/// Builds an ASCII header value marked sensitive so `h2` encodes it as literal-never-indexed
+/// instead of churning its 4 KiB HPACK dynamic table and evicting reusable headers such as
+/// `Content-Type`.
+fn unindexed_ascii_header(bytes: &[u8]) -> HeaderValue {
+    let mut value = HeaderValue::from_bytes(bytes).expect("valid ASCII header value");
+    value.set_sensitive(true);
+    value
+}
+
 fn content_range_header(first_byte: u64, last_byte: u64, object_size: u64) -> HeaderValue {
     const MAX_LEN: usize =
         "bytes ".len() + u64::MAX_STR_LEN + 1 + u64::MAX_STR_LEN + 1 + u64::MAX_STR_LEN;
@@ -514,7 +523,7 @@ fn content_range_header(first_byte: u64, last_byte: u64, object_size: u64) -> He
     buf.push_str(int.format(last_byte));
     buf.push('/');
     buf.push_str(int.format(object_size));
-    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII content-range header")
+    unindexed_ascii_header(buf.as_bytes())
 }
 
 fn unsatisfied_content_range_header(object_size: u64) -> HeaderValue {
@@ -523,7 +532,7 @@ fn unsatisfied_content_range_header(object_size: u64) -> HeaderValue {
     let mut int = itoa::Buffer::new();
     buf.push_str("bytes */");
     buf.push_str(int.format(object_size));
-    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII content-range header")
+    unindexed_ascii_header(buf.as_bytes())
 }
 
 fn last_modified_header(mtime: u32) -> HeaderValue {
@@ -532,7 +541,7 @@ fn last_modified_header(mtime: u32) -> HeaderValue {
     let date =
         httpdate::HttpDate::from(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(mtime)));
     write!(buf, "{date}").expect("IMF-fixdate is 29 ASCII bytes");
-    HeaderValue::from_bytes(buf.as_bytes()).expect("valid ASCII last-modified header")
+    unindexed_ascii_header(buf.as_bytes())
 }
 
 fn chunk_response_headers(chunk: &Chunk, byterange: &Range<u64>) -> HeaderMap {
@@ -566,7 +575,7 @@ fn c0_status(chunk: &Chunk) -> HeaderValue {
     buf.push_str(&chunk.replica);
     buf.push_str("; ");
     buf.push_str(int.format(chunk.cached_at.map_or(0, NonZeroU32::get)));
-    HeaderValue::from_bytes(buf.as_bytes()).expect("valid header value")
+    unindexed_ascii_header(buf.as_bytes())
 }
 
 pub async fn metrics(State(service): State<CacheyService>) -> impl IntoResponse {
@@ -929,10 +938,19 @@ mod tests {
             );
             assert_eq!(headers[header::LAST_MODIFIED], expected_date.as_str());
             assert_eq!(headers[&C0_STATUS_HEADER], expected_status.as_str());
-            assert_eq!(
-                unsatisfied_content_range_header(object_size),
-                format!("bytes */{object_size}").as_str()
-            );
+            for (name, value) in &headers {
+                let expected_sensitive = name == header::CONTENT_RANGE
+                    || name == header::LAST_MODIFIED
+                    || name == C0_STATUS_HEADER;
+                assert_eq!(
+                    value.is_sensitive(),
+                    expected_sensitive,
+                    "unexpected HPACK sensitivity for {name}"
+                );
+            }
+            let unsatisfied = unsatisfied_content_range_header(object_size);
+            assert_eq!(unsatisfied, format!("bytes */{object_size}").as_str());
+            assert!(unsatisfied.is_sensitive());
         }
     }
 }
